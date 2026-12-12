@@ -2586,14 +2586,26 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
     trt_core_log("kernel32: CreateFileW open failed on host (see path)");
     char raw_guest[256];
     size_t rgi = 0;
-    for (; name && name[rgi] && rgi + 1 < sizeof(raw_guest); ++rgi)
-      raw_guest[rgi] = (name[rgi] >= 0x20 && name[rgi] < 0x7f) ? (char)name[rgi] : '?';
+    int bad_idx = -1;
+    unsigned bad_cu[4] = {0, 0, 0, 0};
+    for (; name && name[rgi] && rgi + 1 < sizeof(raw_guest); ++rgi) {
+      const bool printable = name[rgi] >= 0x20 && name[rgi] < 0x7f;
+      raw_guest[rgi] = printable ? (char)name[rgi] : '?';
+      // A literal '?' in this log means a NON-ASCII UTF-16 unit, not a real
+      // question mark: name the first offending code units so a path like
+      // z:\???\... can be told apart from garbage/uninitialised input.
+      if (!printable && bad_idx < 0) {
+        bad_idx = (int)rgi;
+        for (int bi = 0; bi < 4 && name[rgi + bi]; ++bi) bad_cu[bi] = name[rgi + bi];
+      }
+    }
     raw_guest[rgi] = 0;
     char plog[1400];
     snprintf(plog, sizeof(plog),
              "  path was: %s (guest='%s' access=0x%08x disposition=%u write=%d "
-             "flags=0x%08x is_dir=%d errno=%d)",
-             host, raw_guest, access, disp, write, flags, cf_is_dir, open_errno);
+             "flags=0x%08x is_dir=%d errno=%d non_ascii_at=%d units=%04x,%04x,%04x,%04x)",
+             host, raw_guest, access, disp, write, flags, cf_is_dir, open_errno,
+             bad_idx, bad_cu[0], bad_cu[1], bad_cu[2], bad_cu[3]);
     trt_core_log(plog);
     return (void*)(uintptr_t)-1;
   }

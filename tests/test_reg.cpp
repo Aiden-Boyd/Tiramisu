@@ -15,6 +15,18 @@
 #include <unistd.h>
 
 extern "C" {
+TRT_GUEST_ABI int trt_RegOpenKeyExA(u64 hkey, const char* subkey, u32 options,
+                                    u32 sam, void** out);
+TRT_GUEST_ABI int trt_RegCreateKeyExA(u64 hkey, const char* subkey, u32 reserved,
+                                      void* cls, u32 options, u32 sam,
+                                      void** out, u32* disposition);
+TRT_GUEST_ABI int trt_RegSetValueExA(u64 hkey, const char* name, u32 reserved,
+                                     u32 type, const u8* data, u32 size);
+TRT_GUEST_ABI int trt_RegQueryValueExA(u64 hkey, const char* name, u32* reserved,
+                                       u32* type, u8* data, u32* cb);
+TRT_GUEST_ABI int trt_RegCloseKey(u64 hkey);
+TRT_GUEST_ABI int trt_RegOpenKeyTransactedW(u64 hkey, const u16* subkey, u32 options,
+                                            u32 sam, void** out, void* tx, void* ext);
 int trt_bridge_register_kernel32(void);
 int trt_bridge_register_user32(void);
 TRT_GUEST_ABI void* trt_RegisterEventSourceA(const char* server,
@@ -490,6 +502,68 @@ int main(int argc, char** argv) {
           "remote event log rejected honestly");
     CHECK(log && trt_DeregisterEventSource(log) == 1,
           "DeregisterEventSource frees the record");
+  }
+
+  // Handle-table behaviour (GitHub #24): predefined roots in every widened
+  // form, subkey-of-returned-handle, sign-extended issued handles, query,
+  // close, and use-after-close.
+  {
+    void* h = nullptr;
+    CHECK(trt_RegCreateKeyExA(0x80000002ull, "Software\\Valve\\Steam", 0, nullptr,
+                              0, 0xF003F, &h, nullptr) == 0 && h,
+          "RegCreateKeyExA(HKLM) returns an issued handle");
+    const u64 hv = (u64)(uintptr_t)h;
+    const u8 lang[] = "english";
+    CHECK(trt_RegSetValueExA(hv, "Language", 0, 1, lang, sizeof(lang)) == 0,
+          "RegSetValueExA on issued handle");
+    void* h32 = nullptr;
+    CHECK(trt_RegOpenKeyExA(0xFFFFFFFF80000002ull, "Software\\Valve", 0, 1, &h32) == 0 && h32,
+          "RegOpenKeyExA(sign-extended HKLM)");
+    void* h2 = nullptr;
+    CHECK(trt_RegOpenKeyExA((u64)(uintptr_t)h32, "Steam", 0, 1, &h2) == 0 && h2,
+          "RegOpenKeyExA(subkey of a returned handle)");
+    void* h3 = nullptr;
+    CHECK(trt_RegOpenKeyExA(0x80000002ull, "Software\\Valve\\Steam", 0, 0x101, &h3) == 0 && h3,
+          "RegOpenKeyExA with KEY_WOW64_32KEY succeeds");
+    void* h4 = nullptr;
+    CHECK(trt_RegOpenKeyExA(0x80000002ull, nullptr, 0, 1, &h4) == 0 && h4,
+          "RegOpenKeyExA with NULL subkey reopens the key");
+    // the sign-extended spelling of an issued handle must still resolve
+    const u64 sx = 0xFFFFFFFF00000000ull | (u32)hv;
+    u8 buf[32] = {0};
+    u32 cb = sizeof(buf), ty = 0;
+    CHECK(trt_RegQueryValueExA(sx, "Language", nullptr, &ty, buf, &cb) == 0 &&
+              ty == 1 && strcmp((const char*)buf, "english") == 0,
+          "query Language through sign-extended issued handle");
+    cb = sizeof(buf);
+    CHECK(trt_RegQueryValueExA(hv, "Language", nullptr, &ty, buf, &cb) == 0 &&
+              strcmp((const char*)buf, "english") == 0,
+          "query Language through the returned handle");
+    CHECK(trt_RegCloseKey(sx) == 0, "RegCloseKey accepts sign-extended issued handle");
+    CHECK(trt_RegCloseKey(hv) == 6, "second RegCloseKey -> ERROR_INVALID_HANDLE");
+    cb = sizeof(buf);
+    CHECK(trt_RegQueryValueExA(hv, "Language", nullptr, &ty, buf, &cb) == 6,
+          "query after close -> ERROR_INVALID_HANDLE");
+    CHECK(trt_RegOpenKeyExA(0x80000002ull, "Software", 0, 1, nullptr) == 87,
+          "NULL out pointer -> ERROR_INVALID_PARAMETER, not INVALID_HANDLE");
+    void* bad = nullptr;
+    CHECK(trt_RegOpenKeyExA(0x1234ull, "Software", 0, 1, &bad) == 6,
+          "garbage hkey -> ERROR_INVALID_HANDLE");
+    {
+      static const u16 sub[] = {'S','o','f','t','w','a','r','e','\\','V','a','l','v','e',0};
+      void* ht = nullptr;
+      CHECK(trt_RegOpenKeyTransactedW(0x80000002ull, sub, 0, 1, &ht, nullptr, nullptr) == 0 && ht,
+            "RegOpenKeyTransactedW opens an existing key");
+      void* hm = nullptr;
+      static const u16 nosuch[] = {'N','o','S','u','c','h',0};
+      CHECK(trt_RegOpenKeyTransactedW(0x80000002ull, nosuch, 0, 1, &hm, nullptr, nullptr) == 2,
+            "RegOpenKeyTransactedW missing key -> FILE_NOT_FOUND");
+      if (ht) trt_RegCloseKey((u64)(uintptr_t)ht);
+    }
+    trt_RegCloseKey((u64)(uintptr_t)h32);
+    trt_RegCloseKey((u64)(uintptr_t)h2);
+    trt_RegCloseKey((u64)(uintptr_t)h3);
+    trt_RegCloseKey((u64)(uintptr_t)h4);
   }
 
   // the hive must exist on disk and carry the value

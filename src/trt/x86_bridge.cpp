@@ -2947,6 +2947,7 @@ static int lookup_cdecl(const char* module, const char* symbol) {
         sym_eq(symbol, "_ultoa") || sym_eq(symbol, "strspn"))) return 1;
     static const char* k_cdecl[] = {
         "printf", "fprintf", "sprintf", "snprintf", "_snprintf", "vsprintf",
+        "TraceMessage",  // advapi32 WINAPIV: cdecl variadic, caller cleans
         "vprintf", "scanf", "fscanf", "sscanf", "malloc", "calloc", "realloc",
         "free", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW", nullptr};
     for (int i = 0; k_cdecl[i]; i++)
@@ -4204,6 +4205,22 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
                 snprintf(line, sizeof(line), "x86: GetProcAddress(handle 0x%08X, \"%s\") -> 0 (unknown module)",
                          handle, display);
             ctx->log(line);
+        }
+        if (!*out) {
+            // e127log: the x86 lane must feed the same bounded failed-GPA
+            // ring as the native lane, so exit_gpa names x86 misses too.
+            const char* rec_mod = x86_mod_name(handle);
+            if (!rec_mod) rec_mod = trt_images_name(reinterpret_cast<void*>(uintptr_t(handle)));
+            char ord2[16], entry[160];
+            snprintf(ord2, sizeof(ord2), "#%u", unsigned(ordinal));
+            // An unreadable/empty name pointer leaves symbol_name empty: say so
+            // rather than recording a bare "mod!".
+            const char* rec_sym = by_ordinal ? ord2 : (symbol_name[0] ? symbol_name : "?");
+            if (rec_mod)
+                snprintf(entry, sizeof(entry), "%s!%s", rec_mod, rec_sym);
+            else
+                snprintf(entry, sizeof(entry), "handle=0x%08X!%s", handle, rec_sym);
+            trt_failed_gpa_record(entry);
         }
         return 1;
     }

@@ -159,9 +159,19 @@ reg_key* root_for_handle(u64 h) {
   return nullptr;
 }
 
+// Sign-extended (0xFFFFFFFF8000xxxx) form of an issued handle -> its real value.
+u64 canon_issued_handle(u64 h) {
+  if ((h >> 32) == 0xffffffffULL && (h & 0x80000000ULL)) return h & 0xffffffffULL;
+  return h;
+}
+
 reg_key* key_for_handle(u64 h) {
   reg_key* root = root_for_handle(h);
   if (root) return root;
+  // Issued handles (0x80000100+) have bit 31 set, like the predefined roots,
+  // so a guest that round-trips one through a signed 32-bit LONG hands back
+  // the sign-extended form. Accept it the way root_for_handle does.
+  h = canon_issued_handle(h);
   if (h >= REG_FIRST_HANDLE && h < REG_FIRST_HANDLE + REG_MAX_HANDLES)
     return g_open_keys[h - REG_FIRST_HANDLE];
   return nullptr;
@@ -462,7 +472,17 @@ int TRT_GUEST_ABI trt_RegOpenKeyExW(u64 hkey, const u16* subkey, u32 options,
   (void)options; (void)sam;
   load_hive();
   reg_key* root = key_for_handle(hkey);
-  if (!root || !out) return REG_ERROR_INVALID_HANDLE;
+  if (!out) return 87;  // ERROR_INVALID_PARAMETER
+  if (!root) {
+    char sk[96];
+    reg_to_utf8(subkey, sk, sizeof(sk));
+    char line[256];
+    snprintf(line, sizeof(line),
+             "advapi32: RegOpenKeyEx -> ERROR_INVALID_HANDLE hkey=0x%llx subkey=\"%.80s\"",
+             (unsigned long long)hkey, sk);
+    trt_core_log(line);
+    return REG_ERROR_INVALID_HANDLE;
+  }
   char path[256];
   reg_to_utf8(subkey, path, sizeof(path));
   reg_key* key = path[0] ? open_path(root, path, false) : root;
@@ -482,7 +502,15 @@ int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved,
   (void)reserved; (void)cls; (void)options; (void)sam;
   load_hive();
   reg_key* root = key_for_handle(hkey);
-  if (!root || !out) return REG_ERROR_INVALID_HANDLE;
+  if (!out) return 87;  // ERROR_INVALID_PARAMETER
+  if (!root) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "advapi32: RegCreateKeyEx -> ERROR_INVALID_HANDLE hkey=0x%llx",
+             (unsigned long long)hkey);
+    trt_core_log(line);
+    return REG_ERROR_INVALID_HANDLE;
+  }
   char path[256];
   reg_to_utf8(subkey, path, sizeof(path));
   if (g_handle_count == REG_MAX_HANDLES) {
@@ -663,6 +691,7 @@ int TRT_GUEST_ABI trt_RegLoadKeyW(u64 hkey, const u16* subkey, const u16* file) 
 
 int TRT_GUEST_ABI trt_RegCloseKey(u64 hkey) {
   if (root_for_handle(hkey)) return REG_SUCCESS;
+  hkey = canon_issued_handle(hkey);
   if (hkey < REG_FIRST_HANDLE || hkey - REG_FIRST_HANDLE >= g_handle_count)
     return REG_ERROR_INVALID_HANDLE;
   reg_key*& slot = g_open_keys[hkey - REG_FIRST_HANDLE];

@@ -976,7 +976,7 @@ int TRT_STDCALL trt_IsBadCodePtr(const void* p) {
 int TRT_STDCALL trt_IsBadStringPtrA(const char* s, u64 maxlen) {
   if (!s) return 1;
   for (u64 i = 0; i < maxlen; ++i) {
-    if ((i & 0xFFF) == 0 && !gap_page_readable(s + i)) return 1;
+    if ((i == 0 || ((uintptr_t)(s + i) & 0xFFF) == 0) && !gap_page_readable(s + i)) return 1;
     if (s[i] == 0) return 0;
   }
   return 1;  // no NUL within maxlen
@@ -984,7 +984,7 @@ int TRT_STDCALL trt_IsBadStringPtrA(const char* s, u64 maxlen) {
 int TRT_STDCALL trt_IsBadStringPtrW(const u16* s, u64 maxlen) {
   if (!s) return 1;
   for (u64 i = 0; i < maxlen; ++i) {
-    if ((i & 0x7FF) == 0 && !gap_page_readable(s + i)) return 1;
+    if ((i == 0 || ((uintptr_t)(s + i) & 0xFFF) == 0) && !gap_page_readable(s + i)) return 1;
     if (s[i] == 0) return 0;
   }
   return 1;

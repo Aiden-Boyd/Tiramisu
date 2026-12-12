@@ -961,6 +961,18 @@ int main() {
     }
     CHECK(has_mono, "mono unhandled-exception line ships in last_events");
     CHECK(has_unreadable, "mono unreadable-object line ships in last_events");
+    longan::telemetry_observe_log(
+        "trt: FAIL NO_BASE (fixed base required but unavailable): VirtualAlloc/map failed");
+    longan::telemetry_observe_log(
+        "trt: FAIL SECTION_BOUNDS (section hdr points outside file/image): section 3 raw out of file");
+    bool has_nobase = false, has_bounds = false;
+    for (const auto& e : longan::telemetry_session_last_events()) {
+      if (e == "mapfail:NO_BASE:VirtualAlloc/map failed") has_nobase = true;
+      if (e.rfind("mapfail:SECTION_BOUNDS:section 3", 0) == 0) has_bounds = true;
+      CHECK(e.size() <= 72, "last_events entry survives server 72-char cap");
+    }
+    CHECK(has_nobase, "code-7 NO_BASE loader detail ships in last_events");
+    CHECK(has_bounds, "other loader FAIL detail ships in last_events");
 
     longan::telemetry_launch_input li;
     li.game = "MonoGame";

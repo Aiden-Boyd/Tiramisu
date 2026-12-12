@@ -368,6 +368,11 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
   return out;
 }
 
+// FIELD CONTRACT: every key serialized below MUST also exist in the ingest
+// server's field allowlist; the server silently drops keys it does not know.
+// Known dropped keys as of 2026-12-12: "exit_gpa" (no server handler) and
+// "launch_id" (absent from the server string fields). Adding or renaming a
+// key here requires the matching server allowlist change in the same release.
 std::string serialize_record_raw(const telemetry_record_fields& r) {
   std::string json;
   json.reserve(768 + (r.missing_apis.size() + r.missing_imports.size() +
@@ -1263,6 +1268,35 @@ void telemetry_observe_log(const char* line) {
     if (imp.find('!') != std::string_view::npos) {
       telemetry_record_missing_import(std::string(imp));
     }
+    return;
+  }
+
+  // 3b) Other loader failures: "trt: FAIL NO_BASE (fixed base required
+  // but unavailable): VirtualAlloc/map failed". Only FAIL IMPORT was
+  // captured before, so code-7/native_mapping records were detail-free
+  // even though pe_loader logged the exact reason. Ship code+detail in
+  // last_events (a field the server already accepts; keep it short
+  // enough to survive the server's 72-char per-event cap).
+  if (sv.starts_with("trt: FAIL ")) {
+    const std::string_view rest = sv.substr(10);
+    const size_t sp = rest.find(' ');
+    const std::string_view code =
+        (sp == std::string_view::npos) ? rest : rest.substr(0, sp);
+    std::string_view detail;
+    const size_t colon = rest.rfind("): ");
+    if (colon != std::string_view::npos) {
+      detail = rest.substr(colon + 3);
+    } else {
+      const size_t c2 = rest.find(": ");
+      if (c2 != std::string_view::npos) detail = rest.substr(c2 + 2);
+    }
+    std::string ev = "mapfail:";
+    ev += code.substr(0, std::min<size_t>(code.size(), 24));
+    if (!detail.empty()) {
+      ev += ':';
+      ev += detail.substr(0, std::min<size_t>(detail.size(), 40));
+    }
+    telemetry_note_event(ev);
     return;
   }
 
