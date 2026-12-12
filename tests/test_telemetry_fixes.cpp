@@ -11337,6 +11337,138 @@ static void test_run96_outlast() {
         "run96 x64 std::exception ctor/what round-trip");
 }
 
+
+static void test_run105_gmod_tools_user32() {
+  // Garry's Mod tools (dmxedit/vbsp/hlmv, 0.2.51.0) returned code 19
+  // naming GetDlgItemInt/SetDlgItemInt, Begin/Defer/EndDeferWindowPos,
+  // Create/Destroy/TranslateAccelerator and ModifyMenuA os-fallback.
+  struct named { const char* name; };
+  const named names[] = {
+      {"GetDlgItemInt"}, {"SetDlgItemInt"}, {"BeginDeferWindowPos"},
+      {"DeferWindowPos"}, {"EndDeferWindowPos"},
+      {"CreateAcceleratorTableA"}, {"CreateAcceleratorTableW"},
+      {"DestroyAcceleratorTable"}, {"TranslateAcceleratorA"},
+      {"TranslateAcceleratorW"}, {"ModifyMenuA"}, {"ModifyMenuW"},
+  };
+  bool all = true;
+  for (const named& n : names)
+    if (!trt_resolve_module(nullptr, "user32.dll", n.name, 0)) all = false;
+  check(all, "run105 Garry's Mod tool USER32 surface resolves from bridge");
+  check(trt_abi_arg_count("user32", "GetDlgItemInt") == 4 &&
+            trt_abi_arg_count("user32", "SetDlgItemInt") == 4 &&
+            trt_abi_arg_count("user32", "BeginDeferWindowPos") == 1 &&
+            trt_abi_arg_count("user32", "DeferWindowPos") == 8 &&
+            trt_abi_arg_count("user32", "EndDeferWindowPos") == 1 &&
+            trt_abi_arg_count("user32", "CreateAcceleratorTableA") == 2 &&
+            trt_abi_arg_count("user32", "DestroyAcceleratorTable") == 1 &&
+            trt_abi_arg_count("user32", "TranslateAcceleratorA") == 3 &&
+            trt_abi_arg_count("user32", "ModifyMenuA") == 5,
+        "run105 x86 arity exact");
+
+  auto set_int = resolve_fn<int(TRT_GUEST_ABI*)(void*, int, u32, int)>(
+      "user32.dll", "SetDlgItemInt");
+  auto get_int = resolve_fn<u32(TRT_GUEST_ABI*)(void*, int, int*, int)>(
+      "user32.dll", "GetDlgItemInt");
+  if (set_int && get_int) {
+    void* dlg = (void*)(uintptr_t)0x105000;
+    int translated = -1;
+    check(get_int(dlg, 7, &translated, 1) == 0 && translated == 0,
+          "run105 GetDlgItemInt unset id fails translation");
+    check(set_int(dlg, 7, (u32)-42, 1) == 1 &&
+              get_int(dlg, 7, &translated, 1) == (u32)-42 && translated == 1,
+          "run105 Set/GetDlgItemInt signed round-trip");
+    check(set_int(dlg, 8, 4000000000u, 0) == 1 &&
+              get_int(dlg, 8, &translated, 0) == 4000000000u &&
+              translated == 1,
+          "run105 Set/GetDlgItemInt unsigned round-trip");
+    check(set_int(nullptr, 7, 1, 1) == 0 &&
+              get_int(nullptr, 7, &translated, 1) == 0 && translated == 0,
+          "run105 DlgItemInt null dialog fails");
+  }
+
+  auto begin_defer = resolve_fn<void*(TRT_GUEST_ABI*)(int)>(
+      "user32.dll", "BeginDeferWindowPos");
+  auto defer = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, void*, i32, i32,
+                                                i32, i32, u32)>(
+      "user32.dll", "DeferWindowPos");
+  auto end_defer = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "user32.dll", "EndDeferWindowPos");
+  auto create_wnd = resolve_fn<void*(TRT_GUEST_ABI*)(
+      u32, const u16*, const u16*, u32, i32, i32, i32, i32, void*, void*,
+      void*, void*)>("user32.dll", "CreateWindowExW");
+  auto get_rect = resolve_fn<int(TRT_GUEST_ABI*)(void*, i32*)>(
+      "user32.dll", "GetWindowRect");
+  if (begin_defer && defer && end_defer && create_wnd && get_rect) {
+    static const u16 k_cls[] = {'S', 'T', 'A', 'T', 'I', 'C', 0};
+    static const u16 k_title[] = {'R', 'u', 'n', '1', '0', '5', 0};
+    void* hwnd = create_wnd(0, k_cls, k_title, 0x00CF0000u, 0, 0, 320, 200,
+                            nullptr, nullptr, nullptr, nullptr);
+    void* hdwp = begin_defer(2);
+    check(hdwp != nullptr && begin_defer(-1) == nullptr,
+          "run105 BeginDeferWindowPos allocates, rejects negative");
+    if (hwnd && hdwp) {
+      check(defer(hdwp, hwnd, nullptr, 10, 20, 100, 50, 0) == hdwp &&
+                defer(hdwp, hwnd, nullptr, 30, 40, 111, 55, 0) == hdwp,
+            "run105 DeferWindowPos coalesces repeat window entries");
+      i32 rc[4] = {};
+      check(end_defer(hdwp) == 1 && get_rect(hwnd, rc) != 0 &&
+                rc[0] == 30 && rc[1] == 40 && rc[2] == 30 + 111 &&
+                rc[3] == 40 + 55,
+            "run105 EndDeferWindowPos applies the coalesced move");
+    }
+    check(end_defer(nullptr) == 0 && defer(nullptr, hwnd, nullptr, 0, 0, 0,
+                                           0, 0) == nullptr,
+          "run105 defer family rejects null batch");
+  }
+
+  auto create_accel = resolve_fn<void*(TRT_GUEST_ABI*)(const void*, int)>(
+      "user32.dll", "CreateAcceleratorTableA");
+  auto destroy_accel = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "user32.dll", "DestroyAcceleratorTable");
+  auto translate_accel = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*,
+                                                        const void*)>(
+      "user32.dll", "TranslateAcceleratorA");
+  auto peek = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*, u32, u32, u32)>(
+      "user32.dll", "PeekMessageW");
+  if (create_accel && destroy_accel && translate_accel && peek) {
+    // ACCEL[2] packed 6 bytes each: {FVIRTKEY, VK_F1, 43}, {0, 'x', 44}.
+    const u8 accels[12] = {0x01, 0, 0x70, 0, 43, 0, 0x00, 0, 'x', 0, 44, 0};
+    void* table = create_accel(accels, 2);
+    check(table != nullptr && create_accel(nullptr, 1) == nullptr &&
+              create_accel(accels, 0) == nullptr,
+          "run105 CreateAcceleratorTable copies entries, rejects bad input");
+    void* hwnd = (void*)(uintptr_t)0x105001;
+    struct msg_view { u64 hwnd; u32 message; u32 pad; u64 wparam; i64 lparam;
+                      u32 time; i32 pt[2]; };
+    msg_view key{(u64)(uintptr_t)hwnd, 0x0100u, 0, 0x70u, 0, 0, {0, 0}};
+    msg_view wrong{(u64)(uintptr_t)hwnd, 0x0100u, 0, 0x71u, 0, 0, {0, 0}};
+    check(table && translate_accel(hwnd, table, &wrong) == 0 &&
+              translate_accel(hwnd, table, &key) == 1,
+          "run105 TranslateAccelerator matches FVIRTKEY entry only");
+    msg_view out{};
+    bool got_command = false;
+    for (int i = 0; i < 16 && peek(&out, hwnd, 0, 0, 1); ++i)
+      if (out.message == 0x0111u && (out.wparam & 0xFFFFu) == 43 &&
+          (out.wparam >> 16) == 1)
+        got_command = true;
+    check(got_command,
+          "run105 TranslateAccelerator posts WM_COMMAND cmd=43 accel=1");
+    check(destroy_accel(table) == 1 && destroy_accel(nullptr) == 0,
+          "run105 DestroyAcceleratorTable frees, rejects null");
+  }
+
+  auto modify_menu = resolve_fn<int(TRT_GUEST_ABI*)(void*, u32, u32, u64,
+                                                    const char*)>(
+      "user32.dll", "ModifyMenuA");
+  if (modify_menu) {
+    check(modify_menu((void*)(uintptr_t)0x80002, 0, 0, 9, "Open") == 1,
+          "run105 ModifyMenuA accepts a menu handle we issued");
+    check(modify_menu((void*)(uintptr_t)0x80004, 0, 0, 9, "Open") == 0 &&
+              trt_GetLastError() == 1401,
+          "run105 ModifyMenuA unknown handle is ERROR_INVALID_MENU_HANDLE");
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -11632,6 +11764,7 @@ int main(int argc, char** argv) {
   test_run101_shlwapi_strcmp();
   test_run96_outlast();
   test_run102_umineko_omori_undertale();
+  test_run105_gmod_tools_user32();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

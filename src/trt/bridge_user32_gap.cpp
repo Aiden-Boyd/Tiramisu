@@ -59,6 +59,7 @@ extern "C" void trt_user32_validate(void* hwnd, const i32* rect);
 extern "C" int TRT_STDCALL trt_ReleaseDC(void* hwnd, void* hdc);
 extern "C" int TRT_STDCALL trt_GetSystemMetrics(int idx);
 extern "C" u32 TRT_STDCALL trt_MapVirtualKeyW(u32 code, u32 type);
+extern "C" int TRT_STDCALL trt_GetKeyboardState(u8* state);
 extern "C" u32 trt_vk_to_char_ex(u32 vk, const u8* ks);
 extern "C" i16 trt_char_to_vk_scan(u16 ch);
 extern "C" u32 TRT_STDCALL trt_WaitForMultipleObjects(u32 count,
@@ -413,6 +414,138 @@ int TRT_STDCALL trt_SetWindowTextA(void* hwnd, const char* text) {
   for (int i = 0; text && i < 63 && text[i]; ++i)
     title[i] = static_cast<u8>(text[i]);
   return static_cast<int>(trt_SetWindowTextW(hwnd, title));
+}
+
+// ---- Dialog item ints / deferred window pos / accelerators (run105) ----
+// Garry's Mod tools (dmxedit/vbsp/hlmv, 0.2.51.0) returned code 19 naming
+// GetDlgItemInt/SetDlgItemInt, the DeferWindowPos family, the accelerator
+// table family and ModifyMenuA as os-fallback. There is no dialog host
+// (GetDlgItem answers NULL), so dialog-item values are kept in a real
+// per-(dialog,id) store that Set/Get round-trip through; deferred moves
+// batch and apply through trt_SetWindowPos on End; accelerator tables copy
+// the guest ACCEL array and TranslateAccelerator posts WM_COMMAND on a
+// real key/modifier match.
+namespace {
+std::mutex g_dlg_int_mu;
+std::unordered_map<u64, i64> g_dlg_ints;  // key: hwnd<<32 | (u32)id
+struct defer_entry { void* hwnd; void* after; i32 x, y, cx, cy; u32 flags; };
+struct defer_batch {
+  u32 magic;  // 'DFR1'
+  std::vector<defer_entry> entries;
+};
+struct accel_entry { u8 fvirt; u16 key; u16 cmd; };
+struct accel_table {
+  u32 magic;  // 'ACC1'
+  std::vector<accel_entry> entries;
+};
+}  // namespace
+
+int TRT_STDCALL trt_SetDlgItemInt(void* dlg, int id, u32 value, int is_signed) {
+  if (!dlg) return 0;
+  const i64 v = is_signed ? (i64)(i32)value : (i64)value;
+  std::lock_guard<std::mutex> lk(g_dlg_int_mu);
+  g_dlg_ints[((u64)(uintptr_t)dlg << 32) | (u32)id] = v;
+  return 1;
+}
+u32 TRT_STDCALL trt_GetDlgItemInt(void* dlg, int id, int* translated,
+                                  int is_signed) {
+  if (translated) *translated = 0;
+  if (!dlg) return 0;
+  std::lock_guard<std::mutex> lk(g_dlg_int_mu);
+  auto it = g_dlg_ints.find(((u64)(uintptr_t)dlg << 32) | (u32)id);
+  if (it == g_dlg_ints.end()) return 0;
+  if (translated) *translated = 1;
+  return is_signed ? (u32)(i32)it->second : (u32)it->second;
+}
+
+void* TRT_STDCALL trt_BeginDeferWindowPos(int count) {
+  if (count < 0 || count > 1024) return nullptr;
+  auto* batch = new defer_batch();
+  batch->magic = 0x31465244u;  // 'DFR1'
+  batch->entries.reserve((size_t)count);
+  return batch;
+}
+void* TRT_STDCALL trt_DeferWindowPos(void* hdwp, void* hwnd, void* after,
+                                     i32 x, i32 y, i32 cx, i32 cy, u32 flags) {
+  auto* batch = static_cast<defer_batch*>(hdwp);
+  if (!batch || batch->magic != 0x31465244u || !hwnd) return nullptr;
+  for (auto& e : batch->entries) {
+    if (e.hwnd == hwnd) {  // Windows coalesces repeat entries per window
+      e = {hwnd, after, x, y, cx, cy, flags};
+      return hdwp;
+    }
+  }
+  batch->entries.push_back({hwnd, after, x, y, cx, cy, flags});
+  return hdwp;
+}
+int TRT_STDCALL trt_EndDeferWindowPos(void* hdwp) {
+  auto* batch = static_cast<defer_batch*>(hdwp);
+  if (!batch || batch->magic != 0x31465244u) return 0;
+  int ok = 1;
+  for (const auto& e : batch->entries)
+    if (!trt_SetWindowPos(e.hwnd, e.after, e.x, e.y, e.cx, e.cy, e.flags))
+      ok = 0;
+  batch->magic = 0;
+  delete batch;
+  return ok;
+}
+
+void* TRT_STDCALL trt_CreateAcceleratorTableA(const void* accels, int count) {
+  if (!accels || count <= 0 || count > 4096) return nullptr;
+  auto* table = new accel_table();
+  table->magic = 0x31434341u;  // 'ACC1'
+  const u8* p = static_cast<const u8*>(accels);
+  for (int i = 0; i < count; ++i, p += 6) {  // ACCEL is 6 bytes packed
+    accel_entry e;
+    e.fvirt = p[0];
+    memcpy(&e.key, p + 2, 2);
+    memcpy(&e.cmd, p + 4, 2);
+    table->entries.push_back(e);
+  }
+  return table;
+}
+void* TRT_STDCALL trt_CreateAcceleratorTableW(const void* accels, int count) {
+  return trt_CreateAcceleratorTableA(accels, count);
+}
+int TRT_STDCALL trt_DestroyAcceleratorTable(void* haccel) {
+  auto* table = static_cast<accel_table*>(haccel);
+  if (!table || table->magic != 0x31434341u) return 0;
+  table->magic = 0;
+  delete table;
+  return 1;
+}
+int TRT_STDCALL trt_TranslateAcceleratorA(void* hwnd, void* haccel,
+                                          const void* lp_msg) {
+  auto* table = static_cast<accel_table*>(haccel);
+  if (!hwnd || !table || table->magic != 0x31434341u || !lp_msg) return 0;
+  // Win64 MSG layout, same convention as trt_TranslateMessage.
+  struct msg_view { u64 hwnd; u32 message; u32 pad; u64 wparam; i64 lparam; };
+  const auto* m = static_cast<const msg_view*>(lp_msg);
+  const bool key_msg = m->message == 0x0100u || m->message == 0x0104u;
+  const bool char_msg = m->message == 0x0102u || m->message == 0x0106u;
+  if (!key_msg && !char_msg) return 0;
+  u8 ks[256] = {};
+  trt_GetKeyboardState(ks);
+  const bool shift = (ks[0x10] & 0x80u) != 0;    // VK_SHIFT
+  const bool control = (ks[0x11] & 0x80u) != 0;  // VK_CONTROL
+  const bool alt = (ks[0x12] & 0x80u) != 0;      // VK_MENU
+  for (const auto& e : table->entries) {
+    const bool virt = (e.fvirt & 0x01u) != 0;  // FVIRTKEY
+    if (virt != key_msg) continue;
+    if ((u32)e.key != (u32)m->wparam) continue;
+    if (virt && (((e.fvirt & 0x04u) != 0) != shift ||
+                 ((e.fvirt & 0x08u) != 0) != control ||
+                 ((e.fvirt & 0x10u) != 0) != alt))
+      continue;
+    // WM_COMMAND: LOWORD = command id, HIWORD = 1 (accelerator), lParam 0.
+    trt_PostMessageW(hwnd, 0x0111u, (u64)e.cmd | (1ull << 16), 0);
+    return 1;
+  }
+  return 0;
+}
+int TRT_STDCALL trt_TranslateAcceleratorW(void* hwnd, void* haccel,
+                                          const void* lp_msg) {
+  return trt_TranslateAcceleratorA(hwnd, haccel, lp_msg);
 }
 
 // ---- Monitor & Display Enumeration (1920x1080@60Hz Primary Monitor) ----
@@ -1381,6 +1514,30 @@ int TRT_STDCALL trt_AppendMenuW(void* hMenu, u32 uFlags, u64 uIDNewItem, const u
 }
 int TRT_STDCALL trt_AppendMenuA(void* hMenu, u32 uFlags, u64 uIDNewItem, const char* lpNewItem) {
   (void)hMenu; (void)uFlags; (void)uIDNewItem; (void)lpNewItem;
+  return 1;
+}
+
+static int modify_menu_handle_known(const void* h) {
+  return h == (const void*)(uintptr_t)0x00080001ULL ||
+         h == (const void*)(uintptr_t)0x00080002ULL ||
+         h == (const void*)(uintptr_t)0x00080003ULL;
+}
+int TRT_STDCALL trt_ModifyMenuA(void* hMenu, u32 uPosition, u32 uFlags,
+                                u64 uIDNewItem, const char* lpNewItem) {
+  (void)uPosition; (void)uFlags; (void)uIDNewItem; (void)lpNewItem;
+  if (!modify_menu_handle_known(hMenu)) {
+    trt_SetLastError(1401);  // ERROR_INVALID_MENU_HANDLE
+    return 0;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_ModifyMenuW(void* hMenu, u32 uPosition, u32 uFlags,
+                                u64 uIDNewItem, const u16* lpNewItem) {
+  (void)uPosition; (void)uFlags; (void)uIDNewItem; (void)lpNewItem;
+  if (!modify_menu_handle_known(hMenu)) {
+    trt_SetLastError(1401);  // ERROR_INVALID_MENU_HANDLE
+    return 0;
+  }
   return 1;
 }
 int TRT_STDCALL trt_InsertMenuItemW(void* hmenu, u32 item, int fByPosition, const void* lpmi) {
@@ -3542,6 +3699,16 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"GetWindowTextLengthW", (void*)&trt_GetWindowTextLengthW},
   {"GetWindowTextLengthA", (void*)&trt_GetWindowTextLengthA},
   {"SetWindowTextA", (void*)&trt_SetWindowTextA},
+  {"SetDlgItemInt", (void*)&trt_SetDlgItemInt},
+  {"GetDlgItemInt", (void*)&trt_GetDlgItemInt},
+  {"BeginDeferWindowPos", (void*)&trt_BeginDeferWindowPos},
+  {"DeferWindowPos", (void*)&trt_DeferWindowPos},
+  {"EndDeferWindowPos", (void*)&trt_EndDeferWindowPos},
+  {"CreateAcceleratorTableA", (void*)&trt_CreateAcceleratorTableA},
+  {"CreateAcceleratorTableW", (void*)&trt_CreateAcceleratorTableW},
+  {"DestroyAcceleratorTable", (void*)&trt_DestroyAcceleratorTable},
+  {"TranslateAcceleratorA", (void*)&trt_TranslateAcceleratorA},
+  {"TranslateAcceleratorW", (void*)&trt_TranslateAcceleratorW},
   {"MonitorFromWindow", (void*)&trt_MonitorFromWindow},
   {"MonitorFromRect", (void*)&trt_MonitorFromRect},
   {"MonitorFromPoint", (void*)&trt_MonitorFromPoint},
@@ -3699,6 +3866,8 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"DestroyMenu", (void*)&trt_DestroyMenu},
   {"AppendMenuW", (void*)&trt_AppendMenuW},
   {"AppendMenuA", (void*)&trt_AppendMenuA},
+  {"ModifyMenuA", (void*)&trt_ModifyMenuA},
+  {"ModifyMenuW", (void*)&trt_ModifyMenuW},
   {"GetMenuItemCount", (void*)&trt_GetMenuItemCount},
   {"GetMenuItemRect", (void*)&trt_GetMenuItemRect},
   {"RemoveMenu", (void*)&trt_RemoveMenu},

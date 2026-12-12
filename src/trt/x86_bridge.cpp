@@ -1810,6 +1810,15 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","CloseDesktop",1},{"user32","CreateWindowStationW",4},
         {"user32","CreateWindowStationA",4},{"user32","CloseWindowStation",1},
         {"user32","keybd_event",4},
+        {"user32","GetDlgItemInt",4},{"user32","SetDlgItemInt",4},
+        {"user32","BeginDeferWindowPos",1},{"user32","DeferWindowPos",8},
+        {"user32","EndDeferWindowPos",1},
+        {"user32","CreateAcceleratorTableA",2},
+        {"user32","CreateAcceleratorTableW",2},
+        {"user32","DestroyAcceleratorTable",1},
+        {"user32","TranslateAcceleratorA",3},
+        {"user32","TranslateAcceleratorW",3},
+        {"user32","ModifyMenuA",5},{"user32","ModifyMenuW",5},
         {"user32","WaitForInputIdle",2},
         {"user32","CopyImage",5},
         {"user32","DragDetect",3},
@@ -2999,6 +3008,11 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "LoadIconA") || sym_eq(symbol, "LoadIconW") ||
             sym_eq(symbol, "LoadCursorA") || sym_eq(symbol, "LoadCursorW")) P(0x2);
         if (sym_eq(symbol, "DispatchMessageA") || sym_eq(symbol, "DispatchMessageW")) P(0x1);
+        if (sym_eq(symbol, "GetDlgItemInt")) P(0x4);
+        if (sym_eq(symbol, "CreateAcceleratorTableA") ||
+            sym_eq(symbol, "CreateAcceleratorTableW")) P(0x1);
+        if (sym_eq(symbol, "TranslateAcceleratorA") ||
+            sym_eq(symbol, "TranslateAcceleratorW")) P(0x4);
         if (sym_eq(symbol, "wsprintfA") || sym_eq(symbol, "wsprintfW")) P(0x3);
         if (sym_eq(symbol, "wvsprintfA") || sym_eq(symbol, "wvsprintfW")) P(0x7);
         if (sym_eq(symbol, "InvalidateRect")) P(0x2);
