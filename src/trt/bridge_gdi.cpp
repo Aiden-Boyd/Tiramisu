@@ -2030,6 +2030,21 @@ int TRT_GUEST_ABI trt_RemoveFontResourceExW(const u16* name, u32 fl, void* pdv) 
   (void)name; (void)fl; (void)pdv;
   return 1;
 }
+// run108 (Geometry Dash os-fallback): non-Ex font resource forms. Same
+// contract as the ExW pair above: the model font set is fixed, so report
+// one font added/removed; a null name is the only hard failure.
+int TRT_GUEST_ABI trt_AddFontResourceW(const u16* name) {
+  return name ? 1 : 0;
+}
+int TRT_GUEST_ABI trt_RemoveFontResourceW(const u16* name) {
+  return name ? 1 : 0;
+}
+int TRT_GUEST_ABI trt_AddFontResourceA(const char* name) {
+  return name ? 1 : 0;
+}
+int TRT_GUEST_ABI trt_RemoveFontResourceA(const char* name) {
+  return name ? 1 : 0;
+}
 int TRT_GUEST_ABI trt_EnumFontFamiliesExW(void* hdc, void* lpLogfont,
                                           void* lpProc, i64 lParam, u32 dwFlags) {
   (void)hdc; (void)lpLogfont; (void)lpProc; (void)lParam; (void)dwFlags;
@@ -3227,6 +3242,10 @@ int trt_bridge_register_gdi(void) {
       {"GetOutlineTextMetricsW", (void*)&trt_GetOutlineTextMetricsW},
       {"AddFontResourceExW", (void*)&trt_AddFontResourceExW},
       {"RemoveFontResourceExW", (void*)&trt_RemoveFontResourceExW},
+      {"AddFontResourceW", (void*)&trt_AddFontResourceW},
+      {"RemoveFontResourceW", (void*)&trt_RemoveFontResourceW},
+      {"AddFontResourceA", (void*)&trt_AddFontResourceA},
+      {"RemoveFontResourceA", (void*)&trt_RemoveFontResourceA},
       {"EnumFontFamiliesExW", (void*)&trt_EnumFontFamiliesExW},
       {"SelectClipRgn", (void*)&trt_SelectClipRgn},
       {"ExtSelectClipRgn", (void*)&trt_ExtSelectClipRgn},

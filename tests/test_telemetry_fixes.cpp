@@ -11565,6 +11565,61 @@ static void test_run107_isaac_crt() {
   x86_cpu_reset(&ctx);
 }
 
+
+// run108: Geometry Dash on 0.2.52.0 returned code 11, sole missing import
+// MSVCP140 basic_istream::operator>>(ios_base manipulator) plus os-fallback
+// Add/RemoveFontResourceW, SetFileAttributesA, WriteConsoleInputW. The
+// manipulator was registered under a mangling missing one '@'
+// (AEAV21@Z@Z) since run34, so it never matched a real import; the ostream
+// twin (AEAV21@@Z@Z) is the correct form.
+static void test_run108_geometrydash() {
+  auto is_read_manip = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>(
+      "msvcp140.dll",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z");
+  check(is_read_manip != nullptr,
+        "run108 istream>>(ios_base manip) resolves under real mangling");
+
+  const u16 font_w[] = {'f', 'o', 'n', 't', '.', 't', 't', 'f', 0};
+  auto add_font_w = resolve_fn<int(TRT_GUEST_ABI*)(const u16*)>(
+      "gdi32.dll", "AddFontResourceW");
+  auto remove_font_w = resolve_fn<int(TRT_GUEST_ABI*)(const u16*)>(
+      "gdi32.dll", "RemoveFontResourceW");
+  auto add_font_a = resolve_fn<int(TRT_GUEST_ABI*)(const char*)>(
+      "gdi32.dll", "AddFontResourceA");
+  auto remove_font_a = resolve_fn<int(TRT_GUEST_ABI*)(const char*)>(
+      "gdi32.dll", "RemoveFontResourceA");
+  check(add_font_w && add_font_w(font_w) == 1, "run108 AddFontResourceW");
+  check(remove_font_w && remove_font_w(font_w) == 1,
+        "run108 RemoveFontResourceW");
+  check(add_font_a && add_font_a("font.ttf") == 1, "run108 AddFontResourceA");
+  check(remove_font_a && remove_font_a("font.ttf") == 1,
+        "run108 RemoveFontResourceA");
+  check(add_font_w && add_font_w(nullptr) == 0,
+        "run108 AddFontResourceW null fails");
+
+  auto set_attrs_a = resolve_fn<int(TRT_GUEST_ABI*)(const char*, u32)>(
+      "kernel32.dll", "SetFileAttributesA");
+  check(set_attrs_a && set_attrs_a("save.dat", 0x80) == 1,
+        "run108 SetFileAttributesA");
+  check(set_attrs_a && set_attrs_a(nullptr, 0x80) == 0,
+        "run108 SetFileAttributesA null fails");
+
+  auto write_input_w =
+      resolve_fn<int(TRT_GUEST_ABI*)(void*, const void*, u32, u32*)>(
+          "kernel32.dll", "WriteConsoleInputW");
+  auto write_input_a =
+      resolve_fn<int(TRT_GUEST_ABI*)(void*, const void*, u32, u32*)>(
+          "kernel32.dll", "WriteConsoleInputA");
+  u32 written = 99;
+  check(write_input_w && write_input_w(nullptr, nullptr, 1, &written) == 0 &&
+            written == 0,
+        "run108 WriteConsoleInputW named failure, written=0");
+  written = 99;
+  check(write_input_a && write_input_a(nullptr, nullptr, 1, &written) == 0 &&
+            written == 0,
+        "run108 WriteConsoleInputA named failure, written=0");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -11862,6 +11917,7 @@ int main(int argc, char** argv) {
   test_run102_umineko_omori_undertale();
   test_run105_gmod_tools_user32();
   test_run107_isaac_crt();
+  test_run108_geometrydash();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

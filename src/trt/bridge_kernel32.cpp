@@ -3917,6 +3917,23 @@ int TRT_GUEST_ABI trt_WriteConsoleW(void* console, const void* buffer, u32 to_wr
   return 0;  // FALSE
 }
 
+// run108 (Geometry Dash os-fallback): no console exists to queue input
+// records into; named failure like Read/WriteConsoleW, count zeroed.
+int TRT_GUEST_ABI trt_WriteConsoleInputW(void* console, const void* buffer,
+                                         u32 to_write, u32* written_out) {
+  (void)console; (void)buffer; (void)to_write;
+  if (written_out) *written_out = 0;
+  console_no_console("WriteConsoleInputW", 6 /*ERROR_INVALID_HANDLE*/);
+  return 0;  // FALSE
+}
+int TRT_GUEST_ABI trt_WriteConsoleInputA(void* console, const void* buffer,
+                                         u32 to_write, u32* written_out) {
+  (void)console; (void)buffer; (void)to_write;
+  if (written_out) *written_out = 0;
+  console_no_console("WriteConsoleInputA", 6 /*ERROR_INVALID_HANDLE*/);
+  return 0;  // FALSE
+}
+
 int TRT_GUEST_ABI trt_SetConsoleCtrlHandler(void* handler, int add) {
   (void)handler; (void)add;
   console_no_console("SetConsoleCtrlHandler", 120 /*ERROR_CALL_NOT_IMPLEMENTED*/);
@@ -11448,6 +11465,8 @@ static const trt_named_fn k_kernel32_fns[] = {
   {"GetConsoleMode", (void*)&trt_GetConsoleMode},
   {"ReadConsoleW", (void*)&trt_ReadConsoleW},
   {"WriteConsoleW", (void*)&trt_WriteConsoleW},
+  {"WriteConsoleInputW", (void*)&trt_WriteConsoleInputW},
+  {"WriteConsoleInputA", (void*)&trt_WriteConsoleInputA},
   {"SetConsoleCtrlHandler", (void*)&trt_SetConsoleCtrlHandler},
   {"CreateProcessW", (void*)&trt_CreateProcessW},
   // ---- STAGE 7: EXE boot / MSVC CRT surface ----

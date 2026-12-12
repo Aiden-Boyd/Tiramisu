@@ -521,6 +521,11 @@ int TRT_STDCALL trt_SetFileAttributesW(const u16* path, u32 attrs) {
   (void)path; (void)attrs;
   return 1;
 }
+// run108 (Geometry Dash os-fallback): ANSI twin, same contract as W.
+int TRT_STDCALL trt_SetFileAttributesA(const char* path, u32 attrs) {
+  (void)attrs;
+  return path ? 1 : 0;
+}
 
 extern void TRT_STDCALL trt_SetLastError(u32 err);
 
@@ -657,6 +662,7 @@ int trt_bridge_register_system(void) {
       {"GetWindowsDirectoryA", (void*)&trt_GetWindowsDirectoryA},
       {"GetFileAttributesW", (void*)&trt_GetFileAttributesW},
       {"SetFileAttributesW", (void*)&trt_SetFileAttributesW},
+      {"SetFileAttributesA", (void*)&trt_SetFileAttributesA},
       {"DeleteFileW", (void*)&trt_DeleteFileW},
       {"CreateDirectoryW", (void*)&trt_CreateDirectoryW},
       {"CreateDirectoryExW", (void*)&trt_CreateDirectoryExW},

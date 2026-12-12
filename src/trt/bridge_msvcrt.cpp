@@ -7613,6 +7613,11 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"??1_Lockit@std@@QEAA@XZ", (void*)&msvcp_lockit_dtor},
       // basic_istream<char>::operator>> (float / ios_base manipulator)
       {"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z", (void*)&msvcp_basic_istream_read_float},
+      // run108: real MSVC mangling ends AEAV21@@Z@Z (cf. ostream twin
+      // above); the AEAV21@Z@Z form registered in run34 never matched a
+      // real import, so Geometry Dash still reported it missing on
+      // 0.2.52.0. Correct name first, run34 name kept as a harmless alias.
+      {"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", (void*)&msvcp_basic_istream_read_manip},
       {"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@Z@Z", (void*)&msvcp_basic_istream_read_manip},
       // codecvt<char> (identity conversion) + codecvt<char> vtable DATA export
       {"?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp_codecvt_char_getcat},
