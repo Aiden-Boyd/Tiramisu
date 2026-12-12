@@ -10890,6 +10890,288 @@ static void test_run101_shlwapi_strcmp() {
   }
 }
 
+
+static void test_run102_umineko_omori_undertale() {
+  // Umineko (0.2.52.0) host-faulted 0xc0000005 at tiramisu+0xa79c80 with
+  // WINMM midiStream* + msvcrt _filbuf/_flsbuf/_isctype/_pctype/_stricoll
+  // os-fallback; OMORI + Undertale returned code 19 naming desktop /
+  // security / psapi / dbghelp / GDI / keybd_event os-fallback surface.
+  // All of it must resolve from the bridge with exact x86 arity.
+  struct named { const char* mod; const char* name; };
+  const named names[] = {
+      {"winmm.dll", "midiStreamOpen"}, {"winmm.dll", "midiStreamClose"},
+      {"winmm.dll", "midiStreamOut"}, {"winmm.dll", "midiStreamProperty"},
+      {"winmm.dll", "midiStreamRestart"}, {"winmm.dll", "midiStreamStop"},
+      {"winmm.dll", "midiStreamPause"},
+      {"msvcrt.dll", "_filbuf"}, {"msvcrt.dll", "_flsbuf"},
+      {"msvcrt.dll", "_isctype"}, {"msvcrt.dll", "_pctype"},
+      {"msvcrt.dll", "_stricoll"},
+      {"kernel32.dll", "CreateRemoteThread"},
+      {"kernel32.dll", "CreateRemoteThreadEx"},
+      {"kernel32.dll", "GetComputerNameExW"},
+      {"kernel32.dll", "GetComputerNameExA"},
+      {"kernel32.dll", "QueryDosDeviceW"}, {"kernel32.dll", "QueryDosDeviceA"},
+      {"advapi32.dll", "GetKernelObjectSecurity"},
+      {"advapi32.dll", "SetKernelObjectSecurity"},
+      {"advapi32.dll", "ImpersonateNamedPipeClient"},
+      {"psapi.dll", "GetPerformanceInfo"}, {"psapi.dll", "QueryWorkingSetEx"},
+      {"dbghelp.dll", "SymGetSearchPathW"}, {"dbghelp.dll", "SymGetSearchPathA"},
+      {"dbghelp.dll", "SymSetSearchPathW"}, {"dbghelp.dll", "SymSetSearchPathA"},
+      {"user32.dll", "CreateDesktopW"}, {"user32.dll", "CreateDesktopA"},
+      {"user32.dll", "CloseDesktop"}, {"user32.dll", "CreateWindowStationW"},
+      {"user32.dll", "CreateWindowStationA"},
+      {"user32.dll", "CloseWindowStation"}, {"user32.dll", "keybd_event"},
+      {"gdi32.dll", "GetCharacterPlacementA"},
+      {"gdi32.dll", "GetCharacterPlacementW"},
+      {"gdi32.dll", "GetFontLanguageInfo"}, {"gdi32.dll", "GetGlyphOutlineA"},
+  };
+  bool all = true;
+  for (const named& n : names)
+    if (!trt_resolve_module(nullptr, n.mod, n.name, 0)) all = false;
+  check(all, "run102 Umineko/OMORI/Undertale surface resolves from bridge");
+  check(trt_abi_arg_count("winmm", "midiStreamOpen") == 6 &&
+            trt_abi_arg_count("winmm", "midiStreamOut") == 3 &&
+            trt_abi_arg_count("winmm", "midiStreamProperty") == 3 &&
+            trt_abi_arg_count("kernel32", "CreateRemoteThread") == 7 &&
+            trt_abi_arg_count("kernel32", "QueryDosDeviceW") == 3 &&
+            trt_abi_arg_count("advapi32", "GetKernelObjectSecurity") == 5 &&
+            trt_abi_arg_count("advapi32", "ImpersonateNamedPipeClient") == 1 &&
+            trt_abi_arg_count("psapi", "GetPerformanceInfo") == 2 &&
+            trt_abi_arg_count("psapi", "QueryWorkingSetEx") == 3 &&
+            trt_abi_arg_count("dbghelp", "SymGetSearchPathW") == 3 &&
+            trt_abi_arg_count("dbghelp", "SymSetSearchPathW") == 2 &&
+            trt_abi_arg_count("user32", "CreateDesktopW") == 6 &&
+            trt_abi_arg_count("user32", "CreateWindowStationW") == 4 &&
+            trt_abi_arg_count("user32", "keybd_event") == 4 &&
+            trt_abi_arg_count("gdi32", "GetCharacterPlacementA") == 6 &&
+            trt_abi_arg_count("gdi32", "GetFontLanguageInfo") == 1 &&
+            trt_abi_arg_count("msvcrt", "_filbuf") == 1 &&
+            trt_abi_arg_count("msvcrt", "_flsbuf") == 2 &&
+            trt_abi_arg_count("msvcrt", "_isctype") == 2 &&
+            trt_abi_arg_count("msvcrt", "_stricoll") == 2,
+        "run102 x86 arity exact");
+
+  // midiStream lifecycle + property round-trip + header consumption.
+  auto ms_open = resolve_fn<u32(TRT_GUEST_ABI*)(void**, u32*, u32, u64, u64,
+                                                 u32)>("winmm.dll",
+                                                       "midiStreamOpen");
+  auto ms_close = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>("winmm.dll",
+                                                         "midiStreamClose");
+  auto ms_out = resolve_fn<u32(TRT_GUEST_ABI*)(void*, void*, u32)>(
+      "winmm.dll", "midiStreamOut");
+  auto ms_prop = resolve_fn<u32(TRT_GUEST_ABI*)(void*, u8*, u32)>(
+      "winmm.dll", "midiStreamProperty");
+  auto ms_restart = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>(
+      "winmm.dll", "midiStreamRestart");
+  auto ms_stop = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>("winmm.dll",
+                                                        "midiStreamStop");
+  if (ms_open && ms_close && ms_out && ms_prop && ms_restart && ms_stop) {
+    void* hms = nullptr;
+    u32 dev = 0xFFFFFFFFu;  // MIDI_MAPPER
+    check(ms_open(&hms, &dev, 0, 0, 0, 0) == 0 && hms && dev == 0,
+          "run102 midiStreamOpen maps MAPPER to device 0");
+    u32 bad_dev = 7;
+    void* bad_h = nullptr;
+    check(ms_open(&bad_h, &bad_dev, 0, 0, 0, 0) == 2,
+          "run102 midiStreamOpen bad device is MMSYSERR_BADDEVICEID");
+    u8 prop[8] = {};
+    u32 cb = 8, val = 480;
+    memcpy(prop, &cb, 4); memcpy(prop + 4, &val, 4);
+    check(ms_prop(hms, prop, 0x80000001u) == 0,  // MIDIPROP_SET|TIMEDIV
+          "run102 midiStreamProperty set timediv");
+    val = 0; memcpy(prop + 4, &val, 4);
+    check(ms_prop(hms, prop, 1) == 0 && memcpy(&val, prop + 4, 4) && val == 480,
+          "run102 midiStreamProperty get timediv round-trips");
+    check(ms_prop(hms, prop, 99) == 11,
+          "run102 midiStreamProperty unknown property rejected");
+    u8 hdr[64] = {};
+    u32 hdr_flags = 0x12;  // MHDR_PREPARED | MHDR_INQUEUE at +24
+    memcpy(hdr + 24, &hdr_flags, 4);
+    check(ms_restart(hms) == 0 && ms_out(hms, hdr, sizeof(hdr)) == 0 &&
+              ms_stop(hms) == 0,
+          "run102 midiStream restart/out/stop");
+    memcpy(&hdr_flags, hdr + 24, 4);
+    check((hdr_flags & 1) && !(hdr_flags & 0x10),
+          "run102 midiStreamOut marks MHDR_DONE, clears INQUEUE");
+    check(ms_close(hms) == 0 && ms_close(hms) == 4,
+          "run102 midiStreamClose then double-close is INVALHANDLE");
+  }
+
+  // psapi performance info + working-set residency.
+  auto perf = resolve_fn<int(TRT_GUEST_ABI*)(void*, u32)>(
+      "psapi.dll", "GetPerformanceInfo");
+  if (perf) {
+    u8 buf[144] = {};
+    check(perf(buf, sizeof(buf)) == 1, "run102 psapi GetPerformanceInfo");
+    u32 got_cb = 0;
+    memcpy(&got_cb, buf, 4);
+    check(got_cb == 144, "run102 PERFORMANCE_INFORMATION cb filled");
+    check(perf(buf, 8) == 0, "run102 GetPerformanceInfo small cb fails");
+  }
+  auto ws = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*, u32)>(
+      "psapi.dll", "QueryWorkingSetEx");
+  if (ws) {
+    u8 entry[16] = {};
+    void* addr = (void*)&test_run102_umineko_omori_undertale;
+    memcpy(entry, &addr, 8);
+    check(ws(nullptr, entry, sizeof(entry)) == 1,
+          "run102 QueryWorkingSetEx answers");
+  }
+
+  // dbghelp search path round-trip.
+  auto sym_init = resolve_fn<int(TRT_GUEST_ABI*)(void*, const u16*, int)>(
+      "dbghelp.dll", "SymInitializeW");
+  auto sym_set = resolve_fn<int(TRT_GUEST_ABI*)(void*, const u16*)>(
+      "dbghelp.dll", "SymSetSearchPathW");
+  auto sym_get = resolve_fn<int(TRT_GUEST_ABI*)(void*, u16*, u32)>(
+      "dbghelp.dll", "SymGetSearchPathW");
+  if (sym_init && sym_set && sym_get) {
+    void* proc = (void*)(uintptr_t)0x102102;
+    check(sym_init(proc, nullptr, 0) == 1, "run102 SymInitializeW");
+    const u16 path[] = {'C', ':', '\\', 's', 'y', 'm', 0};
+    check(sym_set(proc, path) == 1, "run102 SymSetSearchPathW");
+    u16 out[64] = {};
+    check(sym_get(proc, out, 64) == 1 && out[0] == 'C' && out[3] == 's' &&
+              out[6] == 0,
+          "run102 SymGetSearchPathW round-trips");
+    u16 tiny[2] = {};
+    check(sym_get(proc, tiny, 2) == 0,
+          "run102 SymGetSearchPathW small buffer fails");
+  }
+
+  // kernel32 name/device/remote-thread validation.
+  auto comp_ex = resolve_fn<int(TRT_STDCALL*)(u32, u16*, u32*)>(
+      "kernel32.dll", "GetComputerNameExW");
+  if (comp_ex) {
+    u16 name[64] = {};
+    u32 size = 64;
+    check(comp_ex(1, name, &size) == 1 && size > 0 && name[size] == 0,
+          "run102 GetComputerNameExW DnsHostname");
+    size = 64;
+    check(comp_ex(2, name, &size) == 1 && size == 0,
+          "run102 GetComputerNameExW DnsDomain empty");
+    size = 1;
+    check(comp_ex(1, name, &size) == 0 && size > 1,
+          "run102 GetComputerNameExW reports required size");
+  }
+  auto qdd = resolve_fn<u32(TRT_STDCALL*)(const u16*, u16*, u32)>(
+      "kernel32.dll", "QueryDosDeviceW");
+  if (qdd) {
+    u16 target[256] = {};
+    const u32 n = qdd(nullptr, target, 256);
+    check(n > 4 && target[0] == 'C' && target[2] == 0 && target[n - 1] == 0,
+          "run102 QueryDosDeviceW lists drives double-null");
+    const u16 c_drive[] = {'C', ':', 0};
+    const u32 m = qdd(c_drive, target, 256);
+    check(m > 2 && target[0] == '\\' && target[m - 1] == 0,
+          "run102 QueryDosDeviceW C: resolves to device path");
+    const u16 nope[] = {'Q', ':', 0};
+    check(qdd(nope, target, 256) == 0,
+          "run102 QueryDosDeviceW unknown drive fails");
+  }
+  auto remote = resolve_fn<u64(TRT_STDCALL*)(void*, void*, u64, void*, void*,
+                                             u32, u32*)>(
+      "kernel32.dll", "CreateRemoteThread");
+  if (remote)
+    check(remote((void*)(uintptr_t)0x1234, nullptr, 0, nullptr, nullptr, 0,
+                 nullptr) == 0,
+          "run102 CreateRemoteThread other process is invalid handle");
+
+  // advapi32 security descriptor round-trip + impersonation failure.
+  auto set_sd = resolve_fn<int(TRT_GUEST_ABI*)(void*, u32, const void*)>(
+      "advapi32.dll", "SetKernelObjectSecurity");
+  auto get_sd = resolve_fn<int(TRT_GUEST_ABI*)(void*, u32, void*, u32, u32*)>(
+      "advapi32.dll", "GetKernelObjectSecurity");
+  auto impersonate = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "advapi32.dll", "ImpersonateNamedPipeClient");
+  if (set_sd && get_sd) {
+    void* handle = (void*)(uintptr_t)0x102999;
+    u8 sd[20] = {1, 0, 0x00, 0x80};
+    check(set_sd(handle, 4, sd) == 1, "run102 SetKernelObjectSecurity");
+    u8 out[64] = {};
+    u32 needed = 0;
+    check(get_sd(handle, 4, out, sizeof(out), &needed) == 1 &&
+              needed == 20 && out[0] == 1,
+          "run102 GetKernelObjectSecurity round-trips");
+    check(get_sd(handle, 4, out, 4, &needed) == 0 && needed == 20,
+          "run102 GetKernelObjectSecurity small buffer reports needed");
+  }
+  if (impersonate)
+    check(impersonate(nullptr) == 0,
+          "run102 ImpersonateNamedPipeClient named failure");
+
+  // user32 desktop/station lifecycle.
+  auto create_desktop = resolve_fn<void*(TRT_STDCALL*)(const u16*, const u16*,
+                                                       void*, u32, u32, void*)>(
+      "user32.dll", "CreateDesktopW");
+  auto close_desktop = resolve_fn<int(TRT_STDCALL*)(void*)>("user32.dll",
+                                                            "CloseDesktop");
+  auto create_station = resolve_fn<void*(TRT_STDCALL*)(const u16*, u32, u32,
+                                                       void*)>(
+      "user32.dll", "CreateWindowStationW");
+  auto close_station = resolve_fn<int(TRT_STDCALL*)(void*)>(
+      "user32.dll", "CloseWindowStation");
+  if (create_desktop && close_desktop && create_station && close_station) {
+    const u16 dname[] = {'D', 'e', 'f', 'a', 'u', 'l', 't', 0};
+    void* desk = create_desktop(dname, nullptr, nullptr, 0, 0x1FF, nullptr);
+    void* station = create_station(dname, 0, 0x1FF, nullptr);
+    check(desk && station && desk != station,
+          "run102 CreateDesktopW/CreateWindowStationW handles");
+    check(close_desktop(station) == 0 && close_station(desk) == 0,
+          "run102 desktop/station close rejects wrong kind");
+    check(close_desktop(desk) == 1 && close_station(station) == 1 &&
+              close_desktop(desk) == 0,
+          "run102 CloseDesktop/CloseWindowStation lifecycle");
+  }
+
+  // gdi32 character placement (x64 GCP_RESULTS layout).
+  auto placement = resolve_fn<u32(TRT_GUEST_ABI*)(void*, const char*, int,
+                                                  int, void*, u32)>(
+      "gdi32.dll", "GetCharacterPlacementA");
+  if (placement) {
+    char out_str[8] = {};
+    u32 order[4] = {};
+    i32 dx[4] = {}, caret[4] = {};
+    u8 results[64] = {};
+    u32 struct_size = 64;
+    memcpy(results, &struct_size, 4);
+    void* fields[] = {out_str, order, dx, caret, nullptr, nullptr};
+    for (int i = 0; i < 6; ++i) memcpy(results + 8 + i * 8, &fields[i], 8);
+    const u32 extent = placement(nullptr, "abc", 3, 0, results, 0);
+    check(extent != 0 && (extent & 0xFFFFu) > 0,
+          "run102 GetCharacterPlacementA extent");
+    check(memcmp(out_str, "abc", 3) == 0 && order[0] == 0 && order[2] == 2 &&
+              dx[0] > 0 && caret[0] == 0 && caret[2] == 2 * dx[0],
+          "run102 GetCharacterPlacementA fills out/order/dx/caret");
+    u32 nglyphs = 0;
+    memcpy(&nglyphs, results + 56, 4);
+    check(nglyphs == 3, "run102 GetCharacterPlacementA nGlyphs");
+  }
+  auto font_lang = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>(
+      "gdi32.dll", "GetFontLanguageInfo");
+  if (font_lang)
+    check(font_lang(nullptr) == 0, "run102 GetFontLanguageInfo Latin font");
+
+  // msvcrt classification table + collation.
+  auto isctype = resolve_fn<i32(TRT_GUEST_ABI*)(i32, i32)>("msvcrt.dll",
+                                                           "_isctype");
+  auto stricoll = resolve_fn<i32(TRT_GUEST_ABI*)(const char*, const char*)>(
+      "msvcrt.dll", "_stricoll");
+  if (isctype)
+    check(isctype('A', 0x0001) != 0 && isctype('a', 0x0001) == 0 &&
+              isctype('5', 0x0004) != 0 && isctype(-1, 0xFFFF) == 0,
+          "run102 _isctype masks");
+  if (stricoll)
+    check(stricoll("Umineko", "umineko") == 0 && stricoll("a", "B") < 0,
+          "run102 _stricoll case-insensitive");
+  void* pctype_export = trt_resolve_module(nullptr, "msvcrt.dll", "_pctype", 0);
+  if (pctype_export) {
+    const u16* table = *(u16* const*)pctype_export;
+    check(table && (table['A' + 1] & 0x0001) && (table['5' + 1] & 0x0004),
+          "run102 _pctype table classifies");
+  }
+}
+
 static void test_run96_outlast() {
   // Outlast (0.2.52.0): OLGame PE64 host-faulted in native_mapping on
   // steam_api SteamGameServerNetworking/Utils + d3dx11_43 D3DX11CheckVersion
@@ -11349,6 +11631,7 @@ int main(int argc, char** argv) {
   test_run95_hl_tetrio_os_fallback();
   test_run101_shlwapi_strcmp();
   test_run96_outlast();
+  test_run102_umineko_omori_undertale();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

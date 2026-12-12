@@ -958,6 +958,47 @@ i32 TRT_GUEST_ABI crt_tolower(i32 c)  { return (c == -1) ? -1 : tolower((u8)c); 
 i32 TRT_GUEST_ABI crt_toupper(i32 c)  { return (c == -1) ? -1 : toupper((u8)c); }
 u16 TRT_GUEST_ABI crt_towlower(u16 c) { return (c < 128) ? (u16)tolower((u8)c) : c; }
 u16 TRT_GUEST_ABI crt_towupper(u16 c) { return (c < 128) ? (u16)toupper((u8)c) : c; }
+// Run 102: _pctype is the classic 257-entry classification table (index
+// c+1, so EOF at [0]); _isctype tests a character against a mask of the
+// same _UPPER/_LOWER/... bits the table carries.
+static u16 g_pctype_table[257];
+static bool g_pctype_ready = false;
+static u16* pctype_table() {
+  if (!g_pctype_ready) {
+    g_pctype_ready = true;
+    for (int c = -1; c < 256; ++c) {
+      u16 mask = 0;
+      if (c >= 0) {
+        if (isupper(c)) mask |= 0x0001;
+        if (islower(c)) mask |= 0x0002;
+        if (isdigit(c)) mask |= 0x0004;
+        if (isspace(c)) mask |= 0x0008;
+        if (ispunct(c)) mask |= 0x0010;
+        if (iscntrl(c)) mask |= 0x0020;
+        if (c == ' ')   mask |= 0x0040;
+        if (isxdigit(c)) mask |= 0x0080;
+        if (isalpha(c)) mask |= 0x0100;
+      }
+      g_pctype_table[c + 1] = mask;
+    }
+  }
+  return g_pctype_table;
+}
+u16* g_pctype_ptr = pctype_table();  // _pctype data export
+i32 TRT_GUEST_ABI crt__isctype(i32 c, i32 mask) {
+  if (c < -1 || c > 255) return 0;
+  return (pctype_table()[c + 1] & (u16)mask) ? 1 : 0;
+}
+i32 TRT_GUEST_ABI crt__stricoll(const char* a, const char* b) {
+  if (!a) a = "";
+  if (!b) b = "";
+  while (*a && *b) {
+    const int d = tolower((u8)*a) - tolower((u8)*b);
+    if (d) return d;
+    ++a; ++b;
+  }
+  return tolower((u8)*a) - tolower((u8)*b);
+}
 i32 TRT_GUEST_ABI crt_iswctype(u16 c, u16 desc) {
   if (c >= 128) return 0;
   u16 mask = 0;
@@ -1595,6 +1636,11 @@ i32 TRT_GUEST_ABI crt_fgetc(void* gf) {
 i32 TRT_GUEST_ABI crt_getc(void* gf) {
   return crt_fgetc(gf);
 }
+// Run 102 (Umineko os-fallback): the legacy buffer-refill pair the old
+// getc/putc macros call when the inline buffer empties/fills.
+i32 TRT_GUEST_ABI crt_fputc(i32 c, void* gf);
+i32 TRT_GUEST_ABI crt__filbuf(void* gf) { return crt_fgetc(gf); }
+i32 TRT_GUEST_ABI crt__flsbuf(i32 c, void* gf) { return crt_fputc(c, gf); }
 i32 TRT_GUEST_ABI crt_ungetc(i32 c, void* gf) {
   FILE* osf = os_file_of(gf);
   return osf ? ungetc(c, osf) : EOF;
@@ -3369,7 +3415,12 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"__dllonexit", (void*)&crt___dllonexit},
     {"_open", (void*)&crt__open},
     {"fgetc", (void*)&crt_fgetc},
-    {"_adjust_fdiv", (void*)&g_msvcrt_adjust_fdiv},
+    {"_adjust_fdiv", (void*)&g_msvcrt_adjust_fdiv},    {"_filbuf", (void*)&crt__filbuf},
+    {"_flsbuf", (void*)&crt__flsbuf},
+    {"_isctype", (void*)&crt__isctype},
+    {"_stricoll", (void*)&crt__stricoll},
+    {"_pctype", (void*)&g_pctype_ptr},
+
     {"_environ", (void*)&g_msvcrt_environ},
     {"__CppXcptFilter", (void*)&crt___CppXcptFilter},
     {"__C_specific_handler", (void*)&trt_crt_C_specific_handler},

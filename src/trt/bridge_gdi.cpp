@@ -2887,6 +2887,66 @@ u32 TRT_GUEST_ABI trt_GetGlyphOutlineW(void* hdc, u32 uChar, u32 fuFormat,
   return (u32)-1;  // GDI_ERROR
 }
 
+// Run 102 (Undertale os-fallback): GetCharacterPlacement over the model
+// font — identity order (no complex-script reordering), per-character
+// advances from the selected font metrics, caret positions cumulative.
+// GCP_RESULTS pointer fields sit at x64 offsets when lStructSize says so,
+// x86 (32-bit guest pointers) otherwise.
+static u32 gdi_character_placement(void* hdc, const void* str, int count,
+                                   int max_extent, void* results, u32 flags,
+                                   bool wide) {
+  (void)max_extent; (void)flags;
+  if (!str || count < 0) return 0;
+  int n = count;
+  if (n == 0) {  // count 0: null-terminated string
+    if (wide) { const u16* s = (const u16*)str; while (s[n]) ++n; }
+    else { const char* s = (const char*)str; while (s[n]) ++n; }
+  }
+  gdi_font_metrics m;
+  gdi_metrics(hdc, &m);
+  if (results) {
+    u8* r = (u8*)results;
+    u32 struct_size = 0;
+    memcpy(&struct_size, r, 4);
+    const bool x64 = struct_size >= 64;
+    auto field = [&](int idx) -> void* {
+      if (x64) { void* p = nullptr; memcpy(&p, r + 8 + idx * 8, 8); return p; }
+      u32 p = 0; memcpy(&p, r + 4 + idx * 4, 4);
+      return (void*)(uintptr_t)p;
+    };
+    // lpOutString, lpOrder, lpDx, lpCaretPos, lpClass, lpGlyphs
+    if (void* out = field(0)) {
+      if (wide) memcpy(out, str, (size_t)n * 2);
+      else memcpy(out, str, (size_t)n);
+    }
+    if (u32* order = (u32*)field(1))
+      for (int i = 0; i < n; ++i) order[i] = (u32)i;
+    if (i32* dx = (i32*)field(2))
+      for (int i = 0; i < n; ++i) dx[i] = m.ave_w;
+    if (i32* caret = (i32*)field(3))
+      for (int i = 0; i < n; ++i) caret[i] = i * m.ave_w;
+    if (char* cls = (char*)field(4))
+      for (int i = 0; i < n; ++i) cls[i] = 0;
+    if (u16* glyphs = (u16*)field(5))
+      for (int i = 0; i < n; ++i)
+        glyphs[i] = wide ? ((const u16*)str)[i] : (u8)((const char*)str)[i];
+    const u32 n_off = x64 ? 56 : 28;  // nGlyphs, then nMaxFit
+    u32 ng = (u32)n;
+    memcpy(r + n_off, &ng, 4);
+    memcpy(r + n_off + 4, &ng, 4);
+  }
+  const u32 width = (u32)(n * m.ave_w);
+  return (width & 0xFFFFu) | ((u32)(m.height & 0xFFFF) << 16);
+}
+u32 TRT_GUEST_ABI trt_GetCharacterPlacementA(void* hdc, const char* str,
+                                             int count, int max_extent,
+                                             void* results, u32 flags) {
+  return gdi_character_placement(hdc, str, count, max_extent, results, flags,
+                                 false);
+}
+// The model font is a Latin font: no reordering/glyphing flags apply.
+u32 TRT_GUEST_ABI trt_GetFontLanguageInfo(void* /*hdc*/) { return 0; }
+
 // GetKerningPairsW: kerning pairs not available.
 u32 TRT_GUEST_ABI trt_GetKerningPairsW(void* hdc, u32 nPairs, void* lpkrnpair) {
   (void)hdc; (void)nPairs; (void)lpkrnpair;
@@ -3151,6 +3211,9 @@ int trt_bridge_register_gdi(void) {
       {"ExtTextOutA", (void*)&trt_ExtTextOutA},
       {"ExtEscape", (void*)&trt_ExtEscape},
       {"GetGlyphOutlineW", (void*)&trt_GetGlyphOutlineW},
+      {"GetGlyphOutlineA", (void*)&trt_GetGlyphOutlineW},
+      {"GetCharacterPlacementA", (void*)&trt_GetCharacterPlacementA},
+      {"GetFontLanguageInfo", (void*)&trt_GetFontLanguageInfo},
       {"GetKerningPairsW", (void*)&trt_GetKerningPairsW},
       // Palette and font-metric surface: real palette objects & DIB color table storage.
       {"CreatePalette", (void*)&trt_CreatePalette},

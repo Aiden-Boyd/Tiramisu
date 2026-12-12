@@ -2996,12 +2996,87 @@ void TRT_STDCALL trt_NotifyWinEvent(u32 event, void* hwnd, i32 idObject, i32 idC
 }
 
 // ---- Input / Dialog / Menu / Clipboard gaps (Cuphead & desktop parity) ----
+// Run 102 (OMORI/Undertale os-fallback): one desktop on one window
+// station, as real named records with validated close; keybd_event is
+// the legacy spelling of a single keyboard INPUT through SendInput.
+namespace {
+struct desktop_rec { bool used; bool station; char name[64]; };
+desktop_rec g_desktops[16];
+void* desktop_alloc(bool station, const char* name) {
+  for (u32 i = 0; i < 16; ++i) {
+    if (g_desktops[i].used) continue;
+    g_desktops[i].used = true;
+    g_desktops[i].station = station;
+    snprintf(g_desktops[i].name, sizeof(g_desktops[i].name), "%s",
+             name ? name : "");
+    return (void*)(uintptr_t)(0xDE570000ull | i);
+  }
+  return nullptr;
+}
+desktop_rec* desktop_of(void* h, bool station) {
+  const u64 v = (u64)(uintptr_t)h;
+  if ((v >> 16) != 0xDE57ull || (v & 0xFFFFull) >= 16) return nullptr;
+  desktop_rec* r = &g_desktops[v & 0xFFFFull];
+  return (r->used && r->station == station) ? r : nullptr;
+}
+}  // namespace
+void* TRT_STDCALL trt_CreateDesktopW(const u16* name, const u16* /*device*/,
+                                     void* /*devmode*/, u32 /*flags*/,
+                                     u32 /*access*/, void* /*sa*/) {
+  char narrow[64] = {};
+  if (name)
+    for (u32 i = 0; name[i] && i + 1 < sizeof(narrow); ++i)
+      narrow[i] = (char)name[i];
+  return desktop_alloc(false, narrow);
+}
+void* TRT_STDCALL trt_CreateDesktopA(const char* name, const char* /*device*/,
+                                     void* /*devmode*/, u32 /*flags*/,
+                                     u32 /*access*/, void* /*sa*/) {
+  return desktop_alloc(false, name);
+}
+int TRT_STDCALL trt_CloseDesktop(void* h) {
+  desktop_rec* r = desktop_of(h, false);
+  if (!r) { trt_SetLastError(6); return 0; }
+  r->used = false;
+  return 1;
+}
+void* TRT_STDCALL trt_CreateWindowStationW(const u16* name, u32 /*flags*/,
+                                           u32 /*access*/, void* /*sa*/) {
+  char narrow[64] = {};
+  if (name)
+    for (u32 i = 0; name[i] && i + 1 < sizeof(narrow); ++i)
+      narrow[i] = (char)name[i];
+  return desktop_alloc(true, narrow);
+}
+void* TRT_STDCALL trt_CreateWindowStationA(const char* name, u32 /*flags*/,
+                                           u32 /*access*/, void* /*sa*/) {
+  return desktop_alloc(true, name);
+}
+int TRT_STDCALL trt_CloseWindowStation(void* h) {
+  desktop_rec* r = desktop_of(h, true);
+  if (!r) { trt_SetLastError(6); return 0; }
+  r->used = false;
+  return 1;
+}
+void TRT_STDCALL trt_keybd_event(u8 vk, u8 scan, u32 flags, u64 extra);
 u32 TRT_STDCALL trt_SendInput(u32 cInputs, void* pInputs, int cbSize) {
   if (!pInputs || cbSize <= 0) {
     trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
     return 0;
   }
   return cInputs;
+}
+
+void TRT_STDCALL trt_keybd_event(u8 vk, u8 scan, u32 flags, u64 extra) {
+  // INPUT {type=INPUT_KEYBOARD(1), ki{wVk,wScan,dwFlags,time,dwExtraInfo}}
+  struct { u32 type; u32 pad; u16 vk; u16 scan; u32 flags; u32 time;
+           u64 extra; } input{};
+  input.type = 1;
+  input.vk = vk;
+  input.scan = scan;
+  input.flags = flags;
+  input.extra = extra;
+  trt_SendInput(1, &input, (int)sizeof(input));
 }
 
 u32 TRT_STDCALL trt_WaitForInputIdle(void* hProcess, u32 dwMilliseconds) {
@@ -3776,6 +3851,13 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"UnhookWinEvent", (void*)&trt_UnhookWinEvent},
   {"NotifyWinEvent", (void*)&trt_NotifyWinEvent},
   {"SendInput", (void*)&trt_SendInput},
+  {"CreateDesktopW", (void*)&trt_CreateDesktopW},
+  {"CreateDesktopA", (void*)&trt_CreateDesktopA},
+  {"CloseDesktop", (void*)&trt_CloseDesktop},
+  {"CreateWindowStationW", (void*)&trt_CreateWindowStationW},
+  {"CreateWindowStationA", (void*)&trt_CreateWindowStationA},
+  {"CloseWindowStation", (void*)&trt_CloseWindowStation},
+  {"keybd_event", (void*)&trt_keybd_event},
   {"WaitForInputIdle", (void*)&trt_WaitForInputIdle},
   {"CopyImage", (void*)&trt_CopyImage},
   {"DragDetect", (void*)&trt_DragDetect},

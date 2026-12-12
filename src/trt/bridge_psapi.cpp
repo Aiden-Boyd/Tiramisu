@@ -254,6 +254,42 @@ int TRT_GUEST_ABI psapi_GetProcessMemoryInfo(void* proc, void* info, u32 cb) {
   return 0;
 }
 
+// OMORI (0.2.52.0) named PSAPI!GetPerformanceInfo + QueryWorkingSetEx
+// os-fallback: the K32-prefixed kernel32 twin already existed, the psapi
+// names did not. GetPerformanceInfo forwards to that implementation;
+// QueryWorkingSetEx answers per-page residency from the real guest image
+// registry (a page inside a loaded image is resident, anything else is
+// not), in the 16-byte x64 entry layout this bridge already uses.
+extern "C" int TRT_STDCALL trt_K32GetPerformanceInfo(void* info, u32 cb);
+int TRT_GUEST_ABI psapi_GetPerformanceInfo(void* info, u32 cb) {
+  return trt_K32GetPerformanceInfo(info, cb);
+}
+int TRT_GUEST_ABI psapi_QueryWorkingSetEx(void* /*proc*/, void* pv, u32 cb) {
+  if (!pv || cb < 16) return 0;
+  const u32 n = cb / 16;
+  for (u32 i = 0; i < n; ++i) {
+    u8* entry = (u8*)pv + (size_t)i * 16;
+    void* addr = nullptr;
+    memcpy(&addr, entry, sizeof(addr));
+    u64 flags = 0;  // Valid=0 until proven resident
+    const int images = trt_images_count();
+    for (int m = 0; m < images; ++m) {
+      trt_image* im = trt_images_nth(m);
+      if (!im || !im->base) continue;
+      const uintptr_t base = (uintptr_t)im->base;
+      const uintptr_t at = (uintptr_t)addr;
+      if (at >= base && at < base + (uintptr_t)im->size_of_image) {
+        // Valid(1) | ShareCount(1<<1) | Win32Protection(PAGE_EXECUTE_READWRITE
+        // 0x40 << 4) | Shared(1<<15)
+        flags = 1ull | (1ull << 1) | (0x40ull << 4) | (1ull << 15);
+        break;
+      }
+    }
+    memcpy(entry + 8, &flags, 8);
+  }
+  return 1;
+}
+
 int trt_bridge_register_psapi(void) {
   static const trt_named_fn k_fns[] = {
       {"K32EnumProcessModules", (void*)&psapi_K32EnumProcessModules},
@@ -269,6 +305,9 @@ int trt_bridge_register_psapi(void) {
       {"K32GetModuleInformation", (void*)&psapi_GetModuleInformation},
       {"EnumProcesses", (void*)&psapi_EnumProcesses},
       {"GetProcessMemoryInfo", (void*)&psapi_GetProcessMemoryInfo},
+      {"GetPerformanceInfo", (void*)&psapi_GetPerformanceInfo},
+      {"QueryWorkingSetEx", (void*)&psapi_QueryWorkingSetEx},
+      {"K32QueryWorkingSetEx", (void*)&psapi_QueryWorkingSetEx},
   };
   trt_module_register("psapi.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

@@ -1437,6 +1437,63 @@ u32 TRT_GUEST_ABI reg_TraceMessage(u64 /*handle*/, u32 /*flags*/,
                                    const void* /*guid*/, u16 /*num*/, ...) {
   return 0;  // ERROR_SUCCESS
 }
+// Run 102 (OMORI os-fallback): kernel-object security descriptors are
+// stored per handle (Set then Get round-trips the exact bytes); an unset
+// handle answers the minimal self-relative descriptor. Pipe-client
+// impersonation has no client identity to assume: named failure.
+namespace {
+struct kobj_sd { void* handle; u32 len; u8 bytes[512]; };
+kobj_sd g_kobj_sd[16];
+}  // namespace
+int TRT_GUEST_ABI reg_SetKernelObjectSecurity(void* handle, u32 /*info*/,
+                                              const void* sd) {
+  if (!handle || !sd) { trt_SetLastError(87); return 0; }
+  if (*(const u8*)sd != 1) { trt_SetLastError(1337); return 0; }  // bad revision
+  kobj_sd* slot = nullptr;
+  for (auto& e : g_kobj_sd) if (e.handle == handle) slot = &e;
+  if (!slot)
+    for (auto& e : g_kobj_sd) if (!e.handle) { slot = &e; break; }
+  if (!slot) { trt_SetLastError(8); return 0; }  // ERROR_NOT_ENOUGH_MEMORY
+  // Self-relative length is not in the header; store the 20-byte header
+  // plus any DACL/SACL/owner/group spans the offsets name, capped.
+  const u8* b = (const u8*)sd;
+  u32 len = 20;
+  const u16 control = (u16)(b[2] | (b[3] << 8));
+  if (control & 0x8000) {  // SE_SELF_RELATIVE: offsets are real
+    for (int i = 0; i < 4; ++i) {
+      u32 off = 0;
+      memcpy(&off, b + 4 + i * 4, 4);
+      if (off > len && off < 512) len = off + 64 < 512 ? off + 64 : 512;
+    }
+  }
+  slot->handle = handle;
+  slot->len = len;
+  memcpy(slot->bytes, sd, len);
+  return 1;
+}
+int TRT_GUEST_ABI reg_GetKernelObjectSecurity(void* handle, u32 /*info*/,
+                                              void* sd, u32 len,
+                                              u32* needed) {
+  if (!handle) { trt_SetLastError(6); return 0; }
+  const u8* src = nullptr;
+  u32 src_len = 20;
+  static const u8 k_min_sd[20] = {1, 0, 0x00, 0x80};  // rev1, self-relative
+  src = k_min_sd;
+  for (auto& e : g_kobj_sd)
+    if (e.handle == handle) { src = e.bytes; src_len = e.len; }
+  if (needed) *needed = src_len;
+  if (!sd || len < src_len) {
+    trt_SetLastError(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  memcpy(sd, src, src_len);
+  return 1;
+}
+int TRT_GUEST_ABI reg_ImpersonateNamedPipeClient(void* /*pipe*/) {
+  // No pipe client identity exists in the single-guest runtime.
+  trt_SetLastError(1008);  // ERROR_NO_TOKEN
+  return 0;
+}
 u32 TRT_GUEST_ABI reg_EventActivityIdControl(u32 ctrl, void* guid) {
   if (!guid) return 87;
   if (ctrl == 1 || ctrl == 3 || ctrl == 4) memset(guid, 0, 16);
@@ -3830,6 +3887,9 @@ int trt_bridge_register_registry(void) {
       {"EventWriteString", (void*)&reg_EventWriteString},
       {"EventSetInformation", (void*)&reg_EventSetInformation},
       {"TraceMessage", (void*)&reg_TraceMessage},
+      {"GetKernelObjectSecurity", (void*)&reg_GetKernelObjectSecurity},
+      {"SetKernelObjectSecurity", (void*)&reg_SetKernelObjectSecurity},
+      {"ImpersonateNamedPipeClient", (void*)&reg_ImpersonateNamedPipeClient},
       {"EventActivityIdControl", (void*)&reg_EventActivityIdControl},
       {"EnumDynamicTimeZoneInformation",
        (void*)&reg_EnumDynamicTimeZoneInformation},

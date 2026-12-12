@@ -2605,6 +2605,126 @@ int TRT_STDCALL trt_K32GetPerformanceInfo(void* pPerformanceInformation,
   return 1;
 }
 
+// ---- Run 102 (OMORI os-fallback): remote thread / computer name / DOS dev
+// The guest is the only process, so CreateRemoteThread on the current
+// process is exactly CreateThread; any other process handle is invalid.
+u64 TRT_STDCALL trt_CreateRemoteThread(void* proc, void* attrs,
+                                       u64 stack_size, void* routine,
+                                       void* param, u32 flags, u32* tid) {
+  if (proc && proc != (void*)(uintptr_t)-1) {
+    trt_SetLastError(6);  // ERROR_INVALID_HANDLE: no other process exists
+    return 0;
+  }
+  return trt_CreateThread(attrs, (void*)(uintptr_t)stack_size, routine, param,
+                          flags, tid);
+}
+u64 TRT_STDCALL trt_CreateRemoteThreadEx(void* proc, void* attrs,
+                                         u64 stack_size, void* routine,
+                                         void* param, u32 flags,
+                                         void* attr_list, u32* tid) {
+  (void)attr_list;  // attribute list contents do not change the thread
+  return trt_CreateRemoteThread(proc, attrs, stack_size, routine, param,
+                                flags, tid);
+}
+// GetComputerNameEx: NetBIOS/DNS host names are the one host name the
+// runtime reports (COMPUTERNAME or TIRAMISU, as GetComputerNameW); the DNS
+// domain is empty (no domain membership on the console).
+static const char* gap_computer_name(u32 name_type) {
+  if (name_type == 2 || name_type == 7) return "";  // DnsDomain / PhysicalDnsDomain
+  const char* host = getenv("COMPUTERNAME");
+  return host ? host : "TIRAMISU";
+}
+int TRT_STDCALL trt_GetComputerNameExW(u32 name_type, u16* buf, u32* size) {
+  if (name_type > 7 || !size) { trt_SetLastError(87); return 0; }
+  const char* name = gap_computer_name(name_type);
+  const u32 need = (u32)strlen(name) + 1;
+  if (!buf || *size < need) {
+    *size = need;
+    trt_SetLastError(234);  // ERROR_MORE_DATA
+    return 0;
+  }
+  for (u32 i = 0; i < need; ++i) buf[i] = (u16)(u8)name[i];
+  *size = need - 1;  // characters copied, not counting the null
+  return 1;
+}
+int TRT_STDCALL trt_GetComputerNameExA(u32 name_type, char* buf, u32* size) {
+  if (name_type > 7 || !size) { trt_SetLastError(87); return 0; }
+  const char* name = gap_computer_name(name_type);
+  const u32 need = (u32)strlen(name) + 1;
+  if (!buf || *size < need) {
+    *size = need;
+    trt_SetLastError(234);
+    return 0;
+  }
+  memcpy(buf, name, need);
+  *size = need - 1;
+  return 1;
+}
+// QueryDosDevice: the VFS drives are the DOS devices. A null name lists
+// them double-null-terminated; a drive name resolves to its device path.
+static const char* gap_dos_devices[] = {"C:", "D:", "U:"};
+u32 TRT_STDCALL trt_QueryDosDeviceW(const u16* device, u16* target, u32 cap) {
+  char answer[256];
+  if (!device) {
+    // "C:\0D:\0U:\0\0" built as text, converted below with embedded nulls
+    u32 total = 0;
+    for (const char* d : gap_dos_devices) total += (u32)strlen(d) + 1;
+    total += 1;
+    if (!target || cap < total) { trt_SetLastError(122); return 0; }
+    u32 o = 0;
+    for (const char* d : gap_dos_devices) {
+      for (u32 i = 0; d[i]; ++i) target[o++] = (u16)(u8)d[i];
+      target[o++] = 0;
+    }
+    target[o++] = 0;
+    return total;
+  }
+  bool known = false;
+  for (const char* d : gap_dos_devices)
+    if (gap_u16_ieq(device, d)) known = true;
+  if (!known) { trt_SetLastError(2); return 0; }  // ERROR_FILE_NOT_FOUND
+  snprintf(answer, sizeof(answer), "\\Device\\TiramisuVolume%c",
+           (char)(device[0] & 0xFF));
+  const u32 need = (u32)strlen(answer) + 2;  // string + null + final null
+  if (!target || cap < need) { trt_SetLastError(122); return 0; }
+  for (u32 i = 0; answer[i]; ++i) target[i] = (u16)(u8)answer[i];
+  target[need - 2] = 0;
+  target[need - 1] = 0;
+  return need;
+}
+u32 TRT_STDCALL trt_QueryDosDeviceA(const char* device, char* target,
+                                    u32 cap) {
+  if (!device) {
+    u32 total = 0;
+    for (const char* d : gap_dos_devices) total += (u32)strlen(d) + 1;
+    total += 1;
+    if (!target || cap < total) { trt_SetLastError(122); return 0; }
+    u32 o = 0;
+    for (const char* d : gap_dos_devices) {
+      const u32 l = (u32)strlen(d) + 1;
+      memcpy(target + o, d, l);
+      o += l;
+    }
+    target[o++] = 0;
+    return total;
+  }
+  bool known = false;
+  for (const char* d : gap_dos_devices) {
+    u32 i = 0;
+    while (d[i] && device[i] &&
+           (device[i] | 32) == (d[i] | 32)) ++i;
+    if (!d[i] && !device[i]) known = true;
+  }
+  if (!known) { trt_SetLastError(2); return 0; }
+  char answer[256];
+  snprintf(answer, sizeof(answer), "\\Device\\TiramisuVolume%c", device[0]);
+  const u32 need = (u32)strlen(answer) + 2;
+  if (!target || cap < need) { trt_SetLastError(122); return 0; }
+  memcpy(target, answer, need - 1);
+  target[need - 1] = 0;
+  return need;
+}
+
 // ---- Toolhelp module snapshots ---------------------------------------------
 // TH32CS_SNAPMODULE / SNAPMODULE32 walk the REAL guest image registry
 // (images.cpp — the same list K32EnumProcessModules serves): the main exe
@@ -4643,6 +4763,12 @@ static const trt_named_fn k_gap_fns[] = {
   {"ReadProcessMemory", (void*)&trt_ReadProcessMemory},
   {"K32GetProcessMemoryInfo", (void*)&trt_K32GetProcessMemoryInfo},
   {"K32GetPerformanceInfo", (void*)&trt_K32GetPerformanceInfo},
+  {"CreateRemoteThread", (void*)&trt_CreateRemoteThread},
+  {"CreateRemoteThreadEx", (void*)&trt_CreateRemoteThreadEx},
+  {"GetComputerNameExW", (void*)&trt_GetComputerNameExW},
+  {"GetComputerNameExA", (void*)&trt_GetComputerNameExA},
+  {"QueryDosDeviceW", (void*)&trt_QueryDosDeviceW},
+  {"QueryDosDeviceA", (void*)&trt_QueryDosDeviceA},
   {"CreateToolhelp32Snapshot", (void*)&trt_CreateToolhelp32Snapshot},
   {"Process32First", (void*)&trt_ToolhelpNext_fail},
   {"Process32Next", (void*)&trt_ToolhelpNext_fail},

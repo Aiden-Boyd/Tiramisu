@@ -1775,6 +1775,103 @@ u32 TRT_GUEST_ABI trt_midiOutSetVolume(void* hmo, u32 vol) {
   return 0;
 }
 
+// ---- MIDI stream (midiStream*) over the same virtual synth --------------
+// Umineko (0.2.52.0) host-faulted with the whole midiStream family
+// os-fallback. A stream is a timed sequence player on device 0: Open
+// validates the device id in/out, Out consumes a prepared MIDIHDR and
+// marks it MHDR_DONE (firing the CALLBACK_EVENT event like
+// midiOutLongMsg), Property stores/returns the time division and tempo,
+// Restart/Stop/Pause flip the playing state, Close releases the handle.
+namespace {
+struct midistream_state {
+  bool open = false;
+  bool playing = false;
+  u32 timediv = 96;     // ticks per quarter note (MIDIPROPTIMEDIV default)
+  u32 tempo = 500000;   // microseconds per quarter note (120 BPM)
+  void* cb = nullptr;
+  u64 inst = 0;
+  u32 flags = 0;
+};
+midistream_state g_midistream;
+constexpr u64 kMidiStreamHandle = 0x4D49000000000002ull;
+bool midistream_valid(void* h) {
+  return (u64)(uintptr_t)h == kMidiStreamHandle && g_midistream.open;
+}
+}  // namespace
+
+u32 TRT_GUEST_ABI trt_midiStreamOpen(void** ph, u32* puDeviceID, u32 cMidi,
+                                     u64 cb, u64 inst, u32 flags) {
+  (void)cMidi;  // reserved, must be zero on Windows; tolerated here
+  if (!ph || !puDeviceID) return 11;  // MMSYSERR_INVALPARAM
+  if (*puDeviceID != 0 && *puDeviceID != 0xFFFFFFFFu)
+    return 2;  // MMSYSERR_BADDEVICEID (only the virtual synth, or MAPPER)
+  *puDeviceID = 0;
+  g_midistream = midistream_state{};
+  g_midistream.open = true;
+  g_midistream.cb = (void*)cb;
+  g_midistream.inst = inst;
+  g_midistream.flags = flags;
+  *ph = (void*)(uintptr_t)kMidiStreamHandle;
+  if ((flags & 0x00070000) == 0x00050000 && cb) trt_SetEvent((void*)cb);
+  return 0;  // MMSYSERR_NOERROR
+}
+u32 TRT_GUEST_ABI trt_midiStreamClose(void* hms) {
+  if (!midistream_valid(hms)) return 4;  // MMSYSERR_INVALHANDLE
+  g_midistream.open = false;
+  g_midistream.playing = false;
+  if ((g_midistream.flags & 0x00070000) == 0x00050000 && g_midistream.cb)
+    trt_SetEvent(g_midistream.cb);
+  return 0;
+}
+u32 TRT_GUEST_ABI trt_midiStreamOut(void* hms, void* lpMidiHdr,
+                                    u32 cbMidiHdr) {
+  if (!midistream_valid(hms)) return 4;  // MMSYSERR_INVALHANDLE
+  if (!lpMidiHdr || cbMidiHdr < 32) return 11;  // MMSYSERR_INVALPARAM
+  u32* dw_flags = (u32*)((u8*)lpMidiHdr + 24);
+  *dw_flags &= ~0x00000010u;  // clear MHDR_INQUEUE: consumed synchronously
+  *dw_flags |= 0x00000001u;   // MHDR_DONE
+  if ((g_midistream.flags & 0x00070000) == 0x00050000 && g_midistream.cb)
+    trt_SetEvent(g_midistream.cb);
+  return 0;
+}
+u32 TRT_GUEST_ABI trt_midiStreamProperty(void* hms, u8* lppropdata,
+                                         u32 dwProperty) {
+  if (!midistream_valid(hms)) return 4;  // MMSYSERR_INVALHANDLE
+  // MIDIPROPTIMEDIV / MIDIPROPTEMPO share the shape {cbStruct, value}.
+  if (!lppropdata) return 11;  // MMSYSERR_INVALPARAM
+  u32 cb_struct = 0, value = 0;
+  memcpy(&cb_struct, lppropdata, 4);
+  if (cb_struct < 8) return 11;
+  memcpy(&value, lppropdata + 4, 4);
+  const bool set = (dwProperty & 0x80000000u) != 0;  // MIDIPROP_SET
+  u32* slot = nullptr;
+  if ((dwProperty & 0x7FFFFFFFu) == 1) slot = &g_midistream.timediv;
+  else if ((dwProperty & 0x7FFFFFFFu) == 2) slot = &g_midistream.tempo;
+  else return 11;  // unknown property
+  if (set) {
+    if (value == 0) return 11;
+    *slot = value;
+  } else {
+    memcpy(lppropdata + 4, slot, 4);  // MIDIPROP_GET
+  }
+  return 0;
+}
+u32 TRT_GUEST_ABI trt_midiStreamRestart(void* hms) {
+  if (!midistream_valid(hms)) return 4;
+  g_midistream.playing = true;
+  return 0;
+}
+u32 TRT_GUEST_ABI trt_midiStreamStop(void* hms) {
+  if (!midistream_valid(hms)) return 4;
+  g_midistream.playing = false;
+  return 0;
+}
+u32 TRT_GUEST_ABI trt_midiStreamPause(void* hms) {
+  if (!midistream_valid(hms)) return 4;
+  g_midistream.playing = false;
+  return 0;
+}
+
 // ---- multimedia timers (real) --------------------------------------------
 // TIME_ONESHOT/TIME_PERIODIC and TIME_CALLBACK_FUNCTION/EVENT_SET all work;
 // the id returned is the timer's handle for timeKillEvent. A null callback is
@@ -1946,6 +2043,13 @@ int trt_bridge_register_winmm(void) {
       {"midiOutGetErrorTextW", (void*)&trt_midiOutGetErrorTextW},
       {"midiOutGetVolume", (void*)&trt_midiOutGetVolume},
       {"midiOutSetVolume", (void*)&trt_midiOutSetVolume},
+      {"midiStreamOpen", (void*)&trt_midiStreamOpen},
+      {"midiStreamClose", (void*)&trt_midiStreamClose},
+      {"midiStreamOut", (void*)&trt_midiStreamOut},
+      {"midiStreamProperty", (void*)&trt_midiStreamProperty},
+      {"midiStreamRestart", (void*)&trt_midiStreamRestart},
+      {"midiStreamStop", (void*)&trt_midiStreamStop},
+      {"midiStreamPause", (void*)&trt_midiStreamPause},
       // Real now: a thread per timer fires the guest callback (or sets the
       // caller's event) at the requested interval until timeKillEvent.
       {"timeSetEvent", (void*)&trt_timeSetEvent},

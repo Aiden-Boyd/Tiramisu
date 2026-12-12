@@ -42,13 +42,15 @@ static void line(const char* s) { trt_core_log(s); }
 }
 
 // ---- symbol-search records (one per SymInitialize) ----
-struct sym_rec { u32 tag; void* base; };
+struct sym_rec { u32 tag; void* base; char path[512]; };
 sym_rec g_sym[16];
 u32 g_sym_options = 0;
 void* sym_alloc(void* base) {
   for (u32 i = 0; i < 16; ++i) {
     if (!g_sym[i].tag) {
       g_sym[i].tag = 0x5359u;  // 'SY'
+      g_sym[i].path[0] = 0;
+
       g_sym[i].base = base;
       return (void*)(uintptr_t)(0x53590000u | i);
     }
@@ -293,12 +295,70 @@ int TRT_GUEST_ABI dbg_MiniDumpWriteDump(void* /*proc*/, u32 pid, void* file_h,
   return 1;
 }
 
+// OMORI (0.2.52.0) named SymGetSearchPathW/SymSetSearchPathW os-fallback.
+// The search path is real per-record state: Set stores it (wide or narrow),
+// Get returns exactly what was set (empty until then), FALSE when the
+// caller's buffer cannot hold it.
+static sym_rec* sym_rec_of(void* h) {
+  if (!sym_valid(h)) return nullptr;
+  return &g_sym[(u32)(uintptr_t)h & 0xFFFFu];
+}
+int TRT_GUEST_ABI dbg_SymSetSearchPathW(void* proc, const u16* path) {
+  sym_rec* r = sym_rec_of(proc);
+  if (!r) {  // tolerate the process pseudo-handle SymInitialize was given
+    for (u32 i = 0; i < 16; ++i)
+      if (g_sym[i].tag && g_sym[i].base == proc) r = &g_sym[i];
+  }
+  if (!r) return 0;
+  u32 o = 0;
+  if (path)
+    for (; path[o] && o + 1 < sizeof(r->path); ++o) r->path[o] = (char)path[o];
+  r->path[o] = 0;
+  return 1;
+}
+int TRT_GUEST_ABI dbg_SymSetSearchPathA(void* proc, const char* path) {
+  sym_rec* r = sym_rec_of(proc);
+  if (!r) {
+    for (u32 i = 0; i < 16; ++i)
+      if (g_sym[i].tag && g_sym[i].base == proc) r = &g_sym[i];
+  }
+  if (!r) return 0;
+  snprintf(r->path, sizeof(r->path), "%s", path ? path : "");
+  return 1;
+}
+int TRT_GUEST_ABI dbg_SymGetSearchPathW(void* proc, u16* buf, u32 len) {
+  sym_rec* r = sym_rec_of(proc);
+  if (!r) {
+    for (u32 i = 0; i < 16; ++i)
+      if (g_sym[i].tag && g_sym[i].base == proc) r = &g_sym[i];
+  }
+  if (!r || !buf) return 0;
+  const u32 need = (u32)strlen(r->path) + 1;
+  if (len < need) return 0;
+  for (u32 i = 0; i < need; ++i) buf[i] = (u16)(u8)r->path[i];
+  return 1;
+}
+int TRT_GUEST_ABI dbg_SymGetSearchPathA(void* proc, char* buf, u32 len) {
+  sym_rec* r = sym_rec_of(proc);
+  if (!r) {
+    for (u32 i = 0; i < 16; ++i)
+      if (g_sym[i].tag && g_sym[i].base == proc) r = &g_sym[i];
+  }
+  if (!r || !buf || len < (u32)strlen(r->path) + 1) return 0;
+  snprintf(buf, len, "%s", r->path);
+  return 1;
+}
+
 int trt_bridge_register_dbghelp(void) {
   static const trt_named_fn k_fns[] = {
       {"SymInitialize", (void*)&dbg_SymInitializeA},
       {"SymInitializeW", (void*)&dbg_SymInitializeW},
       {"SymInitializeA", (void*)&dbg_SymInitializeA},
       {"SymCleanup", (void*)&dbg_SymCleanup},
+      {"SymGetSearchPathW", (void*)&dbg_SymGetSearchPathW},
+      {"SymGetSearchPathA", (void*)&dbg_SymGetSearchPathA},
+      {"SymSetSearchPathW", (void*)&dbg_SymSetSearchPathW},
+      {"SymSetSearchPathA", (void*)&dbg_SymSetSearchPathA},
       {"SymSetOptions", (void*)&dbg_SymSetOptions},
       {"SymGetOptions", (void*)&dbg_SymGetOptions},
       {"SymFromAddr", (void*)&dbg_SymFromAddr},
