@@ -1044,6 +1044,22 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     return 1;
   }
 
+  // _Xout_of_range: same shape as _Xlength_error above (run107 Isaac).
+  if (sym_eq(symbol, "?_Xout_of_range@std@@YAXPBD@Z")) {
+    char msg[256] = {0};
+    if (args[0] && x86_span_mapped(ctx, args[0], 1u))
+      x86_read_cstr(ctx, args[0], msg, sizeof(msg));
+    if (ctx->log) {
+      char line[320];
+      snprintf(line, sizeof(line), "msvcp140(x86): _Xout_of_range(%s)", msg);
+      ctx->log(line);
+    }
+    uint32_t params[3] = {0x19930520u, 0u, 0u};
+    x86_raise_guest_or_halt(ctx, 0xE06D7363u, 1u, 3u, params, "_Xout_of_range");
+    *out = 0;
+    return 1;
+  }
+
   // setprecision + internal manipulator callback trap
   if (sym_eq(symbol, "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z")) {
     const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
@@ -1450,6 +1466,12 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     *out = static_cast<uint32_t>(trt_msvcp120_basic_istream_read_double(&env, self, args[0]));
     return 1;
   }
+  if (sym_eq(symbol, "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AA_K@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(
+        trt_msvcp120_basic_istream_read_ulonglong(&env, self, args[0]));
+    return 1;
+  }
 
   // basic_ostream<char>
   if (sym_eq(symbol, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z") ||
@@ -1499,7 +1521,8 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
         trt_msvcp120_basic_ostream_print_ulong(&env, self, args[0] & 0xffffu));
     return 1;
   }
-  if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@I@Z")) {
+  if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@I@Z") ||
+      sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@K@Z")) {
     const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp120_basic_ostream_print_ulong(&env, self, args[0]));
     return 1;

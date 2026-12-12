@@ -4751,6 +4751,9 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
     if (mod_eq(module, "msvcr100"))
         if (const auto* method = trt_pe32_find_vc10_exception(symbol, true))
             return x86_handle_vc10_exception(ctx, *method, args, out);
+    if (mod_eq(module, "msvcrt"))
+        if (const auto* method = trt_pe32_find_msvcrt_exception(symbol, true))
+            return x86_handle_vc10_exception(ctx, *method, args, out);
 
     // RaiseException: handle entirely inside 32-bit guest SEH, never host OS ::RaiseException.
     if (mod_eq(module, "kernel32") || mod_eq(module, "kernelbase")) {

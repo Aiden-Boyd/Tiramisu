@@ -295,6 +295,7 @@ i32  trt_msvcp120_basic_istream_get(const trt_msvcp140_env* env, u64 self_va);
 u64  trt_msvcp120_basic_istream_read_float(const trt_msvcp140_env* env, u64 self_va, u64 dst_va);
 u64  trt_msvcp120_basic_istream_read_double(const trt_msvcp140_env* env, u64 self_va, u64 dst_va);
 u64  trt_msvcp120_basic_istream_read_uint(const trt_msvcp140_env* env, u64 self_va, u64 dst_va);
+u64  trt_msvcp120_basic_istream_read_ulonglong(const trt_msvcp140_env* env, u64 self_va, u64 dst_va);
 
 u64  trt_msvcp120_basic_ostream_put(const trt_msvcp140_env* env, u64 self_va, u8 ch);
 u64  trt_msvcp120_basic_ostream_tellp(const trt_msvcp140_env* env, u64 self_va, u64 ret_va);

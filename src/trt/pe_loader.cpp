@@ -545,6 +545,9 @@ extern "C" void* trt_pe32_crt_intrinsic(const char* module, const char* symbol) 
   if (!module) return nullptr;
   const bool vc10 = pe32_mod_ieq(module, "msvcr100.dll") || pe32_mod_ieq(module, "msvcr100");
   if (vc10 && trt_pe32_find_vc10_exception(symbol)) return &trt_pe32_intrinsic_marker;
+  if ((pe32_mod_ieq(module, "msvcrt.dll") || pe32_mod_ieq(module, "msvcrt")) &&
+      trt_pe32_find_msvcrt_exception(symbol))
+    return &trt_pe32_intrinsic_marker;
   if (trt_pe32_find_ci(symbol) &&
       (vc10 || pe32_mod_ieq(module, "msvcr120.dll") || pe32_mod_ieq(module, "msvcr120")))
     return &trt_pe32_intrinsic_marker;

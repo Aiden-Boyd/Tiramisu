@@ -1710,6 +1710,94 @@ extern "C" u64 trt_msvcp120_basic_istream_read_uint(const trt_msvcp140_env* env,
   return self_va;
 }
 
+
+// basic_istream<char>::operator>>(unsigned __int64&): the 64-bit twin of
+// trt_msvcp120_basic_istream_read_uint above (Binding of Isaac Rebirth
+// run107 telemetry). Same sentry/sign/basefield parsing; magnitude is
+// range-checked to 2^64-1 and a leading '-' wraps modulo 2^64, as
+// num_get do_get_ulonglong does. Overflow sets failbit, dst untouched.
+extern "C" u64 trt_msvcp120_basic_istream_read_ulonglong(const trt_msvcp140_env* env, u64 self_va,
+                                                          u64 dst_va) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 state = kIoGoodbit;
+  if (istream_sentry_create(env, off, self_va, false)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      state = kIoFailbit | kIoEofbit;
+    } else {
+      const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+      const i32 basefield = fmtfl & kFmtBasefield;
+      int base = (basefield == kFmtOct) ? 8 : (basefield == kFmtHex) ? 16 : 10;
+      bool base_unspecified = (basefield == 0);
+      if (base_unspecified) base = 10;
+      char digs[25];
+      size_t ndig = 0;
+      bool neg = false, error = true, found_zero = false, dest_empty = true;
+      i32 ch = sb_sgetc_inline(env, off, sb_va);
+      if (ch == '+' || ch == '-') {
+        neg = (ch == '-');
+        ch = sb_snextc_inline(env, off, sb_va);
+      }
+      if (ch == '0') {
+        found_zero = true;
+        ch = sb_snextc_inline(env, off, sb_va);
+        if (ch == 'x' || ch == 'X') {
+          if (base_unspecified || basefield == kFmtHex) {
+            found_zero = false;
+            ch = sb_snextc_inline(env, off, sb_va);
+            base = 16;
+          } else {
+            base = 10;
+          }
+        } else if (base_unspecified) {
+          base = 8;
+        }
+      }
+      for (; ch != -1; ch = sb_snextc_inline(env, off, sb_va)) {
+        if (int_digit_val(ch, base) < 0) break;
+        error = false;
+        if (dest_empty && ch == '0') {
+          found_zero = true;
+          continue;
+        }
+        dest_empty = false;
+        if (ndig + 1 < sizeof(digs)) digs[ndig++] = (char)ch;
+      }
+      if (ch == -1) state |= kIoEofbit;
+      if (error && !found_zero) {
+        state |= kIoFailbit;
+      } else {
+        if (error || dest_empty) {
+          digs[0] = '0';
+          ndig = 1;
+        }
+        u64 mag = 0;
+        bool overflow = false;
+        for (size_t i = 0; i < ndig; ++i) {
+          const u64 d = (u64)int_digit_val((u8)digs[i], base);
+          if (mag > (0xffffffffffffffffULL - d) / (u64)base) {
+            overflow = true;
+            break;
+          }
+          mag = mag * (u64)base + d;
+        }
+        if (overflow) {
+          state |= kIoFailbit;
+        } else if (dst_va) {
+          const u64 v = neg ? (0ULL - mag) : mag;
+          env->write_i64(env->user, dst_va, (i64)v);
+        }
+      }
+    }
+  }
+  istream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, state, false);
+  return self_va;
+}
+
 // basic_istream<char>::operator>>(int&): the signed twin of
 // trt_msvcp120_basic_istream_read_uint above. Same sentry, sign, basefield
 // and digit parsing (Wine dlls/msvcp90/locale.c _Getifld / num_get), but

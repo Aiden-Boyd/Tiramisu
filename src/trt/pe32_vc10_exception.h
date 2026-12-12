@@ -18,6 +18,31 @@ struct trt_vc10_exception_method {
 inline constexpr const char* trt_vc10_exception_what = "?what@exception@std@@UBEPBDXZ";
 inline constexpr const char* trt_vc10_exception_delete = "??_Eexception@std@@UAEPAXI@Z";
 
+// msvcrt.dll exports std::exception under the older exception@@ mangling
+// (no @std). Same object layout and ops as the VC10 family above.
+inline const trt_vc10_exception_method* trt_pe32_find_msvcrt_exception(
+    const char* name, bool include_vtable_target = false) {
+    if (!name || name[0] != '?') return nullptr;
+    using Op = trt_vc10_exception_op;
+    static constexpr trt_vc10_exception_method methods[] = {
+        {"??0exception@@QAE@ABQBD@Z", Op::construct, 1},
+        {"??0exception@@QAE@ABQBDH@Z", Op::borrow, 2},
+        {"??0exception@@QAE@ABV0@@Z", Op::copy, 1},
+        {"??0exception@@QAE@XZ", Op::empty, 0},
+        {"??1exception@@UAE@XZ", Op::destroy, 0},
+        {"?what@exception@@UBEPBDXZ", Op::what, 0},
+        {"??4exception@@QAEAAV0@ABV0@@Z", Op::assign, 1},
+    };
+    static constexpr trt_vc10_exception_method deleting_dtor = {
+        "??_Eexception@@UAEPAXI@Z", Op::delete_virtual, 1
+    };
+    for (const auto& method : methods)
+        if (std::strcmp(name, method.name) == 0) return &method;
+    if (include_vtable_target && std::strcmp(name, deleting_dtor.name) == 0)
+        return &deleting_dtor;
+    return nullptr;
+}
+
 inline const trt_vc10_exception_method* trt_pe32_find_vc10_exception(
     const char* name, bool include_vtable_target = false) {
     if (!name || name[0] != '?') return nullptr;

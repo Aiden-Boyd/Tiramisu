@@ -11469,6 +11469,102 @@ static void test_run105_gmod_tools_user32() {
   }
 }
 
+
+static void test_run107_isaac_crt() {
+  // Binding of Isaac Rebirth (0.2.52.0) returned code 0, 0 presents,
+  // naming 38 imports. 31 already dispatch in the PE32 trap lane
+  // (VCRUNTIME140 _except_handler4_common/_setjmp3, api-ms-win-crt-math
+  // _libm_sse2_*_precise/_CI*, MSVCP140 streambuf/ios surface). The 7
+  // genuinely absent: MSVCP140 istream>>unsigned __int64,
+  // ostream<<unsigned long, _Xout_of_range, and msvcrt exception@@
+  // ctor/copy/dtor/what (older mangling, no @std).
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x90000u) == 0, "run107 guest commit");
+  ctx.seh_sentinel = 0x00010FF0u;
+  x86_mem_write8(&ctx, ctx.seh_sentinel, 0xF4u);
+  ctx.regs.fs_base = 0x00030000u;
+  x86_mem_write32(&ctx, ctx.regs.fs_base, 0xFFFFFFFFu);
+  ctx.running = 1;
+  int on = -1, oc = -1;
+  auto call = [&](const char* mod, const char* sym, uint32_t self_va,
+                  const uint32_t* a, int n) -> uint32_t {
+    ctx.regs.ecx = self_va;
+    ctx.regs.esp = 0x0003F000u;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    for (int i = 0; i < n; ++i)
+      x86_mem_write32(&ctx, ctx.regs.esp + 4u + static_cast<uint32_t>(i * 4), a[i]);
+    return x86_dispatch_import(&ctx, -1, mod, sym, &on, &oc);
+  };
+
+  // msvcrt exception@@: default ctor -> what() fallback, copy, dtors.
+  const uint32_t exc = 0x00015000u, exc2 = 0x00015020u;
+  check(call("msvcrt.dll", "??0exception@@QAE@XZ", exc, nullptr, 0) == exc &&
+            on == 0 && oc == 0,
+        "run107 msvcrt exception@@ default ctor thiscall");
+  const uint32_t what = call("msvcrt.dll", "?what@exception@@UBEPBDXZ", exc, nullptr, 0);
+  check(what && strcmp(reinterpret_cast<const char*>(ctx.mem.base + what),
+                       "Unknown exception") == 0,
+        "run107 msvcrt exception@@ what fallback");
+  check(call("msvcrt.dll", "??0exception@@QAE@ABV0@@Z", exc2, &exc, 1) == exc2 &&
+            on == 1 && oc == 0,
+        "run107 msvcrt exception@@ copy ctor");
+  call("msvcrt.dll", "??1exception@@UAE@XZ", exc, nullptr, 0);
+  call("msvcrt.dll", "??1exception@@UAE@XZ", exc2, nullptr, 0);
+  check(ctx.running == 1, "run107 msvcrt exception@@ dtors keep guest running");
+
+  // MSVCP140 streams: istream >> unsigned __int64 (max value), ostream << ulong.
+  const uint32_t sb = 0x00020000u, wbuf = 0x00020200u, rbuf = 0x00020300u;
+  const uint32_t is = 0x00020600u, os = 0x00020700u, dst = 0x00020800u;
+  check(call("msvcp140.dll", "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAE@XZ",
+             sb, nullptr, 0) == sb,
+        "run107 streambuf ctor");
+  const char in_txt[] = "18446744073709551615";
+  memcpy(ctx.mem.base + rbuf, in_txt, sizeof(in_txt));
+  uint32_t ga[3] = {rbuf, rbuf, rbuf + static_cast<uint32_t>(sizeof(in_txt) - 1)};
+  call("msvcp140.dll", "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z",
+       sb, ga, 3);
+  uint32_t ia[3] = {sb, 0u, 1u};
+  check(call("msvcp140.dll",
+             "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+             is, ia, 3) == is,
+        "run107 istream ctor");
+  x86_mem_write32(&ctx, dst, 0u);
+  x86_mem_write32(&ctx, dst + 4u, 0u);
+  check(call("msvcp140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AA_K@Z",
+             is, &dst, 1) == is && on == 1 && oc == 0,
+        "run107 istream>>unsigned __int64 returns *this thiscall");
+  u64 parsed = 0;
+  memcpy(&parsed, ctx.mem.base + dst, 8);
+  check(parsed == 0xffffffffffffffffULL,
+        "run107 istream>>unsigned __int64 parses 2^64-1");
+
+  uint32_t pa[3] = {wbuf, wbuf, wbuf + 64u};
+  call("msvcp140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z",
+       sb, pa, 3);
+  memset(ctx.mem.base + wbuf, 0, 64);
+  uint32_t oa[3] = {sb, 0u, 1u};
+  check(call("msvcp140.dll",
+             "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+             os, oa, 3) == os,
+        "run107 ostream ctor");
+  uint32_t ul = 4000000000u;
+  check(call("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@K@Z",
+             os, &ul, 1) == os && on == 1 && oc == 0,
+        "run107 ostream<<unsigned long returns *this thiscall");
+  check(strcmp(reinterpret_cast<const char*>(ctx.mem.base + wbuf), "4000000000") == 0,
+        "run107 ostream<<unsigned long prints full 32-bit value");
+
+  // _Xout_of_range: cdecl, raises the MSVC C++ exception (guest halts
+  // with no handler installed, like _Xlength_error).
+  const uint32_t msg = 0x00020900u;
+  memcpy(ctx.mem.base + msg, "run107", 7);
+  call("msvcp140.dll", "?_Xout_of_range@std@@YAXPBD@Z", 0u, &msg, 1);
+  check(on == 1 && oc == 1 && ctx.running == 0,
+        "run107 _Xout_of_range cdecl raises C++ exception");
+  x86_cpu_reset(&ctx);
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -11765,6 +11861,7 @@ int main(int argc, char** argv) {
   test_run96_outlast();
   test_run102_umineko_omori_undertale();
   test_run105_gmod_tools_user32();
+  test_run107_isaac_crt();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
