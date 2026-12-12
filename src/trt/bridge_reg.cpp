@@ -1831,6 +1831,15 @@ int TRT_GUEST_ABI trt_RegCreateKeyTransactedW(
                              disposition);
 }
 
+// run111 (horizon-launcher os-fallback): transacted open over the same hive;
+// the transaction handle is not modelled (same stance as the Create twin).
+int TRT_GUEST_ABI trt_RegOpenKeyTransactedW(u64 hkey, const u16* subkey,
+                                            u32 options, u32 sam, void** out,
+                                            void* tx, void* ext) {
+  (void)tx; (void)ext;
+  return trt_RegOpenKeyExW(hkey, subkey, options, sam, out);
+}
+
 // ---- Security descriptor / ACL struct ops (real, in-memory) ----
 // The console has no security model to enforce, but SDs and ACLs are pure
 // memory layout (MS spec / Wine security.c): games build them, query them,
@@ -3741,6 +3750,7 @@ int trt_bridge_register_registry(void) {
       {"RegOpenKeyExA", (void*)&trt_RegOpenKeyExA},
       {"RegCreateKeyExW", (void*)&trt_RegCreateKeyExW},
       {"RegCreateKeyTransactedW", (void*)&trt_RegCreateKeyTransactedW},
+      {"RegOpenKeyTransactedW", (void*)&trt_RegOpenKeyTransactedW},
       {"RegCreateKeyW", (void*)&trt_RegCreateKeyW},
       {"RegOpenKeyW", (void*)&trt_RegOpenKeyW},
       {"RegOpenKeyA", (void*)&trt_RegOpenKeyA},

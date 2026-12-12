@@ -4725,6 +4725,29 @@ int trt_bridge_register_d3d(void) {
          *enabled = 1;
          return 0;
        }},
+      // run111 (horizon-launcher): 60Hz composition timing. cbSize is the
+      // caller's struct size; zero the rest, then fill the rate fields at
+      // their SDK offsets (rateRefresh@4, qpcRefreshPeriod@16,
+      // rateCompose@24; QPC tick is 1ns, see QueryPerformanceFrequency).
+      {"DwmGetCompositionTimingInfo",
+       (void*)+[](u64 hwnd, void* info) TRT_GUEST_ABI -> i32 {
+         (void)hwnd;
+         if (!info) return (int)0x80070057;  // E_INVALIDARG
+         u8* p = reinterpret_cast<u8*>(info);
+         u32 cb = 0;
+         memcpy(&cb, p, 4);
+         if (cb < 32 || cb > 4096) return (int)0x80070057;
+         memset(p, 0, cb);
+         memcpy(p, &cb, 4);
+         const u32 num = 60, den = 1;
+         memcpy(p + 4, &num, 4);   // rateRefresh.uiNumerator
+         memcpy(p + 8, &den, 4);   // rateRefresh.uiDenominator
+         const u64 period = 1000000000ULL / 60;  // qpcRefreshPeriod (ns)
+         memcpy(p + 16, &period, 8);
+         memcpy(p + 24, &num, 4);  // rateCompose.uiNumerator
+         memcpy(p + 28, &den, 4);  // rateCompose.uiDenominator
+         return 0;
+       }},
       {"DwmExtendFrameIntoClientArea",
        (void*)+[](u64 hwnd, const void* margins) TRT_GUEST_ABI -> i32 {
          (void)hwnd; (void)margins;

@@ -3383,6 +3383,26 @@ int TRT_STDCALL trt_MessageBeep(u32 uType) {
   return 1;  // no system sounds on the console; documented success
 }
 
+// run111 (horizon-launcher): user32 suspend/resume registration. The console
+// never suspends under a running guest; hand out a registration token like
+// the powrprof Power* twin and accept exactly that token back.
+void* TRT_STDCALL trt_RegisterSuspendResumeNotification(void* recipient,
+                                                        u32 flags) {
+  // DEVICE_NOTIFY_WINDOW_HANDLE=0, DEVICE_NOTIFY_SERVICE_HANDLE=1
+  if (!recipient || flags > 1) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return nullptr;
+  }
+  return (void*)(uintptr_t)0x5057F002ULL;
+}
+int TRT_STDCALL trt_UnregisterSuspendResumeNotification(void* reg) {
+  if (reg != (void*)(uintptr_t)0x5057F002ULL) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  return 1;
+}
+
 void TRT_STDCALL trt_DisableProcessWindowsGhosting(void) {
   // Window ghosting does not exist here; the documented no-op is correct.
 }
@@ -3432,6 +3452,21 @@ int TRT_STDCALL trt_GetClipboardFormatNameA(u32 format, char* lpszFormatName,
   }
   const int n = snprintf(lpszFormatName, (size_t)cchMaxCount, "%s", name);
   return n < cchMaxCount ? n : cchMaxCount - 1;
+}
+
+// run111: W twin of the A form above (same names, UTF-16 out).
+int TRT_STDCALL trt_GetClipboardFormatNameW(u32 format, u16* lpszFormatName,
+                                            int cchMaxCount) {
+  if (!lpszFormatName || cchMaxCount <= 0) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  char narrow[64];
+  const int n = trt_GetClipboardFormatNameA(format, narrow, sizeof(narrow));
+  const int copy = n < cchMaxCount - 1 ? n : cchMaxCount - 1;
+  for (int i = 0; i < copy; ++i) lpszFormatName[i] = (u16)(u8)narrow[i];
+  lpszFormatName[copy] = 0;
+  return copy;
 }
 
 }  // extern "C"
@@ -4037,6 +4072,11 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"GetMenuItemInfoA", (void*)&trt_GetMenuItemInfoA},
   {"DeleteMenu", (void*)&trt_DeleteMenu},
   {"GetClipboardFormatNameA", (void*)&trt_GetClipboardFormatNameA},
+  {"GetClipboardFormatNameW", (void*)&trt_GetClipboardFormatNameW},
+  {"RegisterSuspendResumeNotification",
+   (void*)&trt_RegisterSuspendResumeNotification},
+  {"UnregisterSuspendResumeNotification",
+   (void*)&trt_UnregisterSuspendResumeNotification},
   {"ChangeWindowMessageFilter", (void*)&trt_ChangeWindowMessageFilter},
   {"GetPointerFrameTouchInfoHistory", (void*)&trt_GetPointerFrameTouchInfoHistory},
   {"SkipPointerFrameMessages", (void*)&trt_SkipPointerFrameMessages},

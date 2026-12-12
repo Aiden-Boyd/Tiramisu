@@ -206,6 +206,60 @@ struct io_status_block {
   u64 info;
 };
 
+// run111 (horizon-launcher os-fallback surface). The VFS is synchronous:
+// no overlapped request is ever pending (cf. CancelIoEx ERROR_NOT_FOUND),
+// there are no device ioctls (cf. DeviceIoControl INVALID_FUNCTION) and
+// no IPC named pipes (cf. CreateNamedPipeW CALL_NOT_IMPLEMENTED).
+u32 TRT_GUEST_ABI nt_NtCancelIoFileEx(void* h, void* request, void* iosb_ptr) {
+  (void)request;
+  io_status_block* iosb = (io_status_block*)iosb_ptr;
+  extern int trt_file_is_regular_open(void* h);
+  if (!trt_file_os(h) && !trt_file_is_regular_open(h)) {
+    if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+    return k_status_invalid_handle;
+  }
+  if (iosb) { iosb->status = 0xC0000225u; iosb->info = 0; }  // STATUS_NOT_FOUND
+  return 0xC0000225u;
+}
+
+u32 TRT_GUEST_ABI nt_NtDeviceIoControlFile(void* h, void* event, void* apc,
+                                           void* ctx, void* iosb_ptr,
+                                           u32 code, void* in_buf, u32 in_len,
+                                           void* out_buf, u32 out_len) {
+  (void)event; (void)apc; (void)ctx; (void)in_buf; (void)in_len;
+  (void)out_buf; (void)out_len;
+  io_status_block* iosb = (io_status_block*)iosb_ptr;
+  extern int trt_file_is_regular_open(void* h);
+  if (!trt_file_os(h) && !trt_file_is_regular_open(h)) {
+    if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+    return k_status_invalid_handle;
+  }
+  char line[128];
+  snprintf(line, sizeof(line),
+           "ntdll: NtDeviceIoControlFile(0x%08x) -> "
+           "STATUS_INVALID_DEVICE_REQUEST (no device ioctls)", code);
+  trt_core_log(line);
+  if (iosb) { iosb->status = 0xC0000010u; iosb->info = 0; }
+  return 0xC0000010u;  // STATUS_INVALID_DEVICE_REQUEST
+}
+
+u32 TRT_GUEST_ABI nt_NtCreateNamedPipeFile(
+    void** handle_out, u32 access, void* obj_attr, void* iosb_ptr,
+    u32 share, u32 disposition, u32 options, u32 pipe_type, u32 read_mode,
+    u32 completion_mode, u32 max_instances, u32 inbound_quota,
+    u32 outbound_quota, void* timeout) {
+  (void)access; (void)obj_attr; (void)share; (void)disposition; (void)options;
+  (void)pipe_type; (void)read_mode; (void)completion_mode;
+  (void)max_instances; (void)inbound_quota; (void)outbound_quota;
+  (void)timeout;
+  io_status_block* iosb = (io_status_block*)iosb_ptr;
+  if (handle_out) *handle_out = nullptr;
+  trt_core_log("ntdll: NtCreateNamedPipeFile -> STATUS_NOT_SUPPORTED "
+               "(no IPC pipes)");
+  if (iosb) { iosb->status = 0xC00000BBu; iosb->info = 0; }
+  return 0xC00000BBu;  // STATUS_NOT_SUPPORTED
+}
+
 u32 TRT_GUEST_ABI nt_NtQueryInformationFile(void* h, void* iosb_ptr,
                                             void* info, u32 len, u32 cls) {
   extern int trt_file_is_regular_open(void* h);
@@ -1379,6 +1433,12 @@ int trt_bridge_register_ntdll(void) {
       {"NtOpenFile", (void*)&nt_NtOpenFile},
       {"ZwOpenFile", (void*)&nt_NtOpenFile},
       {"NtReadFile", (void*)&nt_NtReadFile},
+      {"NtCancelIoFileEx", (void*)&nt_NtCancelIoFileEx},
+      {"ZwCancelIoFileEx", (void*)&nt_NtCancelIoFileEx},
+      {"NtDeviceIoControlFile", (void*)&nt_NtDeviceIoControlFile},
+      {"ZwDeviceIoControlFile", (void*)&nt_NtDeviceIoControlFile},
+      {"NtCreateNamedPipeFile", (void*)&nt_NtCreateNamedPipeFile},
+      {"ZwCreateNamedPipeFile", (void*)&nt_NtCreateNamedPipeFile},
       {"NtCreateEvent", (void*)&nt_NtCreateEvent},
       {"NtSetEvent", (void*)&nt_NtSetEvent},
       {"NtWaitForSingleObject", (void*)&nt_NtWaitForSingleObject},

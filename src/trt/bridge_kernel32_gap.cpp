@@ -2269,6 +2269,95 @@ int TRT_STDCALL trt_GlobalMemoryStatusEx(void* ms_in) {
   return 1;
 }
 
+// run111 (horizon-launcher os-fallback surface).
+int TRT_STDCALL trt_GetBinaryTypeW(const u16* path, u32* type_out) {
+  if (!path || !type_out) { trt_SetLastError(87); return 0; }
+  // Batch/command scripts are DOS binaries by definition.
+  u32 len = 0;
+  while (path[len]) ++len;
+  auto ext_is = [&](const char* ext) {
+    const u32 el = (u32)strlen(ext);
+    if (len < el + 1 || path[len - el - 1] != '.') return false;
+    for (u32 i = 0; i < el; ++i)
+      if ((path[len - el + i] | 32) != (u16)ext[i]) return false;
+    return true;
+  };
+  if (ext_is("bat") || ext_is("cmd") || ext_is("com")) {
+    *type_out = 1;  // SCS_DOS_BINARY
+    return 1;
+  }
+  char host[1024];
+  if (trt_vfs_resolve_utf16(path, host, sizeof(host)) != 0) {
+    trt_SetLastError(2);  // ERROR_FILE_NOT_FOUND
+    return 0;
+  }
+  FILE* f = fopen(host, "rb");
+  if (!f) { trt_SetLastError(2); return 0; }
+  u8 hdr[64] = {};
+  const size_t got = fread(hdr, 1, sizeof(hdr), f);
+  if (got < 2 || hdr[0] != 'M' || hdr[1] != 'Z') {
+    fclose(f);
+    trt_SetLastError(193);  // ERROR_BAD_EXE_FORMAT
+    return 0;
+  }
+  u32 lfanew = 0;
+  if (got >= 0x40) memcpy(&lfanew, hdr + 0x3C, 4);
+  u8 sig[6] = {};
+  size_t sig_got = 0;
+  if (lfanew && fseek(f, (long)lfanew, SEEK_SET) == 0)
+    sig_got = fread(sig, 1, sizeof(sig), f);
+  fclose(f);
+  if (sig_got >= 6 && sig[0] == 'P' && sig[1] == 'E' && !sig[2] && !sig[3]) {
+    u16 machine = 0;
+    memcpy(&machine, sig + 4, 2);
+    if (machine == 0x8664) { *type_out = 6; return 1; }  // SCS_64BIT_BINARY
+    if (machine == 0x014C) { *type_out = 0; return 1; }  // SCS_32BIT_BINARY
+    trt_SetLastError(193);
+    return 0;
+  }
+  if (sig_got >= 2 && sig[0] == 'N' && sig[1] == 'E') {
+    *type_out = 2;  // SCS_WOW_BINARY (16-bit Windows)
+    return 1;
+  }
+  *type_out = 1;  // plain MZ: SCS_DOS_BINARY
+  return 1;
+}
+
+int TRT_STDCALL trt_GetPhysicallyInstalledSystemMemory(u64* kb_out) {
+  if (!kb_out) { trt_SetLastError(87); return 0; }
+  // Same 8 GiB the memory-status bridges report, in kilobytes.
+  *kb_out = 8ULL * 1024ULL * 1024ULL;
+  return 1;
+}
+
+int TRT_STDCALL trt_GetUserPreferredUILanguages(u32 flags, u32* num_out,
+                                                u16* buffer, u32* size) {
+  if (!num_out || !size) { trt_SetLastError(87); return 0; }
+  // MUI_LANGUAGE_ID=0x4, MUI_LANGUAGE_NAME=0x8 (0 defaults to name form).
+  const bool by_id = (flags & 0x4u) && !(flags & 0x8u);
+  // "en-US\0\0" (7) or LANGID 0x0409 + terminator (2), matching the
+  // en-US / 0x0409 answers of GetUserDefaultUILanguage et al.
+  const u32 need = by_id ? 2 : 7;
+  *num_out = 1;
+  if (!buffer || *size < need) {
+    *size = need;
+    trt_SetLastError(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  if (by_id) {
+    buffer[0] = 0x0409;
+    buffer[1] = 0;
+  } else {
+    const char* name = "en-US";
+    u32 i = 0;
+    for (; name[i]; ++i) buffer[i] = (u16)name[i];
+    buffer[i] = 0;
+    buffer[i + 1] = 0;
+  }
+  *size = need;
+  return 1;
+}
+
 int TRT_STDCALL trt_GetSystemPowerStatus(void* sps_in) {
   struct power_status { u8 ac; u8 flag; u8 pct; u8 status_flag; u32 life; u32 full; };
   power_status* sps = (power_status*)sps_in;
@@ -4750,6 +4839,10 @@ static const trt_named_fn k_gap_fns[] = {
   {"GetLogicalDrives", (void*)&trt_GetLogicalDrives},
   {"GetLargePageMinimum", (void*)&trt_GetLargePageMinimum},
   {"GlobalMemoryStatusEx", (void*)&trt_GlobalMemoryStatusEx},
+  {"GetBinaryTypeW", (void*)&trt_GetBinaryTypeW},
+  {"GetPhysicallyInstalledSystemMemory",
+   (void*)&trt_GetPhysicallyInstalledSystemMemory},
+  {"GetUserPreferredUILanguages", (void*)&trt_GetUserPreferredUILanguages},
   {"GetSystemPowerStatus", (void*)&trt_GetSystemPowerStatus},
   {"GetLogicalProcessorInformation", (void*)&trt_GetLogicalProcessorInformation},
   {"GetLogicalProcessorInformationEx", (void*)&trt_GetLogicalProcessorInformationEx},

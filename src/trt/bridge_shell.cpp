@@ -874,6 +874,125 @@ int pidl_to_path(const void* pidl, char* out, u32 cap) {
   return 1;
 }
 
+// ---- SHGetDesktopFolder / SHOpenFolderAndSelectItems (run111) -------------
+// The desktop folder is the root of the Tiramisu PIDL namespace: parsing a
+// display name yields a file PIDL, GetDisplayNameOf decodes it back.
+// Enumeration/binding/view objects have no console surface and fail named.
+static u32 TRT_GUEST_ABI desk_QueryInterface(void* self, const void* riid,
+                                             void** ppv) {
+  if (!ppv) return 0x80070057u;  // E_INVALIDARG
+  *ppv = nullptr;
+  if (!riid) return 0x80070057u;
+  static const u8 iid_unknown[16] = {0};
+  // IID_IShellFolder {000214E6-0000-0000-C000-000000000046}
+  static const u8 iid_shell_folder[16] = {0xE6, 0x14, 0x02, 0x00, 0, 0, 0, 0,
+                                          0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  if (memcmp(riid, iid_unknown, 16) == 0 ||
+      memcmp(riid, iid_shell_folder, 16) == 0) {
+    *ppv = self;
+    return 0;  // S_OK
+  }
+  return 0x80004002u;  // E_NOINTERFACE
+}
+static u32 TRT_GUEST_ABI desk_AddRef(void*) { return 2; }
+static u32 TRT_GUEST_ABI desk_Release(void*) { return 1; }
+static int TRT_GUEST_ABI desk_ParseDisplayName(void*, void*, void*,
+                                               const u16* name, u32* eaten,
+                                               void** ppidl, u32* attrs) {
+  if (!name || !ppidl) return E_INVALIDARG_;
+  *ppidl = nullptr;
+  char p8[k_max_path];
+  u32 i = 0;
+  for (; name[i] && i + 1 < k_max_path; ++i) p8[i] = (char)name[i];
+  p8[i] = 0;
+  void* pidl = pidl_from_path(p8);
+  if (!pidl) return (int)0x8007000Eu;  // E_OUTOFMEMORY
+  *ppidl = pidl;
+  if (eaten) *eaten = i;
+  if (attrs) *attrs = 0;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI desk_EnumObjects(void*, void*, u32, void** ppenum) {
+  if (ppenum) *ppenum = nullptr;
+  return (int)0x80004001u;  // E_NOTIMPL
+}
+static int TRT_GUEST_ABI desk_BindToObject(void*, const void*, void*,
+                                           const void*, void** ppv) {
+  if (ppv) *ppv = nullptr;
+  return (int)0x80004001u;
+}
+static int TRT_GUEST_ABI desk_CompareIDs(void*, i64, const void* a,
+                                         const void* b) {
+  char pa[k_max_path], pb[k_max_path];
+  if (pidl_to_path(a, pa, sizeof(pa)) != 0 ||
+      pidl_to_path(b, pb, sizeof(pb)) != 0)
+    return E_INVALIDARG_;
+  const int c = strcmp(pa, pb);
+  if (c == 0) return S_OK_;
+  // Sign lives in the HRESULT code field (low 16 bits).
+  return c < 0 ? 0x0000FFFF : 0x00000001;
+}
+static int TRT_GUEST_ABI desk_CreateViewObject(void*, void*, const void*,
+                                               void** ppv) {
+  if (ppv) *ppv = nullptr;
+  return (int)0x80004002u;  // E_NOINTERFACE: no Explorer view on console
+}
+static int TRT_GUEST_ABI desk_GetAttributesOf(void*, u32, const void**, u32* attrs) {
+  if (!attrs) return E_INVALIDARG_;
+  *attrs = 0;  // no SFGAO attributes claimed
+  return S_OK_;
+}
+static int TRT_GUEST_ABI desk_GetUIObjectOf(void*, void*, u32, const void**,
+                                           const void*, u32*, void** ppv) {
+  if (ppv) *ppv = nullptr;
+  return (int)0x80004002u;
+}
+static int TRT_GUEST_ABI desk_GetDisplayNameOf(void*, const void* pidl, u32,
+                                               void* strret) {
+  if (!strret) return E_INVALIDARG_;
+  char p8[k_max_path];
+  if (pidl_to_path(pidl, p8, sizeof(p8)) != 0) return E_INVALIDARG_;
+  const u32 len = (u32)strlen(p8);
+  u16* wide = (u16*)malloc(((size_t)len + 1) * sizeof(u16));
+  if (!wide) return (int)0x8007000Eu;
+  utf8_to_utf16(p8, wide, len + 1);
+  u8* sr = (u8*)strret;  // STRRET: u32 uType, padding, union ptr at +8
+  const u32 strret_wstr = 0;
+  memcpy(sr, &strret_wstr, 4);
+  memcpy(sr + 8, &wide, sizeof(wide));
+  return S_OK_;
+}
+static int TRT_GUEST_ABI desk_SetNameOf(void*, void*, const void*, const u16*,
+                                        u32, void** ppidl) {
+  if (ppidl) *ppidl = nullptr;
+  return (int)0x80004001u;  // E_NOTIMPL: desktop namespace is read-only
+}
+struct desk_vt { void* fns[13]; };
+static desk_vt g_desk_vt = {
+    (void*)&desk_QueryInterface, (void*)&desk_AddRef, (void*)&desk_Release,
+    (void*)&desk_ParseDisplayName, (void*)&desk_EnumObjects,
+    (void*)&desk_BindToObject, (void*)&desk_BindToObject,
+    (void*)&desk_CompareIDs, (void*)&desk_CreateViewObject,
+    (void*)&desk_GetAttributesOf, (void*)&desk_GetUIObjectOf,
+    (void*)&desk_GetDisplayNameOf, (void*)&desk_SetNameOf};
+static void* g_desk_obj = &g_desk_vt;
+
+int TRT_GUEST_ABI shell_SHGetDesktopFolder(void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = &g_desk_obj;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI shell_SHOpenFolderAndSelectItems(const void* pidl_folder,
+                                                   u32 cidl,
+                                                   const void** apidl,
+                                                   u32 flags) {
+  (void)pidl_folder; (void)cidl; (void)apidl; (void)flags;
+  log_line("shell: SHOpenFolderAndSelectItems -> E_NOTIMPL "
+           "(no Explorer window on console)");
+  return (int)0x80004001u;  // E_NOTIMPL
+}
+
 // ---- SHGetSpecialFolderPathW/A (Wine shellpath.c: SHGetFolderPath + BOOL) --
 int TRT_GUEST_ABI shell_SHGetSpecialFolderPathW(void* hwnd, u16* path,
                                                 u32 csidl, int create) {
@@ -1384,6 +1503,9 @@ int trt_bridge_register_shell(void) {
       {"SHCreateStdEnumFmtEtc", (void*)&shell_SHCreateStdEnumFmtEtc},
       {"#74", (void*)&shell_SHCreateStdEnumFmtEtc},
       {"SHGetFolderLocation", (void*)&shell_SHGetFolderLocation},
+      {"SHGetDesktopFolder", (void*)&shell_SHGetDesktopFolder},
+      {"SHOpenFolderAndSelectItems",
+       (void*)&shell_SHOpenFolderAndSelectItems},
       {"SHGetSpecialFolderLocation", (void*)&shell_SHGetSpecialFolderLocation},
       {"SHGetPathFromIDListA", (void*)&shell_SHGetPathFromIDListA},
       {"ExtractIconExW", (void*)&shell_ExtractIconExW},

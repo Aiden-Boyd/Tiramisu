@@ -11620,6 +11620,170 @@ static void test_run108_geometrydash() {
         "run108 WriteConsoleInputA named failure, written=0");
 }
 
+
+// run111: horizon-launcher on 0.2.52.0 guest_exit code1, 16 os-fallback
+// APIs; 3 were already bridged post-0.2.52, these 13 were absent on master.
+static void test_run111_horizon() {
+  // advapi32 RegOpenKeyTransactedW delegates to the hive open.
+  auto reg_open_tx = resolve_fn<int(TRT_GUEST_ABI*)(u64, const u16*, u32, u32,
+                                                     void**, void*, void*)>(
+      "advapi32.dll", "RegOpenKeyTransactedW");
+  check(reg_open_tx != nullptr, "run111 RegOpenKeyTransactedW resolves");
+  void* hkey = nullptr;
+  check(reg_open_tx &&
+            reg_open_tx(0x80000002ULL /*HKEY_LOCAL_MACHINE*/, nullptr, 0, 0,
+                        &hkey, nullptr, nullptr) == 0 &&
+            hkey != nullptr,
+        "run111 RegOpenKeyTransactedW opens HKLM root");
+
+  // dwmapi DwmGetCompositionTimingInfo: 60Hz rates at SDK offsets.
+  auto dwm_timing = resolve_fn<int(TRT_GUEST_ABI*)(u64, void*)>(
+      "dwmapi.dll", "DwmGetCompositionTimingInfo");
+  u8 timing[256] = {};
+  const u32 cb = sizeof(timing);
+  memcpy(timing, &cb, 4);
+  u32 rate_num = 0, compose_num = 0;
+  u64 period = 0;
+  const int dwm_rc = dwm_timing ? dwm_timing(0, timing) : -1;
+  memcpy(&rate_num, timing + 4, 4);
+  memcpy(&period, timing + 16, 8);
+  memcpy(&compose_num, timing + 24, 4);
+  check(dwm_rc == 0 && rate_num == 60 && compose_num == 60 &&
+            period == 1000000000ULL / 60,
+        "run111 DwmGetCompositionTimingInfo 60Hz");
+  check(dwm_timing && dwm_timing(0, nullptr) == (int)0x80070057,
+        "run111 DwmGetCompositionTimingInfo null E_INVALIDARG");
+
+  // kernel32 GetBinaryTypeW / memory / preferred UI languages.
+  auto binary_type = resolve_fn<int(TRT_GUEST_ABI*)(const u16*, u32*)>(
+      "kernel32.dll", "GetBinaryTypeW");
+  u32 btype = 99;
+  const u16 bat[] = {'r', 'u', 'n', '.', 'b', 'a', 't', 0};
+  check(binary_type && binary_type(bat, &btype) == 1 && btype == 1,
+        "run111 GetBinaryTypeW .bat is SCS_DOS_BINARY");
+  const u16 missing[] = {'C', ':', '\\', 'n', 'o', 'p', 'e', '.', 'e', 'x',
+                         'e', 0};
+  check(binary_type && binary_type(missing, &btype) == 0,
+        "run111 GetBinaryTypeW missing file fails");
+  check(binary_type && binary_type(nullptr, &btype) == 0,
+        "run111 GetBinaryTypeW null fails");
+
+  auto phys_mem = resolve_fn<int(TRT_GUEST_ABI*)(u64*)>(
+      "kernel32.dll", "GetPhysicallyInstalledSystemMemory");
+  u64 kb = 0;
+  check(phys_mem && phys_mem(&kb) == 1 && kb == 8ULL * 1024 * 1024,
+        "run111 GetPhysicallyInstalledSystemMemory 8GiB in KB");
+  check(phys_mem && phys_mem(nullptr) == 0,
+        "run111 GetPhysicallyInstalledSystemMemory null fails");
+
+  auto pref_langs = resolve_fn<int(TRT_GUEST_ABI*)(u32, u32*, u16*, u32*)>(
+      "kernel32.dll", "GetUserPreferredUILanguages");
+  u32 num = 0, size = 0;
+  check(pref_langs && pref_langs(0x8, &num, nullptr, &size) == 0 &&
+            num == 1 && size == 7,
+        "run111 GetUserPreferredUILanguages size query");
+  u16 lang_buf[8] = {};
+  size = 8;
+  check(pref_langs && pref_langs(0x8, &num, lang_buf, &size) == 1 &&
+            lang_buf[0] == 'e' && lang_buf[1] == 'n' && lang_buf[5] == 0 &&
+            lang_buf[6] == 0,
+        "run111 GetUserPreferredUILanguages en-US double-null");
+  size = 8;
+  check(pref_langs && pref_langs(0x4, &num, lang_buf, &size) == 1 &&
+            lang_buf[0] == 0x0409 && lang_buf[1] == 0,
+        "run111 GetUserPreferredUILanguages LANGID form");
+
+  // ntdll named failures with iosb filled.
+  struct iosb_t { u64 status; u64 info; };
+  auto nt_cancel = resolve_fn<u32(TRT_GUEST_ABI*)(void*, void*, void*)>(
+      "ntdll.dll", "NtCancelIoFileEx");
+  iosb_t iosb{0, 99};
+  check(nt_cancel && nt_cancel(nullptr, nullptr, &iosb) == 0xC0000008u &&
+            iosb.status == 0xC0000008u && iosb.info == 0,
+        "run111 NtCancelIoFileEx bad handle");
+  auto nt_ioctl = resolve_fn<u32(TRT_GUEST_ABI*)(
+      void*, void*, void*, void*, void*, u32, void*, u32, void*, u32)>(
+      "ntdll.dll", "NtDeviceIoControlFile");
+  iosb = {0, 99};
+  check(nt_ioctl && nt_ioctl(nullptr, nullptr, nullptr, nullptr, &iosb,
+                             0x1234, nullptr, 0, nullptr, 0) == 0xC0000008u,
+        "run111 NtDeviceIoControlFile bad handle");
+  auto nt_pipe = resolve_fn<u32(TRT_GUEST_ABI*)(
+      void**, u32, void*, void*, u32, u32, u32, u32, u32, u32, u32, u32, u32,
+      void*)>("ntdll.dll", "NtCreateNamedPipeFile");
+  void* pipe_h = (void*)(uintptr_t)0xdead;
+  iosb = {0, 99};
+  check(nt_pipe && nt_pipe(&pipe_h, 0, nullptr, &iosb, 0, 0, 0, 0, 0, 0, 0, 0,
+                           0, nullptr) == 0xC00000BBu &&
+            pipe_h == nullptr && iosb.status == 0xC00000BBu,
+        "run111 NtCreateNamedPipeFile STATUS_NOT_SUPPORTED");
+
+  // shell32 desktop folder IShellFolder + Explorer-open named failure.
+  auto get_desktop = resolve_fn<int(TRT_GUEST_ABI*)(void**)>(
+      "shell32.dll", "SHGetDesktopFolder");
+  void* desktop = nullptr;
+  check(get_desktop && get_desktop(&desktop) == 0 && desktop != nullptr,
+        "run111 SHGetDesktopFolder returns object");
+  check(get_desktop && get_desktop(nullptr) == (int)0x80070057,
+        "run111 SHGetDesktopFolder null E_INVALIDARG");
+  if (desktop) {
+    void** vt = *(void***)desktop;
+    using qi_fn = u32(TRT_GUEST_ABI*)(void*, const void*, void**);
+    using parse_fn = int(TRT_GUEST_ABI*)(void*, void*, void*, const u16*,
+                                         u32*, void**, u32*);
+    using name_fn = int(TRT_GUEST_ABI*)(void*, const void*, u32, void*);
+    auto qi = (qi_fn)vt[0];
+    static const u8 iid_shell_folder[16] = {0xE6, 0x14, 0x02, 0x00, 0, 0, 0, 0,
+                                            0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    void* again = nullptr;
+    check(qi(desktop, iid_shell_folder, &again) == 0 && again == desktop,
+          "run111 desktop QueryInterface IShellFolder");
+    auto parse = (parse_fn)vt[3];
+    const u16 game_path[] = {'C', ':', '\\', 'g', 'a', 'm', 'e', 0};
+    void* pidl = nullptr;
+    u32 eaten = 0;
+    check(parse(desktop, nullptr, nullptr, game_path, &eaten, &pidl,
+                nullptr) == 0 &&
+              pidl != nullptr && eaten == 7,
+          "run111 desktop ParseDisplayName");
+    auto display_name = (name_fn)vt[11];
+    u8 strret[16] = {};
+    check(pidl && display_name(desktop, pidl, 0, strret) == 0,
+          "run111 desktop GetDisplayNameOf");
+    u16* ole_str = nullptr;
+    memcpy(&ole_str, strret + 8, sizeof(ole_str));
+    check(ole_str && ole_str[0] == 'C' && ole_str[3] == 'g',
+          "run111 desktop GetDisplayNameOf path round-trips");
+    free(ole_str);
+    free(pidl);
+  }
+  auto open_select = resolve_fn<int(TRT_GUEST_ABI*)(const void*, u32,
+                                                     const void**, u32)>(
+      "shell32.dll", "SHOpenFolderAndSelectItems");
+  check(open_select && open_select(nullptr, 0, nullptr, 0) == (int)0x80004001,
+        "run111 SHOpenFolderAndSelectItems E_NOTIMPL named");
+
+  // user32 clipboard name W + suspend/resume token round-trip.
+  auto clip_name_w = resolve_fn<int(TRT_GUEST_ABI*)(u32, u16*, int)>(
+      "user32.dll", "GetClipboardFormatNameW");
+  u16 clip_buf[32] = {};
+  check(clip_name_w && clip_name_w(13, clip_buf, 32) == 14 &&
+            clip_buf[0] == 'C' && clip_buf[3] == 'U',
+        "run111 GetClipboardFormatNameW CF_UNICODETEXT");
+  auto reg_suspend = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u32)>(
+      "user32.dll", "RegisterSuspendResumeNotification");
+  auto unreg_suspend = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "user32.dll", "UnregisterSuspendResumeNotification");
+  void* reg = reg_suspend ? reg_suspend((void*)(uintptr_t)0x1234, 0) : nullptr;
+  check(reg != nullptr, "run111 RegisterSuspendResumeNotification token");
+  check(unreg_suspend && unreg_suspend(reg) == 1,
+        "run111 UnregisterSuspendResumeNotification accepts token");
+  check(unreg_suspend && unreg_suspend(nullptr) == 0,
+        "run111 UnregisterSuspendResumeNotification null fails");
+  check(reg_suspend && reg_suspend(nullptr, 0) == nullptr,
+        "run111 RegisterSuspendResumeNotification null recipient fails");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -11918,6 +12082,7 @@ int main(int argc, char** argv) {
   test_run105_gmod_tools_user32();
   test_run107_isaac_crt();
   test_run108_geometrydash();
+  test_run111_horizon();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
