@@ -77,6 +77,25 @@ int main() {
           "_CorDllMain(DLL_PROCESS_DETACH) answers TRUE (nothing to fail)");
     CHECK(dm((void*)0x400000, 2 /*DLL_THREAD_ATTACH*/, nullptr) == 1,
           "_CorDllMain(DLL_THREAD_ATTACH) answers TRUE (nothing to fail)");
+    CHECK(dm((void*)0x400000, 3 /*DLL_THREAD_DETACH*/, nullptr) == 1,
+          "_CorDllMain(DLL_THREAD_DETACH) answers TRUE (nothing to fail)");
+  }
+
+  // CorBindToRuntimeEx: 6-arg stdcall returning CLR_E_SHIM_RUNTIME and zeroing *ppv.
+  typedef u32(TRT_STDCALL * bind_fn)(const u16*, const u16*, u32, const void*,
+                                     const void*, void**);
+  bind_fn bf = (bind_fn)trt_resolve_module(nullptr, "mscoree.dll",
+                                           "CorBindToRuntimeEx", 0);
+  CHECK(bf != nullptr, "CorBindToRuntimeEx resolves to a real function");
+  if (bf) {
+    const u16 ver[] = {'v', '4', '.', '0', '.', '3', '0', '3', '1', '9', 0};
+    const u16 flav[] = {'w', 'k', 's', 0};
+    void* out_ptr = (void*)0xdeadbeef;
+    const u32 hr = bf(ver, flav, 0, nullptr, nullptr, &out_ptr);
+    CHECK(hr == 0x80131700u && out_ptr == nullptr,
+          "CorBindToRuntimeEx returns CLR_E_SHIM_RUNTIME and nulls *ppv");
+    CHECK(bf(nullptr, nullptr, 0, nullptr, nullptr, nullptr) == 0x80131700u,
+          "CorBindToRuntimeEx tolerates null optional pointers");
   }
 
   // _CorExeMain must not return into the IL stub; it posts a clean quit.

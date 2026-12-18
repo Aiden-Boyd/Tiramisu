@@ -1298,17 +1298,42 @@ static void TRT_STDCALL mscoree_CorExitProcess(int code) {
 // The BOOL is the point: this used to land on a void function, so the value the
 // guest read in EAX was whatever the last log call happened to leave there —
 // a managed DLL's load "succeeded" or failed by accident.
+static const char* dllmain_reason_name(unsigned long reason) {
+  switch (reason) {
+    case 0: return "DLL_PROCESS_DETACH";
+    case 1: return "DLL_PROCESS_ATTACH";
+    case 2: return "DLL_THREAD_ATTACH";
+    case 3: return "DLL_THREAD_DETACH";
+    default: return "UNKNOWN";
+  }
+}
+
+static void utf16_to_ascii_preview(const u16* src, char* dst, size_t cap) {
+  if (!dst || cap == 0) return;
+  if (!src || !src[0]) {
+    snprintf(dst, cap, "(null)");
+    return;
+  }
+  size_t out = 0;
+  for (size_t i = 0; src[i] && out + 1 < cap; ++i) {
+    const u16 c = src[i];
+    dst[out++] = (c >= 0x20u && c < 0x7Fu) ? (char)c : '?';
+  }
+  dst[out] = 0;
+}
+
 static int TRT_STDCALL mscoree_CorDllMain(void* handle, unsigned long reason,
                                           void* reserved) {
   (void)reserved;
   const bool attach = (reason == 1 /* DLL_PROCESS_ATTACH */);
   const char* name = nullptr;
   if (trt_images_by_handle(handle)) name = trt_images_name(handle);
-  char line[320];
+  char line[360];
   snprintf(line, sizeof(line),
-           "mscoree: _CorDllMain(%s, reason=%lu) -> %s: managed assembly, "
+           "mscoree: _CorDllMain(%s, %s/%lu) -> %s: managed assembly, "
            "no CLR in the guest (module initializer not run)",
-           name ? name : "?", reason, attach ? "FALSE" : "TRUE");
+           name ? name : "?", dllmain_reason_name(reason), reason,
+           attach ? "FALSE" : "TRUE");
   trt_core_log(line);
   return attach ? 0 : 1;
 }
@@ -1323,9 +1348,31 @@ static void TRT_STDCALL mscoree_CorExeMain() {
   trt_bridge_post_quit(0);
 }
 
-static void TRT_STDCALL mscoree_named_fail() {
-  trt_core_log("mscoree: managed CLR entry is unavailable on console "
-               "(named; no CLR in the AppContainer)");
+// CorBindToRuntimeEx(pwszVersion, pwszBuildFlavor, startupFlags, rclsid,
+//                    riid, ppv) -> HRESULT
+// Matches the 6-argument stdcall ABI in gen_abi_arity.inc: clears *ppv and
+// returns CLR_E_SHIM_RUNTIME (0x80131700) deterministically instead of leaving
+// garbage in EAX or unbalancing a 32-bit stdcall stack.
+static u32 TRT_STDCALL mscoree_CorBindToRuntimeEx(const u16* version,
+                                                  const u16* flavor,
+                                                  u32 startup_flags,
+                                                  const void* rclsid,
+                                                  const void* riid,
+                                                  void** ppv) {
+  (void)rclsid;
+  (void)riid;
+  if (ppv) *ppv = nullptr;
+  char ver_buf[64];
+  char flav_buf[32];
+  utf16_to_ascii_preview(version, ver_buf, sizeof(ver_buf));
+  utf16_to_ascii_preview(flavor, flav_buf, sizeof(flav_buf));
+  char line[256];
+  snprintf(line, sizeof(line),
+           "mscoree: CorBindToRuntimeEx(version=%s, flavor=%s, flags=0x%x) -> "
+           "CLR_E_SHIM_RUNTIME (0x80131700; no CLR in the AppContainer)",
+           ver_buf, flav_buf, startup_flags);
+  trt_core_log(line);
+  return 0x80131700u;  // CLR_E_SHIM_RUNTIME
 }
 
 void trt_modules_register_defaults(void) {
@@ -1343,7 +1390,7 @@ void trt_modules_register_defaults(void) {
       {"CorExitProcess", (void*)&mscoree_CorExitProcess},
       {"_CorExeMain", (void*)&mscoree_CorExeMain},
       {"_CorDllMain", (void*)&mscoree_CorDllMain},
-      {"CorBindToRuntimeEx", (void*)&mscoree_named_fail},
+      {"CorBindToRuntimeEx", (void*)&mscoree_CorBindToRuntimeEx},
   };
   trt_module_register("mscoree.dll", TRT_ROUTE_BUILTIN, k_mscoree_fns,
                       (int)(sizeof(k_mscoree_fns) / sizeof(k_mscoree_fns[0])));
