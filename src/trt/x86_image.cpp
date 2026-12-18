@@ -10,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern "C" void* trt_pe32_trap_host_fn(int index);
+extern "C" char trt_pe32_missing_import_marker;
+extern "C" char trt_pe32_intrinsic_marker;
+
 namespace {
 
 struct trap_ctx {
@@ -84,11 +88,28 @@ int image_trap(trt_x86_ctx* c, u32 va, void* user) {
     void* fn = g_trap_rs.resolve
                   ? g_trap_rs.resolve(g_trap_rs.user, mod, sym, ord)
                   : trt_resolve_module(nullptr, mod, sym, ord);
+    // The loader binds imports it could not resolve to a marker and documents
+    // "Stop in the interpreter if reached". This path used to call through the
+    // marker (or synthesize a stub) and continue with EAX = 0, which turned a
+    // missing import into a silent fake success.
+    void* bound = trt_pe32_trap_host_fn(idx);
+    if (bound == (void*)&trt_pe32_missing_import_marker ||
+        bound == (void*)&trt_pe32_intrinsic_marker) {
+      snprintf(t->last, sizeof(t->last), "%s!%s (%s; guest stopped)", mod, sym,
+               bound == (void*)&trt_pe32_missing_import_marker ? "unresolved import" : "unhandled CRT intrinsic");
+      snprintf(line, sizeof(line), "x86-32: %s", t->last);
+      trt_core_log(line);
+      return 0x80000003u;
+    }
     if (!fn) {
       fn = trt_dynamic_synthesize_api(mod, sym, ord);
     }
     u32 ret_va = 0;
-    trt_x86_mem_read(c, c->r[X86_ESP], 4, &ret_va);
+    if (trt_x86_mem_read(c, c->r[X86_ESP], 4, &ret_va)) {
+      snprintf(t->last, sizeof(t->last), "%s!%s (return address unreadable at esp 0x%08x)",
+               mod, sym, c->r[X86_ESP]);
+      return 0x80000003u;
+    }
     if (!fn) {
       snprintf(t->last, sizeof(t->last), "%s!%s (unresolved -> 0)", mod, sym);
       c->r[X86_EAX] = 0;

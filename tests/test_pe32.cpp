@@ -811,6 +811,199 @@ int main(int argc, char** argv) {
     if (dyn_img) trt_unmap(&be, dyn_img);
   }
 
+
+  printf("case: x86-32 interpreter hardening (flags, sign extension, bounds, divides, strings)\n");
+  {
+    struct Hard {
+      static int run(const uint8_t* code, size_t n, trt_x86_ctx& c, uint8_t* mem, size_t mem_size) {
+        memset(mem, 0, 0x2000);
+        memcpy(mem, code, n);
+        memset(&c, 0, sizeof c);
+        c.mem = mem; c.mem_va = 0x10000; c.mem_size = (u32)mem_size;
+        c.eip = 0x10000; c.r[X86_ESP] = 0x10000 + 0x1f00;
+        return trt_x86_run(&c, 1000);
+      }
+    };
+    static uint8_t hmem[0x2000];
+    trt_x86_ctx c{};
+    const u32 CF = 1, ZF = 0x40, SF = 0x80;
+
+    { const uint8_t k[] = {0xb8,0xff,0xff,0xff,0xff, 0x83,0xc0,0x01, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 0 &&
+            (c.eflags & CF) && (c.eflags & ZF),
+            "ADD 0xFFFFFFFF + 1 sets CF (carry test was inverted)"); }
+    { const uint8_t k[] = {0xf9, 0x40, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 1 && (c.eflags & CF),
+            "INC preserves CF"); }
+    { const uint8_t k[] = {0xf9, 0xb8,0xff,0xff,0xff,0x7f, 0x40, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && (c.eflags & 0x800) && (c.eflags & CF),
+            "INC 0x7FFFFFFF sets OF and keeps CF"); }
+    { const uint8_t k[] = {0xb0,0x7f, 0xb3,0x01, 0x00,0xd8, 0xf4};  // add al, bl (bl=1) -> 0x80
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && (c.r[X86_EAX] & 0xff) == 0x80 &&
+            (c.eflags & SF) && (c.eflags & 0x800),
+            "8-bit ADD sets SF/OF from bit 7"); }
+    { const uint8_t k[] = {0xb8,0x00,0x00,0x00,0x80, 0xbb,0x00,0x00,0x00,0x80, 0x85,0xd8, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && (c.eflags & SF) && !(c.eflags & ZF),
+            "TEST EAX,EBX compares all 32 bits (was decoded as 8-bit)"); }
+    { const uint8_t k[] = {0xb8,3,0,0,0, 0x83,0xf8,0x02, 0x77,0x07, 0xbb,1,0,0,0, 0xeb,0x05, 0xbb,2,0,0,0, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EBX] == 2,
+            "JA is taken when CF=0 and ZF=0"); }
+    { const uint8_t k[] = {0xb8,0xff,0xff,0xff,0xff, 0x85,0xc0, 0x78,0x07, 0xbb,1,0,0,0, 0xeb,0x05, 0xbb,2,0,0,0, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EBX] == 2,
+            "JS is taken when SF=1"); }
+    { const uint8_t k[] = {0xb8,5,0,0,0, 0x83,0xf8,0x05, 0x76,0x07, 0xbb,1,0,0,0, 0xeb,0x05, 0xbb,2,0,0,0, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EBX] == 2,
+            "JBE is taken when ZF=1"); }
+    { const uint8_t k[] = {0xbb,0x80,0x00,0x34,0x12, 0x0f,0xbe,0xc3, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 0xffffff80u,
+            "MOVSX EAX,BL ignores the upper bits of EBX"); }
+    { const uint8_t k[] = {0xbb,0x80,0x00,0x34,0x12, 0x0f,0xb6,0xc3, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 0x80u,
+            "MOVZX EAX,BL ignores the upper bits of EBX"); }
+    { const uint8_t k[] = {0xbb,0x01,0x00,0x34,0x12, 0x0f,0xbf,0xc3, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 1u,
+            "MOVSX EAX,BX ignores the upper bits of EBX"); }
+    { const uint8_t k[] = {0xbb,0x00,0x80,0x34,0x12, 0x0f,0xb7,0xc3, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 0x8000u,
+            "MOVZX EAX,BX ignores the upper bits of EBX"); }
+    { const uint8_t k[] = {0xbd,0x00,0x00,0x00,0x00, 0xc9, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 2,
+            "LEAVE with an unmapped EBP is a named fault, not a silent pop"); }
+    { const uint8_t k[] = {0xa3,0x00,0x00,0x00,0x00, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 2,
+            "MOV [moffs],EAX outside the window is a named fault"); }
+    { const uint8_t k[] = {0xb8,1,0,0,0, 0xa3,0xfe,0x1f,0x01,0x00, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 2,
+            "MOV [moffs],EAX straddling the window end is a named fault"); }
+    { const uint8_t k[] = {0xc7,0x05,0xfe,0x1f,0x01,0x00, 1,0,0,0, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 2,
+            "MOV [disp32],imm32 straddling the window end is a named fault"); }
+    { const uint8_t k[] = {0xb8,0x01};  // mov eax, imm32 truncated by the window end
+      CHECK(Hard::run(k, sizeof k, c, hmem, 2) == 2, "truncated MOV EAX,imm32 at the window end faults"); }
+    { const uint8_t k[] = {0x8b,0x04};  // mov eax,[eax+SIB] missing SIB byte
+      CHECK(Hard::run(k, sizeof k, c, hmem, 2) == 2, "truncated ModRM/SIB at the window end faults"); }
+    { const uint8_t k[] = {0xf7,0xf3, 0xf4};  // div ebx, EBX = 0
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 2 && c.stop_code == 0xC0000094u,
+            "DIV by zero stops with STATUS_INTEGER_DIVIDE_BY_ZERO"); }
+    { const uint8_t k[] = {0xb8,0x11,0,0,0, 0x31,0xd2, 0xbb,5,0,0,0, 0xf7,0xf3, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 3 && c.r[X86_EDX] == 2,
+            "DIV EBX computes quotient and remainder"); }
+    { const uint8_t k[] = {0xb8,0xf7,0xff,0xff,0xff, 0xbb,3,0,0,0, 0xf7,0xeb, 0xf4};  // imul ebx
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 0xffffffe5u &&
+            c.r[X86_EDX] == 0xffffffffu,
+            "IMUL r/m32 treats a negative memory/register operand as signed"); }
+    { const uint8_t k[] = {0xf9, 0xb8,1,0,0,0, 0xbb,1,0,0,0, 0x13,0xc3, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && c.r[X86_EAX] == 3,
+            "ADC EAX,EBX adds the incoming carry"); }
+    { const uint8_t k[] = {0xbe,0x00,0x10,0x01,0x00, 0xbf,0x00,0x11,0x01,0x00, 0xb9,4,0,0,0, 0xfc, 0xf3,0xa4, 0xf4};
+      memset(hmem, 0, sizeof hmem);
+      memcpy(hmem, k, sizeof k);
+      memcpy(hmem + 0x1000, "abcd", 4);
+      memset(&c, 0, sizeof c);
+      c.mem = hmem; c.mem_va = 0x10000; c.mem_size = sizeof hmem;
+      c.eip = 0x10000; c.r[X86_ESP] = 0x11f00;
+      const int rc = trt_x86_run(&c, 1000);
+      CHECK(rc == 0 && memcmp(hmem + 0x1100, "abcd", 4) == 0 && c.r[X86_ECX] == 0 &&
+            c.r[X86_ESI] == 0x11004 && c.r[X86_EDI] == 0x11104,
+            "REP MOVSB copies ECX bytes forward and clears ECX"); }
+    { // repe cmpsb stops at the first difference
+      const uint8_t k[] = {0xbe,0x00,0x10,0x01,0x00, 0xbf,0x00,0x11,0x01,0x00, 0xb9,4,0,0,0, 0xf3,0xa6, 0xf4};
+      memset(hmem, 0, sizeof hmem);
+      memcpy(hmem, k, sizeof k);
+      memcpy(hmem + 0x1000, "abXd", 4);
+      memcpy(hmem + 0x1100, "abcd", 4);
+      memset(&c, 0, sizeof c);
+      c.mem = hmem; c.mem_va = 0x10000; c.mem_size = sizeof hmem;
+      c.eip = 0x10000; c.r[X86_ESP] = 0x11f00;
+      const int rc = trt_x86_run(&c, 1000);
+      CHECK(rc == 0 && c.r[X86_ECX] == 1 && !(c.eflags & ZF),
+            "REPE CMPSB stops at the first mismatch with ZF=0"); }
+    { // rep movsb running off the window faults instead of wrapping
+      const uint8_t k[] = {0xbe,0x00,0x10,0x01,0x00, 0xbf,0x00,0x20,0x01,0x00, 0xb9,4,0,0,0, 0xf3,0xa4, 0xf4};
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 2,
+            "REP MOVSB writing past the window end is a named fault"); }
+    { const uint8_t k[] = {0xb0,0x81, 0xb1,0x09, 0xd2,0xc0, 0xf4};  // mov al,0x81; mov cl,9; rol al,cl
+      CHECK(Hard::run(k, sizeof k, c, hmem, sizeof hmem) == 0 && (c.r[X86_EAX] & 0xff) == 0x03,
+            "ROL AL,CL with CL=9 rotates by 1 (defined count)"); }
+  }
+
+  printf("case: main x86 interpreter division faults and 16-bit string ops\n");
+  {
+    x86_context xc{};
+    xc.log = &linux_log;
+    x86_cpu_init(&xc);
+    const u32 CODE = 0x00400000u, DATA = 0x00500000u;
+    x86_mem_commit(&xc, CODE, 0x1000);
+    x86_mem_commit(&xc, DATA, 0x1000);
+    auto load = [&](const uint8_t* k, size_t n) {
+      memcpy(xc.mem.base + CODE, k, n);
+      xc.regs = x86_regs{};
+      xc.regs.eip = CODE; xc.regs.esp = DATA + 0x800; xc.regs.eflags = 2;
+      xc.running = 1; xc.execution = X86_EXEC_OK;
+    };
+    auto steps = [&](int n) { for (int i = 0; i < n && xc.running; ++i) x86_step(&xc); };
+
+    { const uint8_t k[] = {0xb8,0xe8,0x03,0,0, 0xb3,7, 0xf6,0xf3};  // ax=1000; bl=7; div bl
+      load(k, sizeof k); steps(3);
+      CHECK((xc.regs.eax & 0xffff) == 0x068e, "DIV BL: AL=quotient 142, AH=remainder 6"); }
+    { const uint8_t k[] = {0xb8,0x9c,0xff,0,0, 0xb3,7, 0xf6,0xfb};  // ax=-100; bl=7; idiv bl
+      load(k, sizeof k); steps(3);
+      CHECK((xc.regs.eax & 0xffff) == 0xfef2, "IDIV BL: AL=-14 (0xF2), AH=-2 (0xFE)"); }
+    { const uint8_t k[] = {0xb8,0xe8,0x03,0,0, 0x30,0xdb, 0xf6,0xf3, 0x90};
+      load(k, sizeof k); steps(4);
+      CHECK(!xc.running && xc.execution == X86_EXEC_GUEST_ERROR && xc.regs.eip >= CODE + 7,
+            "8-bit DIV by zero stops with a named guest error at the DIV"); }
+    { const uint8_t k[] = {0x31,0xdb, 0xf7,0xf3, 0x90};
+      load(k, sizeof k); steps(3);
+      CHECK(!xc.running && xc.execution == X86_EXEC_GUEST_ERROR,
+            "32-bit DIV by zero stops with a named guest error (not X86_EXEC_OK)"); }
+    { const uint8_t k[] = {0xba,1,0,0,0, 0xbb,1,0,0,0, 0xf7,0xf3};
+      load(k, sizeof k); steps(3);
+      CHECK(!xc.running && xc.execution == X86_EXEC_GUEST_ERROR,
+            "32-bit DIV quotient overflow is a divide fault"); }
+    { const uint8_t k[] = {0x66,0xa5};  // movsw
+      load(k, sizeof k);
+      xc.regs.esi = DATA; xc.regs.edi = DATA + 0x100;
+      x86_mem_write32(&xc, DATA, 0x44332211u); x86_mem_write32(&xc, DATA + 0x100, 0xaaaaaaaau);
+      steps(1);
+      CHECK(x86_mem_read32(&xc, DATA + 0x100) == 0xaaaa2211u && xc.regs.esi == DATA + 2,
+            "66 A5 MOVSW moves one word, not a dword"); }
+    { const uint8_t k[] = {0xb0,0x81, 0xc0,0xc0,0x09};  // rol al, 9
+      load(k, sizeof k); steps(2);
+      CHECK((xc.regs.eax & 0xff) == 0x03, "ROL AL,9 rotates by 1"); }
+    { const uint8_t k[] = {0xb0,0xff, 0xc0,0xe8,0x0c};  // shr al, 12
+      load(k, sizeof k); steps(2);
+      CHECK((xc.regs.eax & 0xff) == 0x00, "SHR AL,12 yields 0"); }
+    x86_mem_free(&xc);
+  }
+
+
+  printf("case: legacy PE32 trap path stops on a missing import\n");
+  {
+    extern char trt_pe32_missing_import_marker;
+    const u32 base = 0x3a000000u;
+    const u32 trap_va = trt_pe32_bind_dynamic("nosuch_pe32w6.dll", "NoSuchExport", 0,
+                                              &trt_pe32_missing_import_marker);
+    CHECK(trap_va != 0 && trt_pe32_is_trap(trap_va), "missing-import marker bound to a trap");
+    // call dword ptr [base+0x1000]; mov eax, 0x1234; ret
+    uint8_t code[12] = {0xFF, 0x15, 0, 0, 0, 0, 0xB8, 0x34, 0x12, 0, 0, 0xC3};
+    const u32 iat = base + 0x1000;
+    memcpy(code + 2, &iat, 4);
+    static uint8_t imgbuf3[0x2000];
+    memset(imgbuf3, 0, sizeof imgbuf3);
+    memcpy(imgbuf3, code, sizeof code);
+    memcpy(imgbuf3 + 0x1000, &trap_va, 4);
+    trt_image img3{};
+    img3.base = imgbuf3; img3.size_of_image = sizeof imgbuf3;
+    img3.guest_base = base; img3.entry_rva = 0; img3.is_pe32 = 1;
+    u32 eax = 0;
+    char trap_name[160] = {0};
+    const int rc = trt_x86_run_image(&img3, base, 0x10000, 1000, &eax, trap_name, sizeof trap_name);
+    printf("  info rc=%d eax=%x trap=%s\n", rc, eax, trap_name);
+    CHECK(rc == 1 && eax != 0x1234 && strstr(trap_name, "unresolved import") != nullptr,
+          "reaching a missing PE32 import stops the guest and names it (no fake EAX=0 success)");
+  }
+
   free(exe_file);
   free(lib_file);
   printf(failures ? "\nRESULT: %d FAILURES\n" : "\nRESULT: ALL PASS\n",
