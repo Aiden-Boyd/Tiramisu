@@ -48,6 +48,27 @@ const char k_sep = '/';  // offline-test path (Linux)
 
 int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+// atoi() on a value outside int range is undefined behaviour, and a hand-edited
+// or corrupt settings.ini / environment override can carry any digit run.
+// Parse like atoi (leading sign, stop at the first non-digit, 0 when there is
+// no number) but saturate at the int limits so the clamps below stay valid.
+int parse_ini_int(const std::string& text) {
+  const char* p = text.c_str();
+  bool neg = false;
+  if (*p == '+' || *p == '-') { neg = (*p == '-'); ++p; }
+  if (*p < '0' || *p > '9') return 0;
+  long long v = 0;
+  for (; *p >= '0' && *p <= '9'; ++p) {
+    // Stop accumulating once past the int range so a very long digit run
+    // cannot overflow the 64-bit accumulator either.
+    if (v <= 2147483648LL) v = v * 10 + (*p - '0');
+    if (v > 2147483648LL) v = 2147483648LL;
+  }
+  if (neg) v = -v;
+  if (v > 2147483647LL) v = 2147483647LL;
+  return (int)v;
+}
+
 int clamp_tfx_dim(int v, int lo, int hi) {
   if (v <= 0) return 0;
   return clampi(v, lo, hi);
@@ -499,17 +520,17 @@ int host_settings::apply_ini(const std::string& text) {
     } else if (key == "network_games_root") {
       network_games_root = val.size() > 1024 ? val.substr(0, 1024) : val;
     } else if (key == "mouse_speed") {
-      mouse_speed = clampi(atoi(val.c_str()), 1, 100);
+      mouse_speed = clampi(parse_ini_int(val), 1, 100);
     } else if (key == "wheel_speed") {
-      wheel_speed = clampi(atoi(val.c_str()), 1, 100);
+      wheel_speed = clampi(parse_ini_int(val), 1, 100);
     } else if (key == "pad_vibration") {
       pad_vibration = (val == "1" || val == "true");
     } else if (key == "os_major") {
-      os_major = clampi(atoi(val.c_str()), 5, 12);
+      os_major = clampi(parse_ini_int(val), 5, 12);
     } else if (key == "os_minor") {
-      os_minor = clampi(atoi(val.c_str()), 0, 99);
+      os_minor = clampi(parse_ini_int(val), 0, 99);
     } else if (key == "os_build") {
-      os_build = clampi(atoi(val.c_str()), 0, 99999);
+      os_build = clampi(parse_ini_int(val), 0, 99999);
     } else if (key == "win11_personality") {
       win11_personality = (val == "1" || val == "true");
     } else if (key == "write_watch") {
@@ -539,25 +560,25 @@ int host_settings::apply_ini(const std::string& text) {
     } else if (key == "quick_menu_enabled") {
       quick_menu_enabled = (val == "1" || val == "true");
     } else if (key == "log_lines") {
-      log_lines = clampi(atoi(val.c_str()), 4, 40);
+      log_lines = clampi(parse_ini_int(val), 4, 40);
     } else if (key == "resolution_scale") {
-      resolution_scale = clampi(atoi(val.c_str()), 50, 200);
+      resolution_scale = clampi(parse_ini_int(val), 50, 200);
     } else if (key == "frame_rate_cap") {
-      frame_rate_cap = clampi(atoi(val.c_str()), 0, 120);
+      frame_rate_cap = clampi(parse_ini_int(val), 0, 120);
     } else if (key == "memory_budget_mb") {
-      memory_budget_mb = clampi(atoi(val.c_str()), 1024, 8192);
+      memory_budget_mb = clampi(parse_ini_int(val), 1024, 8192);
     } else if (key == "deferred_vmem_threshold_mb") {
-      deferred_vmem_threshold_mb = clampi(atoi(val.c_str()), 1, 512);
+      deferred_vmem_threshold_mb = clampi(parse_ini_int(val), 1, 512);
     } else if (key == "vsync") {
       vsync = (val == "1" || val == "true");
     } else if (key == "shader_cache") {
       shader_cache = (val == "1" || val == "true");
     } else if (key == "audio_buffer_ms") {
-      audio_buffer_ms = clampi(atoi(val.c_str()), 10, 50);
+      audio_buffer_ms = clampi(parse_ini_int(val), 10, 50);
     } else if (key == "input_deadzone") {
-      input_deadzone = clampi(atoi(val.c_str()), 0, 50);
+      input_deadzone = clampi(parse_ini_int(val), 0, 50);
     } else if (key == "texture_quality") {
-      texture_quality = clampi(atoi(val.c_str()), 0, 3);
+      texture_quality = clampi(parse_ini_int(val), 0, 3);
     } else if (key == "tfx_upscale") {
       tfx_upscale = (val == "1" || val == "true");
     } else if (key == "tfx_mode") {
@@ -565,11 +586,11 @@ int host_settings::apply_ini(const std::string& text) {
         continue;
       tfx_mode = val;
     } else if (key == "tfx_internal_width") {
-      tfx_internal_width = clamp_tfx_dim(atoi(val.c_str()), 320, 3840);
+      tfx_internal_width = clamp_tfx_dim(parse_ini_int(val), 320, 3840);
     } else if (key == "tfx_internal_height") {
-      tfx_internal_height = clamp_tfx_dim(atoi(val.c_str()), 180, 2160);
+      tfx_internal_height = clamp_tfx_dim(parse_ini_int(val), 180, 2160);
     } else if (key == "tfx_sharpness") {
-      tfx_sharpness = clampi(atoi(val.c_str()), 0, 100);
+      tfx_sharpness = clampi(parse_ini_int(val), 0, 100);
     } else if (key == "tfx_disable_depth") {
       tfx_disable_depth = (val == "1" || val == "true");
     } else if (key == "tfx_disable_hud") {
@@ -587,13 +608,13 @@ int host_settings::apply_ini(const std::string& text) {
     } else if (key == "dev_drive_games") {
       dev_drive_games = (val == "1" || val == "true");
     } else if (key == "record_bitrate_bps") {
-      record_bitrate_bps = clampi(atoi(val.c_str()), 1000000, 50000000);
+      record_bitrate_bps = clampi(parse_ini_int(val), 1000000, 50000000);
     } else if (key == "record_width") {
-      record_width = clamp_record_dim(atoi(val.c_str()), 320, 3840);
+      record_width = clamp_record_dim(parse_ini_int(val), 320, 3840);
     } else if (key == "record_height") {
-      record_height = clamp_record_dim(atoi(val.c_str()), 180, 2160);
+      record_height = clamp_record_dim(parse_ini_int(val), 180, 2160);
     } else if (key == "record_fps") {
-      record_fps = clamp_record_fps(atoi(val.c_str()));
+      record_fps = clamp_record_fps(parse_ini_int(val));
     } else if (key == "mod_profile") {
       mod_profile = val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "mod_path") {
@@ -601,11 +622,11 @@ int host_settings::apply_ini(const std::string& text) {
     } else if (key == "mods_enabled") {
       mods_enabled = (val == "1" || val == "true");
     } else if (key == "theme_preset") {
-      theme_preset = clampi(atoi(val.c_str()), 0, trt_theme_count() - 1);
+      theme_preset = clampi(parse_ini_int(val), 0, trt_theme_count() - 1);
     } else if (key == "bg_style") {
-      bg_style = clampi(atoi(val.c_str()), 0, 7);
+      bg_style = clampi(parse_ini_int(val), 0, 7);
     } else if (key == "bg_brightness") {
-      bg_brightness = clampi(atoi(val.c_str()), 50, 100);
+      bg_brightness = clampi(parse_ini_int(val), 50, 100);
     } else if (key == "bg_motion") {
       bg_motion = (val == "1" || val == "true");
     } else if (key == "startup_animation") {
@@ -658,6 +679,9 @@ static std::string settings_environment_ini() {
       env += (char)toupper((unsigned char)*p);
     const char* v = getenv(env.c_str());
     if (!v || !*v) continue;
+    // One override is one INI line. A value carrying a line break would
+    // otherwise inject extra key=value lines into the environment INI.
+    if (std::string(v).find_first_of("\r\n") != std::string::npos) continue;
     text += key;
     text += '=';
     text += v;
@@ -684,8 +708,15 @@ int settings_load(const std::string& local_state) {
     std::string text;
     char buf[1024];
     size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
-    const bool complete = !ferror(f);
+    // Bound the read: settings.ini is a few KB at most, and an oversized or
+    // runaway file must not be loaded whole into memory at startup.
+    constexpr size_t k_max_settings_ini = 1024 * 1024;
+    bool oversized = false;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+      text.append(buf, n);
+      if (text.size() > k_max_settings_ini) { oversized = true; break; }
+    }
+    const bool complete = !ferror(f) && !oversized;
     fclose(f);
     if (complete) applied = g_base.apply_ini(text);
   }

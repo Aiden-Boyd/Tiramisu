@@ -7,6 +7,7 @@
 #include "../src/trt/quality_policy.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -494,6 +495,56 @@ int main() {
     longan::settings_clear_profile();
     CHECK(!longan::trt_settings_fsb_decode(),
           "settings_clear_profile() restores fsb_decode=false");
+  }
+
+
+  // Hardening: out-of-range integers, environment line injection, oversized INI.
+  {
+    longan::host_settings h{};
+    h.apply_ini("mouse_speed=99999999999999999999999999\nbg_brightness=-99999999999999999999999\n"
+                "frame_rate_cap=99999999999999999999\nlog_lines=12abc\n");
+    CHECK(h.mouse_speed == 100, "huge positive mouse_speed saturates and clamps to 100");
+    CHECK(h.bg_brightness == 50, "huge negative bg_brightness saturates and clamps to 50");
+    CHECK(h.frame_rate_cap == 120, "huge frame_rate_cap clamps to 120");
+    CHECK(h.log_lines == 12, "trailing junk after digits is ignored like atoi");
+    longan::host_settings z{};
+    z.apply_ini("mouse_speed=abc\n");
+    CHECK(z.mouse_speed == 1, "non-numeric mouse_speed behaves as 0 and clamps to 1");
+
+#ifndef _WIN32
+    setenv("TIRAMISU_MOUSE_SPEED", "40\nwheel_speed=90", 1);
+    longan::settings_load(root);
+    longan::settings_apply_env();
+    CHECK(longan::settings_get().wheel_speed != 90 &&
+              longan::settings_get().mouse_speed != 40,
+          "environment override with an embedded newline is ignored, not split into lines");
+    unsetenv("TIRAMISU_MOUSE_SPEED");
+    setenv("TIRAMISU_MOUSE_SPEED", "40", 1);
+    longan::settings_load(root);
+    longan::settings_apply_env();
+    CHECK(longan::settings_get().mouse_speed == 40,
+          "plain environment override still applies");
+    unsetenv("TIRAMISU_MOUSE_SPEED");
+
+    {
+      FILE* f = fopen((root + "/settings.ini").c_str(), "wb");
+      fputs("mouse_speed=77\n", f);
+      std::string pad(1100 * 1024, '#');
+      fwrite(pad.data(), 1, pad.size(), f);
+      fclose(f);
+    }
+    longan::settings_load(root);
+    CHECK(longan::settings_get_global().mouse_speed != 77,
+          "oversized settings.ini (>1 MiB) is ignored and defaults are kept");
+    {
+      FILE* f = fopen((root + "/settings.ini").c_str(), "wb");
+      fputs("mouse_speed=77\n", f);
+      fclose(f);
+    }
+    longan::settings_load(root);
+    CHECK(longan::settings_get_global().mouse_speed == 77,
+          "normal-size settings.ini still loads");
+#endif
   }
 
 #ifdef _WIN32

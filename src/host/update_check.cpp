@@ -8,6 +8,7 @@
 #include "update_check.h"
 
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -128,10 +129,15 @@ bool json_extract_u64(const std::string& json, const char* key,
     ++p;
   if (p >= json.size() || json[p] < '0' || json[p] > '9') return false;
   uint64_t v = 0;
+  bool overflow = false;
   while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
-    v = v * 10 + (uint64_t)(json[p] - '0');
+    const uint64_t digit = (uint64_t)(json[p] - '0');
+    if (v > (UINT64_MAX - digit) / 10) overflow = true;
+    if (!overflow) v = v * 10 + digit;
     ++p;
   }
+  // A wrapped size would defeat the downloaded-size check; saturate instead.
+  if (overflow) v = UINT64_MAX;
   out = v;
   return true;
 }
@@ -141,6 +147,21 @@ std::string lower_ascii(const std::string& s) {
   for (char& c : r)
     if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
   return r;
+}
+
+// Asset names become file names under <local state>\update\<version>.
+// The release feed is remote input, so reject anything that is not a single
+// plain path component (separators, drive colons, "." / ".." , control bytes).
+bool safe_asset_filename(const std::string& name) {
+  if (name.empty() || name == "." || name == ".." || name.size() > 200)
+    return false;
+  if (name.back() == '.' || name.back() == ' ') return false;
+  for (unsigned char c : name) {
+    if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '<' ||
+        c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
+      return false;
+  }
+  return true;
 }
 
 bool ends_with_str(const std::string& s, const char* suffix) {
@@ -317,7 +338,8 @@ bool parse_release_assets(const std::string& json,
     const std::string obj = json.substr(ob, oe - ob + 1);
     release_asset a;
     if (json_extract_string(obj, "name", a.name) &&
-        json_extract_string(obj, "browser_download_url", a.url)) {
+        json_extract_string(obj, "browser_download_url", a.url) &&
+        safe_asset_filename(a.name)) {
       uint64_t sz = 0;
       if (json_extract_u64(obj, "size", sz)) a.size = sz;
       assets.push_back(a);

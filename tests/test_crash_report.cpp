@@ -163,6 +163,24 @@ int main() {
   CHECK(longan::crash_report_trim(local_state, 0) >= 0, "trim clamps keep=0");
   CHECK(longan::crash_report_count(local_state) == 1, "trim to one report");
 
+
+  // A planted file with a very long digit run must not overflow the index parser.
+  {
+    const std::string cdir = longan::crash_report_dir(local_state);
+    const int before = longan::crash_report_count(local_state);
+    FILE* f = fopen((cdir + "/report-99999999999999999999.txt").c_str(), "wb");
+    if (f) { fputs("x", f); fclose(f); }
+    f = fopen((cdir + "/report-100001.txt").c_str(), "wb");
+    if (f) { fputs("x", f); fclose(f); }
+    CHECK(longan::crash_report_count(local_state) == before,
+          "report names with overflowing or out-of-range indices are ignored");
+    longan::crash_report_input extra;
+    extra.reason = "after overflow names";
+    const std::string np = longan::crash_report_write(local_state, extra, 5);
+    CHECK(!np.empty() && longan::crash_report_count(local_state) == before + 1,
+          "writing after overflow-named files still succeeds");
+  }
+
   system((std::string("rm -rf ") + root).c_str());
   printf("%s: %d checks, %d failed\n", failures ? "RESULT: FAIL" : "RESULT: ALL PASS",
          checks, failures);

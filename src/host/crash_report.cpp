@@ -54,8 +54,11 @@ int report_index(const std::string& name) {
   int n = 0;
   for (size_t i = 7; i + 4 < name.size(); ++i) {
     if (name[i] < '0' || name[i] > '9') return -1;
-    n = n * 10 + (name[i] - '0');
-    if (n > 100000) return -1;
+    const int digit = name[i] - '0';
+    // Check before multiplying: a long digit run (report-99999999999.txt)
+    // would otherwise overflow the signed accumulator.
+    if (n > (100000 - digit) / 10) return -1;
+    n = n * 10 + digit;
   }
   return n;
 }

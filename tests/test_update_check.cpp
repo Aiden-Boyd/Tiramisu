@@ -3,6 +3,7 @@
 // version parse/compare, GitHub release-feed extraction, the show
 // decision, and the release-notes markdown strip.
 #include <cstdio>
+#include <cstdint>
 #include <string>
 
 #include "../src/host/update_check.h"
@@ -291,6 +292,33 @@ int main() {
     CHECK(longan::parse_release_feed(k_feed, old_feed) &&
               old_feed.assets.empty(),
           "url-only asset entries are skipped, feed still parses");
+  }
+
+
+  // ---- hardening: remote asset names and oversized sizes ----
+  {
+    const std::string feed =
+        "{\"tag_name\": \"v0.2.60.0\", \"html_url\": \"https://example.invalid/r\", \"assets\": ["
+        "{\"name\": \"../../evil.msix\", \"browser_download_url\": \"https://example.invalid/a\", \"size\": 10},"
+        "{\"name\": \"..\\\\evil.msix\", \"browser_download_url\": \"https://example.invalid/b\", \"size\": 10},"
+        "{\"name\": \"C:evil.msix\", \"browser_download_url\": \"https://example.invalid/c\", \"size\": 10},"
+        "{\"name\": \"big.msix\", \"browser_download_url\": \"https://example.invalid/d\", \"size\": 99999999999999999999999},"
+        "{\"name\": \"Tiramisu.msix\", \"browser_download_url\": \"https://example.invalid/e\", \"size\": 5}]}";
+    std::vector<longan::release_asset> assets;
+    CHECK(longan::parse_release_assets(feed, assets), "feed with hostile asset names parses");
+    bool bad = false, saw_big = false, saw_ok = false;
+    for (const auto& a : assets) {
+      if (a.name.find("evil") != std::string::npos) bad = true;
+      if (a.name == "big.msix") { saw_big = true; CHECK(a.size == UINT64_MAX, "overflowing asset size saturates instead of wrapping"); }
+      if (a.name == "Tiramisu.msix") saw_ok = true;
+    }
+    CHECK(!bad, "asset names with path separators or drive colons are dropped");
+    CHECK(saw_big && saw_ok, "plain asset names are kept");
+    release_info r;
+    CHECK(longan::parse_release_feed(feed, r), "release feed with hostile assets parses");
+    longan::release_asset pkg, cer;
+    CHECK(longan::select_update_assets(r, false, pkg, cer) && pkg.name == "Tiramisu.msix",
+          "selection picks the real package, never a traversal name");
   }
 
   // ---- download state machine (offline surface) ----

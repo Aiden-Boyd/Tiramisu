@@ -2046,6 +2046,7 @@ void send_chunk(sock_t s, const std::string& data) {
 // where the client's disconnect is its own business). A live stream needs the
 // opposite: a dead or frozen client has to be noticed so its subscriber can be
 // dropped and its worker thread released.
+#ifdef TIRAMISU_UWP_HOST
 bool stream_send_raw(sock_t s, const char* data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
@@ -2065,6 +2066,7 @@ bool stream_send_chunk(sock_t s, const std::string& data) {
          stream_send_raw(s, data.data(), data.size()) &&
          stream_send_raw(s, "\r\n", 2);
 }
+#endif  // TIRAMISU_UWP_HOST
 
 // The OBS browser source / browser viewer page. Dependency-free on purpose:
 // one <video> fed by Media Source Extensions from /api/stream. The codec
