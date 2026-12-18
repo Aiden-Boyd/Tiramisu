@@ -12570,6 +12570,217 @@ static void test_run113_portal_coffin() {
 
 // NULLSLEEP.0.01: api-ms-win-security-base-l1-1-0 imports must reach the
 // advapi32 token/SID implementations (contract family was unmapped).
+
+static void test_halflife_pe32_guest_string_mem_and_paths() {
+  x86_context ctx = {};
+  x86_cpu_init(&ctx);
+  const u32 stack_top = 0x00200000u;
+  const u32 buf_a = 0x00300000u;
+  const u32 buf_b = 0x00310000u;
+  const u32 buf_w = 0x00320000u;
+  const u32 unmapped = 0x00500000u;  // intentionally uncommitted
+  x86_mem_commit(&ctx, stack_top - 0x1000u, 0x1000u);
+  x86_mem_commit(&ctx, buf_a, 0x2000u);
+  x86_mem_commit(&ctx, buf_b, 0x2000u);
+  x86_mem_commit(&ctx, buf_w, 0x2000u);
+  // xg_ensure_reserved marks all 4 GB mapped by default; explicitly unmap the probe page.
+  const u32 unmapped_page = unmapped >> X86_PAGE_SHIFT;
+  ctx.mem.map[unmapped_page >> 6] &= ~(1ull << (unmapped_page & 63));
+
+  int nargs = 0, is_cdecl = 0;
+  auto call = [&](const char* mod, const char* sym, u32 a0 = 0, u32 a1 = 0, u32 a2 = 0) -> u32 {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    ctx.last_error = 0;
+    ctx.regs.esp = stack_top - 0x40u;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00401000u);
+    x86_mem_write32(&ctx, ctx.regs.esp + 4u, a0);
+    x86_mem_write32(&ctx, ctx.regs.esp + 8u, a1);
+    x86_mem_write32(&ctx, ctx.regs.esp + 12u, a2);
+    nargs = -1;
+    is_cdecl = -1;
+    return x86_dispatch_import(&ctx, -1, mod, sym, &nargs, &is_cdecl);
+  };
+
+  // 1. kernel32!GetLongPathNameA / GetShortPathNameA (hl.exe os-fallback -> host strlen)
+  memcpy(ctx.mem.base + buf_a, "C:\\valve\\hl.exe", 16);
+  memset(ctx.mem.base + buf_b, 0, 64);
+  check(call("kernel32.dll", "GetLongPathNameA", buf_a, 0, 0) == 16 && nargs == 3 && !is_cdecl,
+        "PE32 GetLongPathNameA queries required length in guest memory");
+  check(call("kernel32.dll", "GetLongPathNameA", buf_a, buf_b, 64) == 15 &&
+            memcmp(ctx.mem.base + buf_b, "C:\\valve\\hl.exe", 16) == 0,
+        "PE32 GetLongPathNameA copies path into guest buffer");
+  check(call("kernel32.dll", "GetLongPathNameA", unmapped, buf_b, 64) == 0 &&
+            ctx.last_error == 87 && ctx.running,
+        "PE32 GetLongPathNameA rejects unmapped source without host fault");
+  check(call("kernel32.dll", "GetShortPathNameA", buf_a, unmapped, 64) == 0 &&
+            ctx.last_error == 87 && ctx.running,
+        "PE32 GetShortPathNameA rejects unmapped destination without host fault");
+
+  // 2. kernel32!lstrlenA/W, lstrcatA/W, lstrcpyW, lstrcpynA/W return guest VAs and guard unmapped pointers
+  check(call("kernel32.dll", "lstrlenA", buf_a) == 15 && nargs == 1 && !is_cdecl,
+        "PE32 lstrlenA measures guest ANSI string");
+  check(call("kernel32.dll", "lstrlenA", unmapped) == 0 && ctx.running,
+        "PE32 lstrlenA returns 0 on unmapped guest VA without host fault");
+  memcpy(ctx.mem.base + buf_b, "valve", 6);
+  memcpy(ctx.mem.base + buf_a, "\\hl.exe", 8);
+  u32 cat_va = call("kernel32.dll", "lstrcatA", buf_b, buf_a);
+  check(cat_va == buf_b && nargs == 2 && !is_cdecl &&
+            call("kernel32.dll", "lstrlenA", cat_va) == 12 &&
+            memcmp(ctx.mem.base + buf_b, "valve\\hl.exe", 13) == 0,
+        "PE32 lstrcatA returns guest VA that chains cleanly into lstrlenA");
+  check(call("kernel32.dll", "lstrcatA", unmapped, buf_a) == 0 && ctx.running,
+        "PE32 lstrcatA rejects unmapped destination without host fault");
+  u32 cpyn_va = call("kernel32.dll", "lstrcpynA", buf_b, buf_a, 5);
+  check(cpyn_va == buf_b && nargs == 3 && !is_cdecl &&
+            memcmp(ctx.mem.base + buf_b, "\\hl.", 5) == 0,
+        "PE32 lstrcpynA copies bounded string and returns guest VA");
+
+  const u16 wide_src[] = {'h','l','.','e','x','e',0};
+  const u16 wide_pfx[] = {'c',':','\\',0};
+  memcpy(ctx.mem.base + buf_w, wide_pfx, sizeof(wide_pfx));
+  memcpy(ctx.mem.base + buf_w + 64u, wide_src, sizeof(wide_src));
+  check(call("kernel32.dll", "lstrcatW", buf_w, buf_w + 64u) == buf_w &&
+            call("kernel32.dll", "lstrlenW", buf_w) == 9,
+        "PE32 lstrcatW returns guest VA and chains into lstrlenW");
+  check(call("kernel32.dll", "lstrlenW", unmapped) == 0 && ctx.running,
+        "PE32 lstrlenW returns 0 on unmapped guest VA without host fault");
+  check(call("kernel32.dll", "GetLongPathNameW", buf_w, buf_w + 128u, 32) == 9 &&
+            call("kernel32.dll", "lstrlenW", buf_w + 128u) == 9,
+        "PE32 GetLongPathNameW copies wide path in guest memory");
+
+  // 3. CRT pointer-returning string & memory functions return 32-bit guest VAs (not truncated 64-bit host ptrs)
+  memcpy(ctx.mem.base + buf_a, "C:/Games/Half-Life/hl.exe", 26);
+  u32 slash = call("msvcrt.dll", "strrchr", buf_a, (u32)'/');
+  check(slash == buf_a + 18u && is_cdecl &&
+            call("msvcrt.dll", "strlen", slash + 1u) == 6,
+        "PE32 msvcrt!strrchr returns guest VA that chains into strlen");
+  u32 sub = call("api-ms-win-crt-string-l1-1-0.dll", "strstr", buf_a, buf_a + 19u);
+  check(sub == buf_a + 19u && is_cdecl,
+        "PE32 api-ms-win-crt-string!strstr returns guest VA");
+  u32 dup = call("ucrtbase.dll", "_strdup", buf_a);
+  check(dup != 0 && dup != buf_a && call("ucrtbase.dll", "strlen", dup) == 25,
+        "PE32 ucrtbase!_strdup allocates in guest arena and chains into strlen");
+  u32 mc = call("vcruntime140.dll", "memcpy", buf_b, buf_a, 26);
+  check(mc == buf_b && is_cdecl && call("msvcrt.dll", "strlen", mc) == 25,
+        "PE32 vcruntime140!memcpy returns guest VA");
+  u32 ms = call("msvcrt.dll", "memset", buf_b, (u32)'A', 5);
+  ctx.mem.base[buf_b + 5u] = 0;
+  check(ms == buf_b && call("msvcrt.dll", "strlen", ms) == 5,
+        "PE32 msvcrt!memset returns guest VA");
+  u32 mh = call("msvcrt.dll", "memchr", buf_a, (u32)'H', 26);
+  check(mh == buf_a + 9u, "PE32 msvcrt!memchr returns guest VA");
+  u32 ncp = call("msvcrt.dll", "strncpy", buf_b, buf_a, 8);
+  ctx.mem.base[buf_b + 8u] = 0;
+  check(ncp == buf_b && memcmp(ctx.mem.base + buf_b, "C:/Games", 9) == 0,
+        "PE32 msvcrt!strncpy returns guest VA");
+  check(call("msvcrt.dll", "strlen", unmapped) == 0 && !ctx.running &&
+            ctx.execution == X86_EXEC_GUEST_ERROR,
+        "PE32 msvcrt!strlen raises guest error on unmapped VA instead of host faulting");
+  check(call("msvcrt.dll", "memcpy", unmapped, buf_a, 8) == 0 && !ctx.running &&
+            ctx.execution == X86_EXEC_GUEST_ERROR,
+        "PE32 msvcrt!memcpy raises guest error on unmapped dest instead of host faulting");
+
+  // 4. WriteConsoleOutputAttribute bridged (hltv.exe os-fallback)
+  void* wcoa = trt_resolve_export("kernel32.dll", "WriteConsoleOutputAttribute", 0);
+  check(wcoa != nullptr && wcoa != (void*)&trt_stub_thunk,
+        "kernel32!WriteConsoleOutputAttribute is bridged (no os fallback)");
+
+  // 5. PE32 IsBad*Ptr validates against guest page table (never host VirtualQuery / AV)
+  check(call("kernel32.dll", "IsBadReadPtr", buf_a, 16) == 0 && nargs == 2 && !is_cdecl,
+        "PE32 IsBadReadPtr accepts mapped guest range");
+  check(call("kernel32.dll", "IsBadReadPtr", unmapped, 16) == 1 && ctx.running,
+        "PE32 IsBadReadPtr rejects unmapped guest VA without host fault");
+  check(call("kernel32.dll", "IsBadReadPtr", 0, 0) == 0 &&
+            call("kernel32.dll", "IsBadReadPtr", 0, 4) == 1,
+        "PE32 IsBadReadPtr handles NULL/zero-length per Win32 spec");
+  check(call("kernel32.dll", "IsBadWritePtr", buf_b, 16) == 0 &&
+            call("kernel32.dll", "IsBadWritePtr", unmapped, 16) == 1,
+        "PE32 IsBadWritePtr validates mapped vs unmapped guest range");
+  check(call("kernel32.dll", "IsBadCodePtr", buf_a) == 0 &&
+            call("kernel32.dll", "IsBadCodePtr", unmapped) == 1 &&
+            call("kernel32.dll", "IsBadCodePtr", 0) == 1,
+        "PE32 IsBadCodePtr validates mapped vs unmapped guest VA");
+  check(call("kernel32.dll", "IsBadStringPtrA", buf_a, 64) == 0 &&
+            call("kernel32.dll", "IsBadStringPtrA", unmapped, 64) == 1,
+        "PE32 IsBadStringPtrA validates mapped vs unmapped guest ANSI string");
+  check(call("kernel32.dll", "IsBadStringPtrW", buf_w, 32) == 0 &&
+            call("kernel32.dll", "IsBadStringPtrW", unmapped, 32) == 1,
+        "PE32 IsBadStringPtrW validates mapped vs unmapped guest wide string");
+
+  // 6. PE32 CRT + kernel32 string comparisons guard unmapped guest pointers
+  memcpy(ctx.mem.base + buf_a, "HalfLife", 9);
+  memcpy(ctx.mem.base + buf_b, "halflife", 9);
+  check(call("msvcrt.dll", "strcmp", buf_a, buf_a) == 0 &&
+            (int)call("msvcrt.dll", "strcmp", buf_a, buf_b) < 0 &&
+            call("ucrtbase.dll", "_stricmp", buf_a, buf_b) == 0 &&
+            call("msvcrt.dll", "strncmp", buf_a, buf_a, 4) == 0 &&
+            call("msvcrt.dll", "_strnicmp", buf_a, buf_b, 4) == 0,
+        "PE32 CRT ANSI string comparisons work in guest memory");
+  check(call("kernel32.dll", "lstrcmpA", buf_a, buf_a) == 0 &&
+            call("kernel32.dll", "lstrcmpiA", buf_a, buf_b) == 0 &&
+            call("kernel32.dll", "lstrcmpA", unmapped, buf_a) == 0 && ctx.running,
+        "PE32 kernel32!lstrcmpA/lstrcmpiA compare safely and guard unmapped VAs");
+  check(call("msvcrt.dll", "strcmp", unmapped, buf_a) == 0 && !ctx.running &&
+            ctx.execution == X86_EXEC_GUEST_ERROR,
+        "PE32 msvcrt!strcmp raises guest error on unmapped VA instead of host faulting");
+  check(call("msvcrt.dll", "strncmp", buf_a, unmapped, 4) == 0 && !ctx.running &&
+            ctx.execution == X86_EXEC_GUEST_ERROR,
+        "PE32 msvcrt!strncmp raises guest error on unmapped VA instead of host faulting");
+  const u16 wide_u[] = {'H','L',0};
+  const u16 wide_l[] = {'h','l',0};
+  memcpy(ctx.mem.base + buf_w, wide_u, sizeof(wide_u));
+  memcpy(ctx.mem.base + buf_w + 64u, wide_l, sizeof(wide_l));
+  check(call("msvcrt.dll", "wcscmp", buf_w, buf_w) == 0 &&
+            call("msvcrt.dll", "_wcsicmp", buf_w, buf_w + 64u) == 0 &&
+            call("msvcrt.dll", "wcsncmp", buf_w, buf_w, 2) == 0 &&
+            call("kernel32.dll", "lstrcmpiW", buf_w, buf_w + 64u) == 0,
+        "PE32 wide string comparisons work in guest memory");
+  check(call("msvcrt.dll", "wcscmp", unmapped, buf_w) == 0 && !ctx.running &&
+            ctx.execution == X86_EXEC_GUEST_ERROR,
+        "PE32 msvcrt!wcscmp raises guest error on unmapped VA instead of host faulting");
+
+  // 7. Guest 0xC0000005 containment: delivered to guest SEH handler when installed,
+  //    cleanly halts as X86_EXEC_GUEST_ERROR when unhandled (never host-faults)
+  const u32 teb_va = 0x00180000u;
+  const u32 sentinel_va = 0x00190000u;
+  const u32 handler_va = 0x00410000u;
+  const u32 marker_va = buf_a + 0x100u;
+  const u32 reg_va = stack_top - 0x20u;
+  x86_mem_commit(&ctx, stack_top - 0x4000u, 0x4000u);
+  x86_mem_commit(&ctx, teb_va, 0x1000u);
+  x86_mem_commit(&ctx, sentinel_va, 0x1000u);
+  x86_mem_commit(&ctx, handler_va, 0x1000u);
+  ctx.mem.base[sentinel_va] = 0xF4u;                // HLT sentinel
+  ctx.seh_sentinel = sentinel_va;
+  // Guest SEH handler: mov eax, [esp+4]; mov eax, [eax]; mov [marker_va], eax; xor eax, eax; ret
+  const u8 handler_code[] = {
+      0x8Bu, 0x44u, 0x24u, 0x04u,                   // mov eax, [esp+4] (EXCEPTION_RECORD*)
+      0x8Bu, 0x00u,                                 // mov eax, [eax]   (ExceptionCode)
+      0xA3u, (u8)(marker_va & 0xFFu), (u8)((marker_va >> 8) & 0xFFu),
+      (u8)((marker_va >> 16) & 0xFFu), (u8)((marker_va >> 24) & 0xFFu),
+      0x31u, 0xC0u,                                 // xor eax, eax     (ExceptionContinueExecution)
+      0xC3u,                                        // ret
+  };
+  memcpy(ctx.mem.base + handler_va, handler_code, sizeof(handler_code));
+  x86_mem_write32(&ctx, marker_va, 0u);
+  ctx.regs.fs_base = teb_va;
+  x86_mem_write32(&ctx, reg_va, 0xFFFFFFFFu);       // Next = end of SEH chain
+  x86_mem_write32(&ctx, reg_va + 4u, handler_va);   // Handler = guest SEH handler
+  x86_mem_write32(&ctx, teb_va, reg_va);            // fs:[0] -> registration node
+  ctx.regs.eip = 0x00401000u;
+  call("msvcrt.dll", "strlen", unmapped);
+  check(ctx.running == 1 && ctx.execution == X86_EXEC_OK &&
+            x86_mem_read32(&ctx, marker_va) == 0xC0000005u,
+        "PE32 guest 0xC0000005 in bridge dispatches to guest SEH handler cleanly");
+  x86_mem_write32(&ctx, teb_va, 0xFFFFFFFFu);       // Uninstall guest SEH handler
+  call("msvcrt.dll", "strlen", unmapped);
+  check(!ctx.running && ctx.execution == X86_EXEC_GUEST_ERROR,
+        "PE32 unhandled guest 0xC0000005 halts cleanly as X86_EXEC_GUEST_ERROR");
+
+  x86_mem_free(&ctx);
+}
+
 static void test_security_base_nullsleep() {
   const char* contract = "api-ms-win-security-base-l1-1-0.dll";
   auto p_open = resolve_fn<int (TRT_GUEST_ABI*)(void*, u32, void**)>(
@@ -12947,6 +13158,7 @@ int main(int argc, char** argv) {
   test_run111_horizon();
   test_run113_portal_coffin();
   test_security_base_nullsleep();
+  test_halflife_pe32_guest_string_mem_and_paths();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

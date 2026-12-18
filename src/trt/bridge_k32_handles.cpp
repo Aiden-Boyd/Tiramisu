@@ -919,6 +919,7 @@ const trt_named_fn k_fns[] = {
     {"FillConsoleOutputAttribute", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"WriteConsoleOutputCharacterA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"WriteConsoleOutputCharacterW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"WriteConsoleOutputAttribute", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"ScrollConsoleScreenBufferA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"ScrollConsoleScreenBufferW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"GetConsoleTitleA", (void*)&k_GetConsoleTitle, TRT_IMPL_NAMED_SILENT},
