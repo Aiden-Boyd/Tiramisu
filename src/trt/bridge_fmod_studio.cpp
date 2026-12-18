@@ -1476,8 +1476,46 @@ std::deque<cache_key> g_cache_order;
 size_t g_cache_bytes = 0;
 const size_t k_pcm_cache_cap = 512ull * 1024ull * 1024ull;
 
+size_t trim_pcm_cache_locked(size_t target_bytes) {
+  if (g_cache_bytes <= target_bytes || g_cache_order.empty()) return 0;
+  size_t reclaimed = 0;
+  std::deque<cache_key> kept;
+  while (!g_cache_order.empty()) {
+    cache_key k = g_cache_order.front();
+    g_cache_order.pop_front();
+    auto it = g_pcm_cache.find(k);
+    if (it == g_pcm_cache.end()) continue;
+    if (g_cache_bytes > target_bytes && it->second.use_count() == 1) {
+      const size_t b = it->second->pcm.size() * sizeof(short);
+      g_cache_bytes = (g_cache_bytes >= b) ? (g_cache_bytes - b) : 0;
+      g_pcm_cache.erase(it);
+      reclaimed += b;
+    } else {
+      kept.push_back(k);
+    }
+  }
+  g_cache_order = std::move(kept);
+  return reclaimed;
+}
+
+u64 fmod_pcm_pressure_evict_cb(int level_pct, u64 /*committed*/, u64 /*budget*/) {
+  if (level_pct < 80) return 0;
+  std::unique_lock<std::mutex> lk(g_cache_mu, std::try_to_lock);
+  if (!lk.owns_lock() || g_cache_bytes == 0) return 0;
+  size_t target = 0;
+  if (level_pct >= 100) {
+    target = 0;
+  } else if (level_pct >= 90) {
+    target = std::min<size_t>(k_pcm_cache_cap / 4, g_cache_bytes / 4);
+  } else {
+    target = std::min<size_t>(k_pcm_cache_cap / 2, g_cache_bytes / 2);
+  }
+  return (u64)trim_pcm_cache_locked(target);
+}
+
 std::shared_ptr<decoded_sample> get_decoded(bank_data* bank, int fsb_idx,
                                             int subsound) {
+  trt_fmod_studio_register_pressure_cb();
   cache_key key{bank, fsb_idx, subsound};
   {
     std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -1685,8 +1723,48 @@ struct studio_system {
 // watchdog (patch 06) and bank_load (patch 07) log this. g_cache_bytes
 // lives in the anonymous namespace above; this file-scope accessor is
 // how the rest of the host reads it.
+extern "C" int trt_mem_budget_register_pressure_cb(u64 (*cb)(int level_pct,
+                                                              u64 committed,
+                                                              u64 budget));
+
 extern "C" u64 trt_fmod_studio_pcm_cache_bytes() {
+  std::lock_guard<std::mutex> lk(g_cache_mu);
   return (u64)g_cache_bytes;
+}
+
+extern "C" void trt_fmod_studio_register_pressure_cb() {
+  static const bool s_reg =
+      (trt_mem_budget_register_pressure_cb(&fmod_pcm_pressure_evict_cb), true);
+  (void)s_reg;
+}
+
+extern "C" u64 trt_fmod_studio_trim_pcm_cache(u64 target_bytes) {
+  std::unique_lock<std::mutex> lk(g_cache_mu, std::try_to_lock);
+  if (!lk.owns_lock()) return 0;
+  return (u64)trim_pcm_cache_locked((size_t)target_bytes);
+}
+
+extern "C" int trt_fmod_studio_test_seed_pcm(int slot, u64 bytes) {
+  trt_fmod_studio_register_pressure_cb();
+  const size_t n_shorts = (size_t)(bytes / sizeof(short));
+  auto dec = std::make_shared<decoded_sample>();
+  dec->rate = 48000;
+  dec->channels = 2;
+  dec->frames = (u32)(n_shorts / 2);
+  dec->pcm.assign(n_shorts, 0);
+  cache_key key{nullptr, -1, slot};
+  std::lock_guard<std::mutex> lk(g_cache_mu);
+  auto it = g_pcm_cache.find(key);
+  if (it != g_pcm_cache.end()) {
+    const size_t old_b = it->second->pcm.size() * sizeof(short);
+    g_cache_bytes = (g_cache_bytes >= old_b) ? (g_cache_bytes - old_b) : 0;
+    it->second = dec;
+  } else {
+    g_pcm_cache[key] = dec;
+    g_cache_order.push_back(key);
+  }
+  g_cache_bytes += dec->pcm.size() * sizeof(short);
+  return 0;
 }
 
 namespace {

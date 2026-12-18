@@ -26,6 +26,10 @@
 #include <thread>
 
 extern "C" {
+u64 trt_fmod_studio_pcm_cache_bytes();
+u64 trt_fmod_studio_trim_pcm_cache(u64 target_bytes);
+void trt_fmod_studio_register_pressure_cb();
+int trt_fmod_studio_test_seed_pcm(int slot, u64 bytes);
 int trt_bridge_register_kernel32(void);
 
 // budget governor surface (bridge_membudget.cpp)
@@ -582,6 +586,32 @@ int main(int argc, char** argv) {
           "remaining view unmaps cleanly with zero mapped-ledger drift");
 
     trt_mem_budget_unregister_pressure_cb(test_cb);
+
+    // FMOD Studio decoded PCM cache pressure eviction (80% / 90% / 100%).
+    trt_fmod_studio_trim_pcm_cache(0);
+    const u64 kChunk = 64ULL * 1024ULL;
+    for (int s = 0; s < 4; ++s) {
+      CHECK(trt_fmod_studio_test_seed_pcm(s, kChunk) == 0,
+            "seed synthetic FMOD PCM cache slot");
+    }
+    CHECK(trt_fmod_studio_pcm_cache_bytes() == 4ULL * kChunk,
+          "FMOD PCM cache tracks 256 KiB across 4 seeded entries");
+    // Crossing 80% trims unused PCM by >= 50% (<= 128 KiB).
+    const u64 c_base = trt_mem_budget_committed();
+    const u64 to82 = (82ULL * MB > c_base) ? (82ULL * MB - c_base) : 0;
+    CHECK(trt_mem_budget_charge_commit(to82) == 0,
+          "commit crosses 80% with FMOD PCM cache populated");
+    CHECK(trt_fmod_studio_pcm_cache_bytes() <= 2ULL * kChunk,
+          "80% memory pressure trims unused FMOD PCM cache to <= 50%");
+    // Crossing 90% trims further (<= 64 KiB).
+    CHECK(trt_mem_budget_charge_commit(10ULL * MB) == 0,
+          "commit crosses 90% with FMOD PCM cache populated");
+    CHECK(trt_fmod_studio_pcm_cache_bytes() <= 1ULL * kChunk,
+          "90% memory pressure trims unused FMOD PCM cache further");
+    trt_mem_budget_discharge_commit(to82 + 10ULL * MB);
+    trt_fmod_studio_trim_pcm_cache(0);
+    CHECK(trt_fmod_studio_pcm_cache_bytes() == 0,
+          "explicit FMOD PCM cache trim reclaims all unused entries to 0");
   }
 
   printf("RESULT: %s (%d failures)\n", failures ? "FAILURES" : "ALL PASS",

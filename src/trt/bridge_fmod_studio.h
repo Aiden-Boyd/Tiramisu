@@ -346,6 +346,15 @@ int trt_fmod_studio_global_event_count();
 // the Mono watchdog (patch 06) logs this on every tick, and bank_load
 // (patch 07) logs it after each bank load.
 u64 trt_fmod_studio_pcm_cache_bytes();
+// Trim unused (not currently playing on a voice) decoded PCM cache entries
+// oldest-first until cached bytes <= target_bytes. Returns bytes reclaimed.
+u64 trt_fmod_studio_trim_pcm_cache(u64 target_bytes);
+// Register the FMOD Studio PCM cache trim callback with the 5 GB memory-budget
+// governor (idempotent; safe to call multiple times).
+void trt_fmod_studio_register_pressure_cb();
+// Test helper: seed a synthetic PCM cache entry (no bank/FSB asset needed)
+// so memory-pressure eviction can be exercised without game files.
+int trt_fmod_studio_test_seed_pcm(int slot, u64 bytes);
 
 // FSB5 header envelope. A bank is parsed (and later decoded) only if its
 // declared sample count, header table, name table and data size can describe
