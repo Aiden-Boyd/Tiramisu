@@ -3370,6 +3370,7 @@ char* dup_str(const char* s) {
   if (!s) return nullptr;
   const size_t n = strlen(s) + 1;
   char* p = (char*)malloc(n);
+  if (!p) return nullptr;
   memcpy(p, s, n);
   return p;
 }
@@ -3397,6 +3398,12 @@ MeshContainer* alloc_container(void* alloc, const char* name, Mesh* mesh,
   const std::vector<u32> reps = position_point_reps(mesh, 1e-6f);
   compute_adjacency(mesh, reps.data(), adj.data());
   u32* adj_copy = (u32*)malloc(std::max<size_t>(adj.size() * 4, 4));
+  if (!mat_buf || !fx_buf || !adj_copy) {
+    com_release(mat_buf);
+    com_release(fx_buf);
+    free(adj_copy);
+    return nullptr;
+  }
   if (!adj.empty()) memcpy(adj_copy, adj.data(), adj.size() * 4);
   MeshData data{1 /*D3DXMESHTYPE_MESH*/, mesh};
   MeshContainer* c = nullptr;
@@ -3405,12 +3412,23 @@ MeshContainer* alloc_container(void* alloc, const char* name, Mesh* mesh,
                                           const void*, const void*, u32,
                                           const u32*, void*, MeshContainer**)>(
         alloc, 1);
-    if (fn(alloc, name, &data, buffer_data(mat_buf), buffer_data(fx_buf),
-           (u32)mats.size(), adj_copy, skin, &c) < 0)
-      return nullptr;
+    const int ahr = fn(alloc, name, &data, buffer_data(mat_buf), buffer_data(fx_buf),
+                       (u32)mats.size(), adj_copy, skin, &c);
     free(adj_copy);  // the allocator copies what it keeps, per SDK contract
+    if (ahr < 0) {
+      // The guest allocator refused: nothing references these buffers now.
+      com_release(mat_buf);
+      com_release(fx_buf);
+      return nullptr;
+    }
   } else {
     c = (MeshContainer*)calloc(1, sizeof(MeshContainer));
+    if (!c) {
+      com_release(mat_buf);
+      com_release(fx_buf);
+      free(adj_copy);
+      return nullptr;
+    }
     c->name = dup_str(name);
     c->mesh_data = data;
     c->materials = buffer_data(mat_buf);

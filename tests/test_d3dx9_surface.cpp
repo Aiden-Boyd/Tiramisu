@@ -205,6 +205,44 @@ int main(int argc, char** argv) {
     CHECK(seen, msg);
   }
 
+  // Swarm hardening (Dec 18): D3DXFVFFromDeclarator must stop at 1024
+  // elements when the declaration has no D3DDECL_END terminator.
+  {
+    auto fvf_from_decl = (int(TRT_GUEST_ABI*)(const void*, u32*))
+        trt_resolve_module(nullptr, "d3dx9_43.dll", "D3DXFVFFromDeclarator", 0);
+    CHECK(fvf_from_decl != nullptr, "D3DXFVFFromDeclarator resolves");
+    if (fvf_from_decl) {
+      const size_t page = 4096;
+      // 1024 unterminated 8-byte elements = 8192 bytes = 2 pages, then a guard.
+      u8* mem = (u8*)mmap(nullptr, page * 3, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      CHECK(mem != MAP_FAILED, "guard-page mapping for declarator test");
+      if (mem != MAP_FAILED) {
+        mprotect(mem + page * 2, page, PROT_NONE);
+        u8* decl = mem + page * 2 - 1024 * 8;
+        for (int i = 0; i < 1024; ++i) {
+          u8* e = decl + i * 8;
+          memset(e, 0, 8);
+          *(u16*)(e + 2) = (u16)(i * 4);  // offset
+          e[4] = 0;                        // D3DDECLTYPE_FLOAT1
+          e[6] = 5;                        // D3DDECLUSAGE_TEXCOORD
+          e[7] = (u8)i;
+        }
+        u32 fvf = 0x1234;
+        const int hr = fvf_from_decl(decl, &fvf);
+        CHECK(hr < 0, "D3DXFVFFromDeclarator(unterminated declaration) -> error, stops before guard page");
+        munmap(mem, page * 3);
+      }
+      // Terminated XYZ | NORMAL declaration still converts.
+      u8 ok_decl[3 * 8] = {};
+      *(u16*)(ok_decl + 2) = 0; ok_decl[4] = 2; ok_decl[6] = 0;
+      *(u16*)(ok_decl + 8 + 2) = 12; ok_decl[8 + 4] = 2; ok_decl[8 + 6] = 3;
+      *(u16*)(ok_decl + 16) = 0xff;
+      u32 fvf = 0;
+      CHECK(fvf_from_decl(ok_decl, &fvf) == 0 && fvf == (0x002u | 0x010u),
+            "D3DXFVFFromDeclarator(XYZ|NORMAL) still succeeds");
+    }
+  }
   free(file);
   if (failures == 0) {
     printf("RESULT: ALL PASS\n");

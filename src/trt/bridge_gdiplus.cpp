@@ -161,7 +161,13 @@ void obj_delete(void* token) {
 }
 
 // ---- helpers ------------------------------------------------------------
-inline i32 f2i(float v) { return (i32)floorf(v); }
+inline i32 f2i(float v) {
+  // float->int is undefined for NaN/Inf or out-of-range values.
+  if (!std::isfinite(v)) return 0;
+  if (v >= 2147483647.0f) return 2147483647;
+  if (v <= -2147483648.0f) return (-2147483647 - 1);
+  return (i32)floorf(v);
+}
 
 // ---- affine transform helpers ------------------------------------------
 // Row-vector matrices like GDI+: point' = [x y 1] * [[a b],[c d],[e f]].
@@ -1085,6 +1091,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipFillRectangle(void* graphics, void* brush, float x
 
 i32 TRT_GUEST_ABI gdiplus_GdipFillRectanglesI(void* graphics, void* brush,
                                               const void* rects, i32 count) {
+  if (!rects && count > 0) return 2;
   const float* r = (const float*)rects;  // GpRectF / GpRect are both 4 ints
   for (i32 i = 0; i < count; ++i) {
     const i32* q = (const i32*)(r + i * 4);
@@ -1145,6 +1152,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipDrawLine(void* graphics, void* pen, float x1,
 
 i32 TRT_GUEST_ABI gdiplus_GdipDrawLinesI(void* graphics, void* pen,
                                          const void* points, i32 count) {
+  if (!points && count > 1) return 2;
   const i32* pt = (const i32*)points;
   for (i32 i = 0; i + 1 < count; ++i)
     gdiplus_GdipDrawLineI(graphics, pen, pt[i * 2], pt[i * 2 + 1],
@@ -1154,6 +1162,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipDrawLinesI(void* graphics, void* pen,
 
 i32 TRT_GUEST_ABI gdiplus_GdipDrawLines(void* graphics, void* pen,
                                         const void* points, i32 count) {
+  if (!points && count > 1) return 2;
   const float* pt = (const float*)points;
   for (i32 i = 0; i + 1 < count; ++i)
     gdiplus_GdipDrawLine(graphics, pen, pt[i * 2], pt[i * 2 + 1],
@@ -1216,7 +1225,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipFillPolygonI(void* graphics, void* brush,
   (void)fillmode;
   gp_obj* g = obj_get(graphics, GP_GRAPHICS);
   gp_obj* b = obj_get(brush, GP_BRUSH);
-  if (!g || !b || count < 3) return 2;
+  if (!g || !b || !points || count < 3) return 2;
   std::vector<i32> pts((size_t)count * 2);
   const i32* src = (const i32*)points;
   for (i32 i = 0; i < count; ++i) {
@@ -1233,7 +1242,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipDrawPolygonI(void* graphics, void* pen,
                                            const void* points, i32 count) {
   gp_obj* g = obj_get(graphics, GP_GRAPHICS);
   gp_obj* p = obj_get(pen, GP_PEN);
-  if (!g || !p || count < 2) return 2;
+  if (!g || !p || !points || count < 2) return 2;
   std::vector<i32> pts((size_t)count * 2);
   const i32* src = (const i32*)points;
   for (i32 i = 0; i < count; ++i) {
@@ -1369,6 +1378,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipAddPathLine(void* path, float x1, float y1,
 
 i32 TRT_GUEST_ABI gdiplus_GdipAddPathLine2(void* path, const void* points,
                                            i32 count) {
+  if (!points && count > 1) return 2;
   const float* pt = (const float*)points;
   for (i32 i = 0; i + 1 < count; ++i)
     gdiplus_GdipAddPathLine(path, pt[i * 2], pt[i * 2 + 1], pt[(i + 1) * 2],
@@ -1400,7 +1410,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipAddPathArc(void* path, float x, float y, float w,
 i32 TRT_GUEST_ABI gdiplus_GdipAddPathPolygon(void* path, const void* points,
                                              i32 count) {
   gp_obj* p = obj_get(path, GP_PATH);
-  if (!p || count < 2) return 2;
+  if (!p || !points || count < 2) return 2;
   gp_op op;
   op.kind = 4;
   const float* pt = (const float*)points;
@@ -1415,7 +1425,7 @@ i32 TRT_GUEST_ABI gdiplus_GdipAddPathPolygon(void* path, const void* points,
 i32 TRT_GUEST_ABI gdiplus_GdipAddPathPolygonI(void* path, const void* points,
                                               i32 count) {
   gp_obj* p = obj_get(path, GP_PATH);
-  if (!p || count < 2) return 2;
+  if (!p || !points || count < 2) return 2;
   gp_op op;
   op.kind = 4;
   const i32* pt = (const i32*)points;
@@ -1526,6 +1536,10 @@ i32 TRT_GUEST_ABI gdiplus_GdipCreateBitmapFromScan0(i32 w, i32 h, i32 stride,
   if (!b) return 3;
   b->w = w;
   b->h = h;
+  if (stride > 0 && (i64)stride < (i64)w * 4) {
+    obj_delete(b);
+    return 2;
+  }
   b->stride = stride > 0 ? stride : w * 4;
   const size_t bytes = (size_t)b->stride * (size_t)h;
   b->bits = (u32*)malloc(bytes);

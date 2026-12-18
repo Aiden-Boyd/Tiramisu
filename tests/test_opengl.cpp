@@ -1210,6 +1210,95 @@ int main(int argc, char** argv) {
         }
       }
     }
+    // Swarm hardening (Dec 18): null arrays, overflowing buffer ranges and
+    // unpack-PBO offsets must be rejected instead of dereferenced.
+    {
+      auto get_err = (u32(TRT_GUEST_ABI*)())gpa("glGetError");
+      auto draw_bufs = (void(TRT_GUEST_ABI*)(int, const u32*))gpa("glDrawBuffers");
+      auto multi_arr = (void(TRT_GUEST_ABI*)(u32, const int*, const int*, int))gpa("glMultiDrawArrays");
+      auto multi_el = (void(TRT_GUEST_ABI*)(u32, const int*, u32, const void* const*, int))gpa("glMultiDrawElements");
+      CHECK(get_err && draw_bufs && multi_arr && multi_el, "hardening: DrawBuffers/MultiDraw procs resolve");
+      if (get_err && draw_bufs && multi_arr && multi_el) {
+        get_err();
+        draw_bufs(2, nullptr);
+        CHECK(get_err() == 0x501, "glDrawBuffers(n>0, NULL) -> GL_INVALID_VALUE, no crash");
+        multi_arr(4, nullptr, nullptr, 3);
+        CHECK(get_err() == 0x501, "glMultiDrawArrays(NULL arrays) -> GL_INVALID_VALUE, no crash");
+        multi_el(4, nullptr, 0x1403, nullptr, 3);
+        CHECK(get_err() == 0x501, "glMultiDrawElements(NULL arrays) -> GL_INVALID_VALUE, no crash");
+        multi_arr(4, nullptr, nullptr, 0);
+        CHECK(get_err() == 0, "glMultiDrawArrays(drawcount=0) with NULL arrays is a no-op");
+      }
+      auto gen_bufs = (void(TRT_GUEST_ABI*)(int, u32*))gpa("glGenBuffers");
+      auto bind_buf = (void(TRT_GUEST_ABI*)(u32, u32))gpa("glBindBuffer");
+      auto buf_data = (void(TRT_GUEST_ABI*)(u32, i64, const void*, u32))gpa("glBufferData");
+      auto buf_sub = (void(TRT_GUEST_ABI*)(u32, i64, i64, const void*))gpa("glBufferSubData");
+      auto get_sub = (void(TRT_GUEST_ABI*)(u32, i64, i64, void*))gpa("glGetBufferSubData");
+      auto map_range = (void*(TRT_GUEST_ABI*)(u32, i64, i64, u32))gpa("glMapBufferRange");
+      auto unmap = (u8(TRT_GUEST_ABI*)(u32))gpa("glUnmapBuffer");
+      CHECK(gen_bufs && bind_buf && buf_data && buf_sub && get_sub && map_range && unmap,
+            "hardening: buffer procs resolve");
+      if (gen_bufs && bind_buf && buf_data && buf_sub && get_sub && map_range && unmap && get_err) {
+        u32 bid = 0;
+        gen_bufs(1, &bid);
+        bind_buf(0x8892u, bid);
+        u8 init[16];
+        for (int i = 0; i < 16; ++i) init[i] = (u8)(0xA0 + i);
+        buf_data(0x8892u, 16, init, 0x88E4u);
+        u8 src[4] = {1, 2, 3, 4};
+        buf_sub(0x8892u, 0x7FFFFFFFFFFFFFF0LL, 0x20, src);
+        u8 back[16] = {};
+        get_sub(0x8892u, 0, 16, back);
+        CHECK(!memcmp(back, init, 16), "glBufferSubData with offset+size overflowing i64 leaves the buffer intact");
+        get_sub(0x8892u, 0x7FFFFFFFFFFFFFF0LL, 0x20, back);
+        CHECK(!memcmp(back, init, 16), "glGetBufferSubData with overflowing range writes nothing");
+        CHECK(map_range(0x8892u, 0x7FFFFFFFFFFFFFF0LL, 0x20, 1) == nullptr,
+              "glMapBufferRange with overflowing range returns NULL");
+        void* ok_map = map_range(0x8892u, 4, 8, 1);
+        CHECK(ok_map && !memcmp(ok_map, init + 4, 8), "glMapBufferRange still maps an in-range span");
+        if (ok_map) unmap(0x8892u);
+        buf_sub(0x8892u, 12, 4, src);
+        get_sub(0x8892u, 0, 16, back);
+        CHECK(!memcmp(back + 12, src, 4), "glBufferSubData still writes an in-range span");
+        get_err();
+      }
+      // Unpack PBO: pixels is an offset. Out-of-range offsets used to be
+      // dereferenced as client pointers.
+      auto gen_tex = (void(TRT_GUEST_ABI*)(int, u32*))gpa("glGenTextures");
+      auto bind_tex = (void(TRT_GUEST_ABI*)(u32, u32))gpa("glBindTexture");
+      auto tex_img = (void(TRT_GUEST_ABI*)(u32, int, int, int, int, int, u32, u32, const void*))gpa("glTexImage2D");
+      auto get_tex = (void(TRT_GUEST_ABI*)(u32, int, u32, u32, void*))gpa("glGetTexImage");
+      CHECK(gen_tex && bind_tex && tex_img && get_tex, "hardening: texture procs resolve");
+      if (gen_tex && bind_tex && tex_img && get_tex && gen_bufs && bind_buf && buf_data && get_err) {
+        u32 tid = 0, pbo = 0;
+        gen_tex(1, &tid);
+        bind_tex(0x0DE1u, tid);
+        u8 seed[16];
+        for (int i = 0; i < 16; ++i) seed[i] = 0x5A;
+        tex_img(0x0DE1u, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, seed);
+        u8 pbo_px[16];
+        for (int i = 0; i < 16; ++i) pbo_px[i] = (u8)(i * 3 + 1);
+        gen_bufs(1, &pbo);
+        bind_buf(0x88ECu /*GL_PIXEL_UNPACK_BUFFER*/, pbo);
+        buf_data(0x88ECu, 16, pbo_px, 0x88E4u);
+        get_err();
+        tex_img(0x0DE1u, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, (const void*)(uintptr_t)0x1000u);
+        CHECK(get_err() == 0x502, "glTexImage2D PBO offset past the buffer -> GL_INVALID_OPERATION, no crash");
+        tex_img(0x0DE1u, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, (const void*)(uintptr_t)8u);
+        CHECK(get_err() == 0x502, "glTexImage2D PBO offset with too few remaining bytes -> GL_INVALID_OPERATION");
+        u8 got[16] = {};
+        get_tex(0x0DE1u, 0, 0x1908, 0x1401, got);
+        CHECK(!memcmp(got, seed, 16), "rejected PBO uploads leave the texture unchanged");
+        tex_img(0x0DE1u, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, nullptr);
+        get_tex(0x0DE1u, 0, 0x1908, 0x1401, got);
+        CHECK(!memcmp(got, pbo_px, 16) && get_err() == 0, "glTexImage2D from PBO offset 0 still uploads");
+        tex_img(0x0DE1u, 0, 0x1908, 1, 1, 0, 0x1908, 0x1401, (const void*)(uintptr_t)12u);
+        get_tex(0x0DE1u, 0, 0x1908, 0x1401, got);
+        CHECK(!memcmp(got, pbo_px + 12, 4) && get_err() == 0,
+              "glTexImage2D from an in-range PBO offset still uploads");
+        bind_buf(0x88ECu, 0);
+      }
+    }
     mkcur(nullptr, nullptr);
     delctx(ctx);
   }

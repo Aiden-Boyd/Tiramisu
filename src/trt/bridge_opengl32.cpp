@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <utility>
@@ -909,6 +910,8 @@ static void convert_pixels_to_tex8(const u8* src, int w, int h, u32 fmt, u32 typ
                                    int row_len, int skip_rows, int skip_px,
                                    int align, bool bgra_out, std::vector<u8>& dst) {
   dst.assign((size_t)w * (size_t)h * 4u, 255u);
+  if (skip_rows < 0) skip_rows = 0;
+  if (skip_px < 0) skip_px = 0;
   if (!src) {
     memset(dst.data(), 0, dst.size());
     return;
@@ -2451,6 +2454,7 @@ void TRT_GUEST_ABI trt_glDrawBuffers(int n, const u32* bufs) {
   std::lock_guard<std::mutex> lk(g_gl_mu);
   if (wgl_ctx* c = cur_ctx()) {
     auto& f = c->fbos[c->cur_draw_fbo];
+    if (n > 0 && !bufs) { set_gl_err(c, GL_INVALID_VALUE_V); return; }
     f.draw_buf_count = (u32)std::max(0, std::min(8, n));
     for (u32 i = 0; i < f.draw_buf_count; ++i) f.draw_bufs[i] = bufs[i];
   }
@@ -3159,10 +3163,22 @@ void TRT_GUEST_ABI trt_glDrawRangeElements(u32 mode, u32, u32, int count, u32 ty
   trt_glDrawElements(mode, count, type, idx);
 }
 void TRT_GUEST_ABI trt_glMultiDrawArrays(u32 mode, const int* first, const int* count, int dc) {
+  if (dc <= 0) return;
+  if (!first || !count) {
+    std::lock_guard<std::mutex> lk(g_gl_mu);
+    if (wgl_ctx* c = cur_ctx()) set_gl_err(c, GL_INVALID_VALUE_V);
+    return;
+  }
   for (int i = 0; i < dc; ++i) trt_glDrawArrays(mode, first[i], count[i]);
 }
 void TRT_GUEST_ABI trt_glMultiDrawElements(u32 mode, const int* count, u32 type,
                                            const void* const* idx, int dc) {
+  if (dc <= 0) return;
+  if (!count || !idx) {
+    std::lock_guard<std::mutex> lk(g_gl_mu);
+    if (wgl_ctx* c = cur_ctx()) set_gl_err(c, GL_INVALID_VALUE_V);
+    return;
+  }
   for (int i = 0; i < dc; ++i) trt_glDrawElements(mode, count[i], type, idx[i]);
 }
 
@@ -3241,13 +3257,22 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
     tx.depth = (u32)std::max(1, depth);
   }
   const u8* raw_ptr = (const u8*)pixels;
-  if (c->cur_pbo_unpack && !raw_ptr) {
+  size_t pbo_avail = SIZE_MAX;
+  if (c->cur_pbo_unpack) {
+    // With an unpack PBO bound, pixels is a byte offset into that buffer,
+    // never a client pointer. An out-of-range offset (or a deleted PBO)
+    // used to fall through and dereference the offset as an address.
+    raw_ptr = nullptr;
     auto pit = c->share->bufs.find(c->cur_pbo_unpack);
-    if (pit != c->share->bufs.end()) raw_ptr = pit->second.data.data();
-  } else if (c->cur_pbo_unpack) {
-    auto pit = c->share->bufs.find(c->cur_pbo_unpack);
-    if (pit != c->share->bufs.end() && (uintptr_t)pixels < pit->second.data.size()) {
-      raw_ptr = pit->second.data.data() + (uintptr_t)pixels;
+    const uintptr_t off = pixels ? (uintptr_t)pixels : 0u;
+    if (pit != c->share->bufs.end() && pit->second.alive &&
+        off <= pit->second.data.size()) {
+      raw_ptr = pit->second.data.data() + off;
+      pbo_avail = pit->second.data.size() - off;
+      if (!raw_ptr) pbo_avail = 0;
+    } else {
+      set_gl_err(c, GL_INVALID_OPERATION_V);
+      return;
     }
   }
   if (w <= 0 || h <= 0) return;
@@ -3255,6 +3280,45 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
   c->scratch_tex.clear();
   const void* upload_ptr = nullptr;
   u32 upload_bytes = 0;
+  if (raw_ptr && pbo_avail != SIZE_MAX) {
+    // Make sure the unpack PBO holds every byte the upload will read.
+    u64 need = 0;
+    const bool compressed = tx.fmt == TRT_GL_TEX_BC1 || tx.fmt == TRT_GL_TEX_BC2 ||
+                            tx.fmt == TRT_GL_TEX_BC3;
+    if (compressed) {
+      const u64 bx = (u64)((w + 3) / 4), by = (u64)((h + 3) / 4);
+      need = bx * by * (tx.fmt == TRT_GL_TEX_BC1 ? 8u : 16u);
+    } else if (tx.fmt == TRT_GL_TEX_RGBA16F) {
+      need = (u64)w * (u64)h * 8u;
+    } else if (tx.fmt == TRT_GL_TEX_RGBA32F) {
+      need = (u64)w * (u64)h * 16u;
+    } else if (tx.fmt == TRT_GL_TEX_R32F || tx.fmt == TRT_GL_TEX_D24S8) {
+      need = (u64)w * (u64)h * 4u;
+    } else {
+      u32 comps = 4;
+      switch (fmt) {
+        case GL_RED_V: case GL_LUMINANCE_V: comps = 1; break;
+        case GL_RG_V: case GL_LUMINANCE_ALPHA_V: comps = 2; break;
+        case GL_RGB_V: case GL_BGR_V: comps = 3; break;
+        default: comps = 4; break;
+      }
+      u64 elem = comps;
+      if (type == GL_UNSIGNED_SHORT_5_6_5_V || type == GL_UNSIGNED_SHORT_4_4_4_4_V ||
+          type == GL_UNSIGNED_SHORT_5_5_5_1_V) elem = 2;
+      else if (type == GL_FLOAT_V) elem = (u64)comps * 4u;
+      else if (type == GL_UNSIGNED_SHORT_V) elem = (u64)comps * 2u;
+      const u64 rpx = c->unpack_row_len > 0 ? (u64)c->unpack_row_len : (u64)w;
+      const u64 a = c->unpack_align > 1 ? (u64)c->unpack_align : 1u;
+      const u64 pitch = ((rpx * elem + a - 1u) / a) * a;
+      const u64 skip_r = c->unpack_skip_rows > 0 ? (u64)c->unpack_skip_rows : 0u;
+      const u64 skip_p = c->unpack_skip_pixels > 0 ? (u64)c->unpack_skip_pixels : 0u;
+      need = (skip_r + (u64)h - 1u) * pitch + (skip_p + (u64)w) * elem;
+    }
+    if (need > (u64)pbo_avail) {
+      set_gl_err(c, GL_INVALID_OPERATION_V);
+      return;
+    }
+  }
   if (raw_ptr) {
     if (tx.fmt == TRT_GL_TEX_BC1 || tx.fmt == TRT_GL_TEX_BC2 || tx.fmt == TRT_GL_TEX_BC3) {
       u32 bx = (u32)((w + 3) / 4), by = (u32)((h + 3) / 4);
@@ -3667,7 +3731,19 @@ void TRT_GUEST_ABI trt_glBufferData(u32 target, i64 size, const void* data, u32 
   else if (target == GL_UNIFORM_BUFFER_V) b->kind_hint = TRT_GL_BUF_UNIFORM;
   else if (target == GL_SHADER_STORAGE_BUFFER_V) b->kind_hint = TRT_GL_BUF_STORAGE;
   else b->kind_hint = TRT_GL_BUF_VERTEX;
-  b->data.resize((size_t)size);
+  // A guest-sized allocation must not escape as an uncaught C++ exception
+  // across the guest ABI; report GL_OUT_OF_MEMORY and keep the old store.
+  std::vector<u8> fresh;
+  try {
+    fresh.resize((size_t)size);
+  } catch (const std::bad_alloc&) {
+    set_gl_err(c, GL_OUT_OF_MEMORY_V);
+    return;
+  } catch (const std::length_error&) {
+    set_gl_err(c, GL_OUT_OF_MEMORY_V);
+    return;
+  }
+  b->data.swap(fresh);
   if (data && size > 0) memcpy(b->data.data(), data, (size_t)size);
   else if (size > 0) memset(b->data.data(), 0, (size_t)size);
   b->dirty = true;
@@ -3678,7 +3754,8 @@ void TRT_GUEST_ABI trt_glBufferSubData(u32 target, i64 offset, i64 size, const v
   wgl_ctx* c = cur_ctx();
   if (!c) return;
   gl_buf_obj* b = get_target_buf(c, target);
-  if (!b || (size_t)(offset + size) > b->data.size()) return;
+  // Compare without forming offset+size, which overflows i64 for huge inputs.
+  if (!b || offset > (i64)b->data.size() || size > (i64)b->data.size() - offset) return;
   memcpy(b->data.data() + offset, data, (size_t)size);
   b->dirty = true;
 }
@@ -3687,7 +3764,7 @@ void TRT_GUEST_ABI trt_glGetBufferSubData(u32 target, i64 offset, i64 size, void
   std::lock_guard<std::mutex> lk(g_gl_mu);
   wgl_ctx* c = cur_ctx();
   gl_buf_obj* b = c ? get_target_buf(c, target) : nullptr;
-  if (!b || (size_t)(offset + size) > b->data.size()) return;
+  if (!b || offset > (i64)b->data.size() || size > (i64)b->data.size() - offset) return;
   memcpy(data, b->data.data() + offset, (size_t)size);
 }
 void* TRT_GUEST_ABI trt_glMapBufferRange(u32 target, i64 offset, i64 length, u32 access) {
@@ -3695,7 +3772,7 @@ void* TRT_GUEST_ABI trt_glMapBufferRange(u32 target, i64 offset, i64 length, u32
   std::lock_guard<std::mutex> lk(g_gl_mu);
   wgl_ctx* c = cur_ctx();
   gl_buf_obj* b = c ? get_target_buf(c, target) : nullptr;
-  if (!b || (size_t)(offset + length) > b->data.size()) return nullptr;
+  if (!b || offset > (i64)b->data.size() || length > (i64)b->data.size() - offset) return nullptr;
   b->mapped = true; b->map_off = (u64)offset; b->map_len = (u64)length; b->map_access = access;
   return b->data.data() + offset;
 }

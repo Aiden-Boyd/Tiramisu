@@ -3042,11 +3042,16 @@ int TRT_GUEST_ABI dx_FVFFromDeclarator(const void* declaration, u32* fvf) {
   }
   *fvf |= texture << 8;
   u32 offset = 0;
-  for (u32 n = 0; d[n].stream != 0xff; ++n) {
+  // Bound the scan like D3DXGetDeclLength; an unterminated declaration
+  // must not walk off the end of guest memory.
+  bool terminated = false;
+  for (u32 n = 0; n < 1024; ++n) {
+    if (d[n].stream == 0xff) { terminated = true; break; }
     if (d[n].type >= 17 || d[n].offset != offset)
       return k_d3derr_invalidcall;
     offset += k_decltype_size[d[n].type];
   }
+  if (!terminated) return k_d3derr_invalidcall;
   return k_ok;
 }
 

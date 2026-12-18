@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <mutex>
 #include <vector>
 
@@ -829,7 +830,9 @@ void* TRT_GUEST_ABI trt_CreateBitmap(int nWidth, int nHeight, u32 nPlanes,
   const int slot = obj_alloc(TRT_GDI_OBJ_BITMAP);
   if (slot < 0) return nullptr;
   i32 w = nWidth > 0 ? nWidth : 1;
-  i32 h = nHeight < 0 ? -nHeight : (nHeight > 0 ? nHeight : 1);
+  // nHeight == INT_MIN: negating it as i32 is undefined.
+  i32 h = nHeight < 0 ? (i32)std::min<long long>(-(long long)nHeight, 2147483647LL)
+                      : (nHeight > 0 ? nHeight : 1);
   u16 bpp = (u16)(nBitCount ? nBitCount : 32);
   size_t stride = (((size_t)w * bpp + 31) / 32) * 4;
   size_t bytes = stride * (size_t)h;
@@ -2207,8 +2210,11 @@ static void dc_translate(void* hdc, int* x, int* y) {
   std::lock_guard<std::mutex> lk(g_sel_mu);
   dc_selection* s = dc_sel(hdc, true);
   if (!s) return;
-  *x += s->vp_x;
-  *y += s->vp_y;
+  // Saturate instead of overflowing i32 (UB) for extreme coordinates.
+  const long long tx = (long long)*x + s->vp_x;
+  const long long ty = (long long)*y + s->vp_y;
+  *x = (int)std::max<long long>(-2147483647LL - 1, std::min<long long>(2147483647LL, tx));
+  *y = (int)std::max<long long>(-2147483647LL - 1, std::min<long long>(2147483647LL, ty));
 }
 
 int TRT_GUEST_ABI trt_SetViewportOrgEx(void* hdc, int x, int y, void* lppt) {

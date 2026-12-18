@@ -1439,6 +1439,56 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- Swarm hardening (Dec 18): GDI+ NULL arrays, Scan0 stride, bitmap height ----
+  {
+    using gp_lines_i = i32(TRT_GUEST_ABI*)(void*, void*, const void*, i32);
+    using gp_fill_rects = i32(TRT_GUEST_ABI*)(void*, void*, const void*, i32);
+    using gp_poly = i32(TRT_GUEST_ABI*)(void*, void*, const void*, i32);
+    using gp_fill_poly = i32(TRT_GUEST_ABI*)(void*, void*, const void*, i32, i32);
+    using gp_path_lines = i32(TRT_GUEST_ABI*)(void*, const void*, i32);
+    using gp_scan0 = i32(TRT_GUEST_ABI*)(i32, i32, i32, i32, void*, void**);
+    auto lines_i = (gp_lines_i)resolve_gdiplus("GdipDrawLinesI");
+    auto lines_f = (gp_lines_i)resolve_gdiplus("GdipDrawLines");
+    auto fill_rects = (gp_fill_rects)resolve_gdiplus("GdipFillRectanglesI");
+    auto draw_poly = (gp_poly)resolve_gdiplus("GdipDrawPolygonI");
+    auto fill_poly = (gp_fill_poly)resolve_gdiplus("GdipFillPolygonI");
+    auto path_lines = (gp_path_lines)resolve_gdiplus("GdipAddPathLines");
+    auto path_poly = (gp_path_lines)resolve_gdiplus("GdipAddPathPolygon");
+    auto path_poly_i = (gp_path_lines)resolve_gdiplus("GdipAddPathPolygonI");
+    auto scan0 = (gp_scan0)resolve_gdiplus("GdipCreateBitmapFromScan0");
+    CHECK(lines_i && lines_f && fill_rects && draw_poly && fill_poly && path_lines &&
+              path_poly && path_poly_i && scan0,
+          "hardening: GDI+ array entry points resolve");
+    if (lines_i && lines_f && fill_rects && draw_poly && fill_poly && path_lines &&
+        path_poly && path_poly_i && scan0) {
+      CHECK(lines_i(nullptr, nullptr, nullptr, 4) == 2,
+            "GdipDrawLinesI(NULL points, 4) -> InvalidParameter, no crash");
+      CHECK(lines_f(nullptr, nullptr, nullptr, 4) == 2,
+            "GdipDrawLines(NULL points, 4) -> InvalidParameter, no crash");
+      CHECK(lines_i(nullptr, nullptr, nullptr, 1) == 0,
+            "GdipDrawLinesI with fewer than 2 points draws nothing");
+      CHECK(fill_rects(nullptr, nullptr, nullptr, 2) == 2,
+            "GdipFillRectanglesI(NULL rects, 2) -> InvalidParameter, no crash");
+      CHECK(draw_poly(nullptr, nullptr, nullptr, 3) == 2,
+            "GdipDrawPolygonI(NULL points) -> InvalidParameter, no crash");
+      CHECK(fill_poly(nullptr, nullptr, nullptr, 3, 0) == 2,
+            "GdipFillPolygonI(NULL points) -> InvalidParameter, no crash");
+      CHECK(path_lines(nullptr, nullptr, 3) == 2,
+            "GdipAddPathLines(NULL points, 3) -> InvalidParameter, no crash");
+      CHECK(path_poly(nullptr, nullptr, 3) == 2,
+            "GdipAddPathPolygon(NULL points) -> InvalidParameter, no crash");
+      CHECK(path_poly_i(nullptr, nullptr, 3) == 2,
+            "GdipAddPathPolygonI(NULL points) -> InvalidParameter, no crash");
+      void* bmp = nullptr;
+      CHECK(scan0(4, 2, 4, 0x26200Au, nullptr, &bmp) == 2 && bmp == nullptr,
+            "GdipCreateBitmapFromScan0 rejects a stride narrower than a row");
+      bmp = nullptr;
+      CHECK(scan0(4, 2, 16, 0x26200Au, nullptr, &bmp) == 0 && bmp,
+            "GdipCreateBitmapFromScan0 accepts a full-width stride");
+      auto dispose = (i32(TRT_GUEST_ABI*)(void*))resolve_gdiplus("GdipDisposeImage");
+      if (dispose && bmp) dispose(bmp);
+    }
+  }
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);
     return 1;
