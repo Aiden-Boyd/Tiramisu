@@ -349,14 +349,14 @@ int main() {
     resource_desc_pod td{};
     td.dimension = 3; td.width = 256; td.height = 256; td.depth_or_array = 1;
     td.mip_levels = 1; td.format = 28; td.sample_count = 1;
-    footprint_pod lay{};
-    u32 rows = 0; u64 rb = 0, total = 0;
-    ((fp_fn)dvt[38])(dev, &td, 40, 1, 0, &lay, &rows, &rb, &total);
-    CHECK(lay.width == 1 && lay.height == 1 && rows == 1,
+    footprint_pod lay[2]{};
+    u32 rows[2]{}; u64 rb[2]{}; u64 total = 0;
+    ((fp_fn)dvt[38])(dev, &td, 40, 1, 0, lay, rows, rb, &total);
+    CHECK(lay[0].width == 1 && lay[0].height == 1 && rows[0] == 1,
           "GetCopyableFootprints(first subresource 40) -> 1x1 mip, no huge shift");
-    ((fp_fn)dvt[72])(dev, &td, 33, 2, 0, &lay, &rows, &rb, &total);
-    CHECK(lay.width == 1 && lay.height == 1,
-          "GetCopyableFootprints1(first subresource 33) -> 1x1 mip");
+    ((fp_fn)dvt[72])(dev, &td, 33, 2, 0, lay, rows, rb, &total);
+    CHECK(lay[0].width == 1 && lay[0].height == 1 && lay[1].width == 1 && lay[1].height == 1,
+          "GetCopyableFootprints1(first subresource 33, num=2) -> 1x1 mips");
   }
 
   // ---- 11. deserializer chunk-table overrun ---------------------------------
