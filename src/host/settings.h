@@ -18,6 +18,7 @@ namespace longan {
 struct host_settings {
   // ---- game defaults ----
   std::string default_input = "auto";  // auto | controller | kbm | pad2kbm
+  std::string auto_launch;             // game name to auto-launch after startup, e.g. "Sekiro"
   // Per-title launch arguments (also settable in a per-title profile file).
   // A game-shipped tiramisu_args.txt still wins over both.
   std::string launch_args;

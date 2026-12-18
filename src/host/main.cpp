@@ -4929,6 +4929,17 @@ struct tiramisu_host
     longan::ui_dismiss_first_run();
     g_screen = longan::UI_SHELF;
     longan::ui_set_screen(g_screen);
+    {
+      // settings.ini auto_launch=<game>: queue that title once startup lands on the shelf.
+      const auto st_auto = longan::settings_get();
+      if (!st_auto.auto_launch.empty() && g_pending_launch.name.empty()) {
+        g_pending_launch = {st_auto.auto_launch, {}, {}};
+        char alb[320];
+        snprintf(alb, sizeof(alb), "auto_launch: queued game %s from settings.ini",
+                 st_auto.auto_launch.c_str());
+        longan::log_line(alb);
+      }
+    }
     bool answered = longan::settings_get_global().telemetry_prompt_done;
     if (!answered && !g_local_state.empty()) {
       const std::string marker = g_local_state + "\\telemetry_prompt_done.flag";

@@ -483,6 +483,8 @@ int host_settings::apply_ini(const std::string& text) {
       if (val != "auto" && val != "controller" && val != "kbm" && val != "pad2kbm")
         continue;
       default_input = val;
+    } else if (key == "auto_launch") {
+      auto_launch = val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "launch_args") {
       // Quotes are for readability in the file; the guest gets the raw text.
       std::string v = val;
