@@ -24,6 +24,7 @@
 #include "trt.h"
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <stdio.h>
 #include <thread>
@@ -145,24 +146,31 @@ void* obj_make(u32 type) {
   return h;
 }
 
+// A handle is only valid if it is the address of a slot start. The old range
+// check accepted interior pointers (e.g. slot start + 1): reading the object
+// through one is misaligned, and near the end of g_objs it reads past the
+// array. Compare as integers so a foreign guest pointer is never the subject
+// of a relational pointer comparison either.
+bool obj_slot(void* h) {
+  if (!h) return false;
+  const uintptr_t p = (uintptr_t)h;
+  const uintptr_t base = (uintptr_t)&g_objs[0];
+  const uintptr_t end = base + sizeof(g_objs);
+  if (p < base || p >= end) return false;
+  return ((p - base) % sizeof(fmod_obj)) == 0;
+}
+
 fmod_obj* obj_check(void* h, u32 type) {
-  if (!h) return nullptr;
-  // handles are pointers into g_objs; bounds-check by range
-  if (h < (void*)&g_objs[0] || h > (void*)&g_objs[k_max_objs - 1]) return nullptr;
+  if (!obj_slot(h)) return nullptr;
   fmod_obj* o = (fmod_obj*)h;
   if (o->type != type || o->magic == 0) return nullptr;
   return o;
 }
 
 void obj_take(void* h) {
-  fmod_obj* o = obj_check(h, 0);
-  if (!o) {
-    // type-agnostic retire: zero magic so future checks fail
-    if (h >= (void*)&g_objs[0] && h <= (void*)&g_objs[k_max_objs - 1])
-      ((fmod_obj*)h)->magic = 0;
-  } else {
-    o->magic = 0;
-  }
+  // type-agnostic retire: zero magic so future checks fail
+  if (!obj_slot(h)) return;
+  ((fmod_obj*)h)->magic = 0;
 }
 
 // ---- mixer feed ----
@@ -252,7 +260,10 @@ int wav_decode(const u8* data, u32 size, fmod_sound* out) {
     const u8* id = data + pos;
     u32 clen = rd32(data + pos + 4);
     pos += 8;
-    if (pos + clen > size) break;
+    // Compare in 64 bits: pos + clen as u32 wraps for a chunk length near
+    // 4 GiB, which let a malformed header hand the mixer a payload length
+    // far past the end of the buffer (and could walk pos backwards).
+    if ((u64)pos + (u64)clen > (u64)size) break;
     if (!memcmp(id, "fmt ", 4) && clen >= 16) {
       fmt_tag = rd16(data + pos);
       channels = rd16(data + pos + 2);
@@ -265,6 +276,9 @@ int wav_decode(const u8* data, u32 size, fmod_sound* out) {
     pos += clen + (clen & 1u);
   }
   if (!payload || !channels || !rate) return -1;
+  // The mixer indexes per-channel state for at most 8 channels; a corrupt
+  // fmt chunk can declare up to 65535.
+  if (channels > 8) return -1;
   if (fmt_tag == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) {
     out->pcm = (u8*)payload;
     out->pcm_bytes = payload_bytes;
@@ -314,18 +328,30 @@ int ogg_decode(const u8* data, u32 size, fmod_sound* out) {
   stb_vorbis* v = stb_vorbis_open_memory(data, (int)size, &err, nullptr);
   if (!v) return -1;
   const stb_vorbis_info info = stb_vorbis_get_info(v);
-  if (!info.channels || !info.sample_rate) {
+  if (!info.channels || info.channels > 8 || !info.sample_rate) {
     stb_vorbis_close(v);
     return -1;
   }
+  // Same decode budget as the shared codecs (trt_fsb5_sample_sane): a
+  // crafted stream must not grow the PCM buffer without bound.
+  constexpr u32 k_max_frames = 20000000u;
   u32 cap_frames = 1u << 16;
   short* pcm = (short*)malloc((size_t)cap_frames * info.channels * sizeof(short));
+  if (!pcm) {
+    stb_vorbis_close(v);
+    return -1;
+  }
   u32 total = 0;
+  bool too_long = false;
   short frame_buf[8192 * 2];
   int n;
   while ((n = stb_vorbis_get_frame_short_interleaved(v, info.channels,
                                                      frame_buf, 8192 * 2)) > 0) {
-    const u32 need = (total + (u32)n) * info.channels;
+    if (total > k_max_frames || (u32)n > k_max_frames - total) {
+      too_long = true;
+      break;
+    }
+    const u32 need = (total + (u32)n) * (u32)info.channels;
     if (need > cap_frames * (u32)info.channels) {
       while (need > cap_frames * (u32)info.channels) cap_frames <<= 1;
       short* np = (short*)realloc(pcm, (size_t)cap_frames * info.channels * sizeof(short));
@@ -341,7 +367,7 @@ int ogg_decode(const u8* data, u32 size, fmod_sound* out) {
     total += (u32)n;
   }
   stb_vorbis_close(v);
-  if (!total) {
+  if (!total || too_long) {
     free(pcm);
     return -1;
   }

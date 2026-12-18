@@ -301,6 +301,8 @@ int decode_mp3_to_s16(const u8* data, size_t len, trt_decoded_pcm* out) {
 
 int decode_ogg_to_s16(const u8* data, size_t len, trt_decoded_pcm* out) {
   int err = 0;
+  // stb_vorbis takes a signed 32-bit length; a larger buffer would wrap negative.
+  if (len > static_cast<size_t>(0x7fffffff)) return -1;
   stb_vorbis* v = stb_vorbis_open_memory(data, static_cast<int>(len), &err, nullptr);
   if (!v) return -1;
   const stb_vorbis_info info = stb_vorbis_get_info(v);
@@ -591,6 +593,7 @@ int trt_fsb5_decode_payload(u32 fsb_mode, const u8* payload, size_t payload_len,
       memcpy(&f, payload + i * 4u, 4);
       if (f > 1.0f) f = 1.0f;
       else if (f < -1.0f) f = -1.0f;
+      else if (!(f == f)) f = 0.0f;  // NaN: converting it to int is undefined
       pcm[i] = clamp_s16(static_cast<int32_t>(f * 32767.0f));
     }
   }

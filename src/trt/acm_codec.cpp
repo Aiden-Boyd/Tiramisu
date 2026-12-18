@@ -35,7 +35,7 @@ const int kImaStep[89] = {
 const int kImaIndex[16] = {-1, -1, -1, -1, 2, 4, 6, 8,
                            -1, -1, -1, -1, 2, 4, 6, 8};
 
-void ima_nibble(i32* pred, i32* index, int nib, std::vector<i16>* out) {
+i16 ima_nibble(i32* pred, i32* index, int nib) {
   const i32 step = kImaStep[*index];
   i32 diff = step >> 3;
   if (nib & 1) diff += step >> 2;
@@ -47,7 +47,7 @@ void ima_nibble(i32* pred, i32* index, int nib, std::vector<i16>* out) {
   *index += kImaIndex[nib & 0xF];
   if (*index < 0) *index = 0;
   if (*index > 88) *index = 88;
-  out->push_back((i16)*pred);
+  return (i16)*pred;
 }
 
 bool decode_ima(const trt_acm_fmt& f, const u8* p, u32 bytes,
@@ -66,16 +66,23 @@ bool decode_ima(const trt_acm_fmt& f, const u8* p, u32 bytes,
       if (index[c] > 88) index[c] = 88;
     }
     for (u32 c = 0; c < ch; ++c) out.push_back((i16)pred[c]);
-    // 4 uncompressed bytes per channel per group, interleaved by channel.
+    // 4 uncompressed bytes per channel per group, interleaved by channel:
+    // 4 bytes of channel 0 (8 samples), then 4 bytes of channel 1, ...
+    // The decoded PCM is frame-interleaved, so decode each channel's 8
+    // samples first and then emit them one frame at a time. (Appending each
+    // channel's 8 samples back to back left stereo IMA blocks planar.)
     u32 pos = 4 * ch;
     while (pos + 4 * ch <= ba) {
+      i16 grp[8][8];
       for (u32 c = 0; c < ch; ++c) {
         for (u32 k = 0; k < 4; ++k) {
           const u8 b = blk[pos++];
-          ima_nibble(&pred[c], &index[c], (b >> 4) & 0xF, &out);
-          ima_nibble(&pred[c], &index[c], b & 0xF, &out);
+          grp[c][2 * k] = ima_nibble(&pred[c], &index[c], (b >> 4) & 0xF);
+          grp[c][2 * k + 1] = ima_nibble(&pred[c], &index[c], b & 0xF);
         }
       }
+      for (u32 k = 0; k < 8; ++k)
+        for (u32 c = 0; c < ch; ++c) out.push_back(grp[c][k]);
     }
   }
   return true;
@@ -165,6 +172,7 @@ bool decode_all(const trt_acm_fmt& f, const u8* p, u32 bytes,
         memcpy(&v, &raw, 4);
         if (v > 1.0f) v = 1.0f;
         if (v < -1.0f) v = -1.0f;
+        if (!(v == v)) v = 0.0f;  // NaN: converting it to int is undefined
         out.push_back((i16)(i32)(v * 32767.0f));
       }
       return true;
@@ -306,17 +314,17 @@ u32 frames_for(const trt_acm_fmt& f, u32 bytes) {
   return (bytes / f.block_align) * spb;
 }
 
-u32 bytes_for_frames(const trt_acm_fmt& f, u32 frames) {
+u64 bytes_for_frames(const trt_acm_fmt& f, u32 frames) {
   if (!is_compressed(f.tag)) {
     const u32 ch = f.channels ? f.channels : 1;
     const u32 ba = f.block_align ? f.block_align : (u32)(ch * (f.bits / 8 ? f.bits / 8 : 1));
-    return frames * ba;
+    return (u64)frames * ba;
   }
   const u32 spb = f.samples_per_block ? f.samples_per_block
                                       : derive_samples_per_block(f);
   if (!spb || !f.block_align) return 0;
   const u32 blocks = (frames + spb - 1) / spb;
-  return blocks * f.block_align;
+  return (u64)blocks * f.block_align;
 }
 
 }  // namespace
@@ -414,23 +422,27 @@ bool trt_acm_dst_supported(const trt_acm_fmt& f) {
 u32 trt_acm_out_size(const trt_acm_fmt& src, const trt_acm_fmt& dst,
                      u32 in_bytes) {
   if (!trt_acm_dst_supported(dst) || !trt_acm_supported(src.tag)) return 0;
+  if (!src.rate) return 0;  // divisor below
   const u32 frames = frames_for(src, in_bytes);
   if (!frames) return 0;
-  const u32 out_frames = (u32)(((u64)frames * dst.rate) / src.rate);
-  return out_frames * dst.block_align;
+  const u64 out_frames = ((u64)frames * dst.rate) / src.rate;
+  const u64 bytes = out_frames * dst.block_align;
+  return bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)bytes;
 }
 
 u32 trt_acm_in_size(const trt_acm_fmt& src, const trt_acm_fmt& dst,
                     u32 out_bytes) {
   if (!trt_acm_dst_supported(dst) || !trt_acm_supported(src.tag)) return 0;
-  if (!dst.block_align) return 0;
+  if (!dst.block_align || !dst.rate) return 0;
   const u32 out_frames = out_bytes / dst.block_align;
   if (!out_frames) return 0;
   // Round UP the source frame count: a destination frame may straddle two
   // source frames when downsampling. An exact multiple must not gain a block.
   const u64 num = (u64)out_frames * src.rate;
   const u64 frames = (num + dst.rate - 1) / dst.rate;
-  return bytes_for_frames(src, (u32)frames);
+  if (frames > 0xFFFFFFFFull) return 0xFFFFFFFFu;
+  const u64 bytes = bytes_for_frames(src, (u32)frames);
+  return bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)bytes;
 }
 
 int trt_acm_convert(const trt_acm_fmt& src, const trt_acm_fmt& dst,
@@ -441,6 +453,9 @@ int trt_acm_convert(const trt_acm_fmt& src, const trt_acm_fmt& dst,
   if (!in || !out) return -1;
   if (!trt_acm_dst_supported(dst) || !trt_acm_supported(src.tag)) return -1;
   if (!dst.block_align || !dst.channels) return -1;
+  // A caller-built format that skipped trt_acm_parse may carry 0 channels;
+  // the frame trim below divides by src.channels.
+  if (!src.channels || src.channels > 8) return -1;
 
   u32 consumed = in_bytes;
   if (is_compressed(src.tag)) {

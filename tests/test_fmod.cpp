@@ -190,7 +190,7 @@ int main(void) {
                                         &msnd) == 0 &&
                 msnd != nullptr,
             "CreateSound(mp3 memory) -> handle");
-      const u32 pre_mp3 = g_cap.count;
+      const int pre_mp3 = g_cap.count;
       void* mch = nullptr;
       CHECK(fmod_System_PlaySound(sys, msnd, nullptr, 0, &mch) == 0 && mch,
             "mp3 sound plays a real channel");
@@ -222,7 +222,7 @@ int main(void) {
                                         &osnd) == 0 &&
                 osnd != nullptr,
             "CreateSound(ogg memory) -> handle");
-      const u32 pre_ogg2 = g_cap.count;
+      const int pre_ogg2 = g_cap.count;
       void* och = nullptr;
       CHECK(fmod_System_PlaySound(sys, osnd, nullptr, 0, &och) == 0 && och,
             "ogg sound plays a real channel");
@@ -265,7 +265,7 @@ int main(void) {
     CHECK(fmod_System_CreateSound(sys, fsb, 0x800u /*OPENMEMORY*/, fex, &fsnd) == 0 &&
               fsnd != nullptr,
           "CreateSound(FSB5 FADPCM memory) -> handle");
-    const u32 pre_fsb = g_cap.count;
+    const int pre_fsb = g_cap.count;
     void* fch = nullptr;
     CHECK(fmod_System_PlaySound(sys, fsnd, nullptr, 0, &fch) == 0 && fch,
           "FSB5 FADPCM sound plays a real channel");
@@ -302,7 +302,7 @@ int main(void) {
     CHECK(fmod_System_CreateSound(sys, ima_wav, 0x800u /*OPENMEMORY*/, iex, &isnd) == 0 &&
               isnd != nullptr,
           "CreateSound(WAV IMA-ADPCM memory) -> handle");
-    const u32 pre_ima = g_cap.count;
+    const int pre_ima = g_cap.count;
     void* ich_h = nullptr;
     CHECK(fmod_System_PlaySound(sys, isnd, nullptr, 0, &ich_h) == 0 && ich_h,
           "WAV IMA-ADPCM sound plays a real channel");
@@ -322,11 +322,94 @@ int main(void) {
             osnd != nullptr,
         "CreateSound(ogg memory) -> handle (named-silent path)");
   void* och = nullptr;
-  const u32 pre_ogg = g_cap.count;
+  const int pre_ogg = g_cap.count;
   CHECK(fmod_System_PlaySound(sys, osnd, nullptr, 0, &och) == 0 && och,
         "silent sound plays a real channel");
   CHECK(g_cap.count == pre_ogg, "no PCM submitted for the compressed sound");
   fmod_Channel_Stop(och);
+
+  // --- hardening: malformed containers and handles (swarm/dec18-audio) ---
+  {
+    // WAV whose data chunk declares ~4 GiB. pos + clen used to wrap in u32,
+    // so the chunk was accepted and the mixer was handed a payload length far
+    // past the buffer.
+    u8 bad[48];
+    memset(bad, 0, sizeof(bad));
+    memcpy(bad, "RIFF", 4);
+    u32 rsz = 40; memcpy(bad + 4, &rsz, 4);
+    memcpy(bad + 8, "WAVEfmt ", 8);
+    u32 fsz = 16; memcpy(bad + 16, &fsz, 4);
+    u16 tag = 1, ch = 1, ba = 2, bits = 16;
+    u32 rate = 22050, br = 44100;
+    memcpy(bad + 20, &tag, 2); memcpy(bad + 22, &ch, 2);
+    memcpy(bad + 24, &rate, 4); memcpy(bad + 28, &br, 4);
+    memcpy(bad + 32, &ba, 2); memcpy(bad + 34, &bits, 2);
+    memcpy(bad + 36, "data", 4);
+    u32 huge = 0xFFFFFFFFu - 44u + 1u;  // 44 + huge wraps to 0 as u32
+    memcpy(bad + 40, &huge, 4);
+    void* bs = nullptr;
+    u32 bex[2] = {64, (u32)sizeof(bad)};
+    CHECK(fmod_System_CreateSound(sys, bad, 0x800u, bex, &bs) == 0 && bs,
+          "CreateSound(WAV with wrapping data-chunk length) returns a handle");
+    const int pre_bad = g_cap.count;
+    void* bch = nullptr;
+    if (bs) {
+      fmod_System_PlaySound(sys, bs, nullptr, 0, &bch);
+      CHECK(g_cap.count == pre_bad,
+            "wrapping WAV chunk length submits no out-of-bounds PCM");
+      if (bch) fmod_Channel_Stop(bch);
+      fmod_Sound_Release(bs);
+    }
+
+    // WAV declaring 64 channels: beyond the 8-channel mixer budget.
+    u8 many[48];
+    memcpy(many, g_wav, sizeof(many));
+    u16 ch64 = 64; memcpy(many + 22, &ch64, 2);
+    void* ms = nullptr;
+    u32 mex2[2] = {64, (u32)sizeof(many)};
+    CHECK(fmod_System_CreateSound(sys, many, 0x800u, mex2, &ms) == 0 && ms,
+          "CreateSound(WAV with 64 channels) returns a handle");
+    const int pre_many = g_cap.count;
+    void* mch2 = nullptr;
+    if (ms) {
+      fmod_System_PlaySound(sys, ms, nullptr, 0, &mch2);
+      CHECK(g_cap.count == pre_many || g_cap.channels <= 8,
+            "64-channel WAV is not submitted with an out-of-range channel count");
+      if (mch2) fmod_Channel_Stop(mch2);
+      fmod_Sound_Release(ms);
+    }
+
+    // Truncated FSB5: header declares more data bytes than exist.
+    u8 fsb[60 + 8];
+    memset(fsb, 0, sizeof(fsb));
+    memcpy(fsb, "FSB5", 4);
+    u32 one = 1, shdr = 8, zero = 0, dsz = 0x7FFFFFF0u, mode = 2;
+    memcpy(fsb + 8, &one, 4); memcpy(fsb + 12, &shdr, 4);
+    memcpy(fsb + 16, &zero, 4); memcpy(fsb + 20, &dsz, 4);
+    memcpy(fsb + 24, &mode, 4);
+    void* fs = nullptr;
+    u32 fex[2] = {64, (u32)sizeof(fsb)};
+    CHECK(fmod_System_CreateSound(sys, fsb, 0x800u, fex, &fs) == 0 && fs,
+          "CreateSound(truncated FSB5) returns a handle");
+    const int pre_fsb2 = g_cap.count;
+    void* fch2 = nullptr;
+    if (fs) {
+      fmod_System_PlaySound(sys, fs, nullptr, 0, &fch2);
+      CHECK(g_cap.count == pre_fsb2, "truncated FSB5 submits no PCM");
+      if (fch2) fmod_Channel_Stop(fch2);
+      fmod_Sound_Release(fs);
+    }
+
+    // Interior (misaligned) handle pointers must be rejected, not dereferenced.
+    void* interior = (void*)((char*)sys + 1);
+    CHECK(fmod_System_Init(interior, 8, 0, nullptr) == 27,
+          "misaligned system handle rejected with FMOD_ERR_INVALID_HANDLE");
+    CHECK(fmod_System_Release(interior) == 27,
+          "misaligned system handle release rejected");
+    void* past = (void*)((char*)sys - 1);
+    CHECK(fmod_Sound_Release(past) == 27,
+          "handle one byte before a slot is rejected");
+  }
 
   // --- handle discipline ---
   CHECK(fmod_Sound_Release(snd) == 0, "Sound_Release");

@@ -3,11 +3,13 @@
 // queue. The host sink (hooked here) counts the PCM bytes it received.
 #include "../src/trt/trt.h"
 #include "../src/trt/audio_codecs.h"
+#include "../src/trt/acm_codec.h"
 #include "../src/trt/bridge_audio.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -256,6 +258,188 @@ int matrix_capture(u64, const void* src,u32 bytes,u32,u32 channels,u32 bps,u32, 
   return 1;
 }
 
+// ---- hardening: malformed codec input and ACM edge cases ----
+static void put16(u8* p, u16 v) { memcpy(p, &v, 2); }
+static void put32(u8* p, u32 v) { memcpy(p, &v, 4); }
+
+// Minimal RIFF/WAVE with one fmt chunk (16 bytes) and one data chunk.
+static std::vector<u8> make_wav(u16 tag, u16 ch, u32 rate, u16 align, u16 bits,
+                                const std::vector<u8>& data) {
+  std::vector<u8> w(44 + data.size(), 0);
+  memcpy(w.data(), "RIFF", 4); put32(&w[4], (u32)(36 + data.size()));
+  memcpy(&w[8], "WAVEfmt ", 8); put32(&w[16], 16);
+  put16(&w[20], tag); put16(&w[22], ch); put32(&w[24], rate);
+  put32(&w[28], rate * align); put16(&w[32], align); put16(&w[34], bits);
+  memcpy(&w[36], "data", 4); put32(&w[40], (u32)data.size());
+  memcpy(&w[44], data.data(), data.size());
+  return w;
+}
+
+void test_codec_hardening() {
+  trt_decoded_pcm pcm{};
+  // Truncated RIFF: data chunk claims more bytes than the buffer holds.
+  {
+    std::vector<u8> w = make_wav(1, 1, 22050, 2, 16, std::vector<u8>(8, 0));
+    put32(&w[40], 0xFFFFFFF0u);
+    pcm = {};
+    CHECK(trt_decode_audio_buffer(w.data(), w.size(), &pcm) != 0 && !pcm.samples,
+          "WAV with a data chunk past EOF is rejected");
+    // Chunk length that would wrap a 32-bit pos+clen.
+    put32(&w[40], 0xFFFFFFFFu - 44u + 1u);
+    pcm = {};
+    CHECK(trt_decode_audio_buffer(w.data(), w.size(), &pcm) != 0 && !pcm.samples,
+          "WAV with a wrapping data chunk length is rejected");
+  }
+  // Zero channels / zero sample rate.
+  {
+    std::vector<u8> w = make_wav(1, 0, 22050, 2, 16, std::vector<u8>(8, 0));
+    pcm = {};
+    CHECK(trt_decode_audio_buffer(w.data(), w.size(), &pcm) != 0, "WAV with zero channels is rejected");
+    w = make_wav(1, 1, 0, 2, 16, std::vector<u8>(8, 0));
+    pcm = {};
+    CHECK(trt_decode_audio_buffer(w.data(), w.size(), &pcm) != 0, "WAV with zero sample rate is rejected");
+    w = make_wav(1, 9, 22050, 18, 16, std::vector<u8>(36, 0));
+    pcm = {};
+    CHECK(trt_decode_audio_buffer(w.data(), w.size(), &pcm) != 0, "WAV with 9 channels is rejected");
+  }
+  // Every truncation of a valid PCM WAV must not read past the buffer.
+  {
+    std::vector<u8> w = make_wav(1, 2, 44100, 4, 16, std::vector<u8>(64, 0x11));
+    int bad = 0;
+    for (size_t n = 0; n < w.size(); ++n) {
+      std::vector<u8> t(w.begin(), w.begin() + (long)n);
+      trt_decoded_pcm p{};
+      if (trt_decode_audio_buffer(t.data(), t.size(), &p) == 0) {
+        if (!p.samples || p.frames * p.channels > 32) ++bad;
+        free(p.samples);
+      }
+    }
+    CHECK(bad == 0, "every truncated prefix of a PCM WAV decodes within bounds or fails");
+  }
+  // Float WAV with NaN / Inf samples.
+  {
+    std::vector<u8> d(16, 0);
+    const u32 nan_bits = 0x7FC00000u, inf_bits = 0x7F800000u, one = 0x3F800000u, half = 0x3F000000u;
+    put32(&d[0], nan_bits); put32(&d[4], inf_bits); put32(&d[8], one); put32(&d[12], half);
+    std::vector<u8> w = make_wav(3, 1, 48000, 4, 32, d);
+    pcm = {};
+    const int rc = trt_decode_audio_buffer(w.data(), w.size(), &pcm);
+    CHECK(rc == 0 && pcm.frames == 4 && pcm.samples && pcm.samples[0] == 0 &&
+              pcm.samples[1] == 32767 && pcm.samples[2] == 32767 && pcm.samples[3] == 16383,
+          "float WAV maps NaN to silence and clamps Inf");
+    free(pcm.samples);
+  }
+  // FSB5: truncated header, zero samples, channel chunk out of range, bad offset.
+  {
+    std::vector<u8> f(60 + 8 + 64, 0);
+    memcpy(f.data(), "FSB5", 4);
+    put32(&f[8], 1); put32(&f[12], 8); put32(&f[16], 0); put32(&f[20], 64); put32(&f[24], 2);
+    const u64 sh0 = (8ull << 1) | (32ull << 34);
+    memcpy(&f[60], &sh0, 8);
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(f.data(), f.size(), &pcm) == 0 && pcm.frames == 32,
+          "well-formed PCM16 FSB5 decodes");
+    free(pcm.samples);
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(f.data(), 40, &pcm) != 0, "FSB5 shorter than its header is rejected");
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(f.data(), 70, &pcm) != 0, "FSB5 truncated inside its data is rejected");
+    std::vector<u8> g = f;
+    put32(&g[20], 0xFFFFFFF0u);
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(g.data(), g.size(), &pcm) != 0, "FSB5 with oversized data_size is rejected");
+    g = f;
+    put32(&g[8], 0);
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(g.data(), g.size(), &pcm) != 0, "FSB5 declaring zero samples is rejected");
+    g = f;
+    put32(&g[12], 0xFFFFFFFFu);
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(g.data(), g.size(), &pcm) != 0, "FSB5 with huge sample-header table is rejected");
+    // Sample data offset beyond the data section (offset stored in 16-byte units).
+    g = f;
+    const u64 far = (8ull << 1) | (32ull << 34) | ((u64)64 << 6);
+    memcpy(&g[60], &far, 8);
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(g.data(), g.size(), &pcm) != 0, "FSB5 sample offset past the data is rejected");
+    // Channel-count metadata chunk declaring 200 channels (next-chunk bit set).
+    g.assign(60 + 8 + 5 + 64, 0);
+    memcpy(g.data(), "FSB5", 4);
+    put32(&g[8], 1); put32(&g[12], 13); put32(&g[16], 0); put32(&g[20], 64); put32(&g[24], 2);
+    const u64 shn = sh0 | 1ull;
+    memcpy(&g[60], &shn, 8);
+    const u32 chunk = (1u << 25) | (1u << 1);  // type 1 (channels), size 1, no next
+    memcpy(&g[68], &chunk, 4);
+    g[72] = 200;
+    pcm = {};
+    CHECK(trt_fsb5_decode_first_sample(g.data(), g.size(), &pcm) != 0, "FSB5 channel chunk of 200 is rejected");
+    // FADPCM with a payload shorter than one 140-byte block.
+    int16_t* out = nullptr; u32 frames = 0;
+    const u8 tiny[16] = {};
+    CHECK(trt_decode_fadpcm(tiny, sizeof(tiny), 1, 0, &out, &frames) != 0 && !out,
+          "FADPCM shorter than one block is rejected");
+    CHECK(trt_decode_fadpcm(tiny, sizeof(tiny), 0, 0, &out, &frames) != 0, "FADPCM with zero channels is rejected");
+    CHECK(trt_decode_ima_adpcm(tiny, sizeof(tiny), 1, 36, 0, &out, &frames) != 0, "IMA shorter than one block is rejected");
+    CHECK(trt_decode_ima_adpcm(tiny, sizeof(tiny), 1, 0, 0, &out, &frames) != 0, "IMA with zero block align is rejected");
+  }
+  // Truncated MP3 frame sync.
+  {
+    const u8 mp3[6] = {0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00};
+    pcm = {};
+    CHECK(trt_decode_audio_buffer(mp3, sizeof(mp3), &pcm) != 0, "truncated MP3 frame is rejected");
+  }
+}
+
+void test_acm_hardening() {
+  // Stereo IMA ADPCM: 16-byte block = 4-byte header per channel + one 4-byte
+  // word per channel, 9 frames. Channel words used to be appended back to
+  // back (planar) instead of interleaved by frame.
+  {
+    trt_acm_fmt sf{}, df{};
+    sf.tag = TRT_ACM_TAG_IMA_ADPCM; sf.channels = 2; sf.rate = 22050;
+    sf.block_align = 16; sf.bits = 4; sf.samples_per_block = 9;
+    df.tag = TRT_ACM_TAG_PCM; df.channels = 2; df.rate = 22050; df.block_align = 4; df.bits = 16;
+    u8 blk[16] = {};
+    // ch0 header: predictor 0, index 0. ch1 header: predictor 1000, index 20.
+    blk[4] = 0xE8; blk[5] = 0x03; blk[6] = 20;
+    blk[8] = 0x7F;                       // ch0 word 0: nibbles 7, F
+    for (int i = 12; i < 16; ++i) blk[i] = 0x29;  // ch1 words
+    i16 out[64];
+    memset(out, 0x55, sizeof(out));
+    u32 used = 0;
+    const int rc = trt_acm_convert(sf, df, blk, sizeof(blk), out, sizeof(out), nullptr, &used);
+    const i16 left[] = {0, 11, -19, -15, -12, -9, -6, -4, -2};
+    const i16 right[] = {1000, 1031, 1015, 1040, 1027, 1048, 1038, 1055, 1046};
+    bool ok = rc == 0 && used == 9 * 4;
+    for (int i = 0; ok && i < 9; ++i)
+      ok = out[2 * i] == left[i] && out[2 * i + 1] == right[i];
+    CHECK(ok, "stereo IMA ADPCM output is interleaved by frame");
+  }
+  // Zero source channels must not divide by zero.
+  {
+    trt_acm_fmt sf{}, df{};
+    sf.tag = TRT_ACM_TAG_PCM; sf.channels = 0; sf.rate = 22050; sf.block_align = 2; sf.bits = 16;
+    df.tag = TRT_ACM_TAG_PCM; df.channels = 1; df.rate = 22050; df.block_align = 2; df.bits = 16;
+    u8 in[8] = {}, out[8] = {};
+    CHECK(trt_acm_convert(sf, df, in, sizeof(in), out, sizeof(out), nullptr, nullptr) != 0,
+          "ACM convert rejects zero source channels");
+    sf.channels = 1; sf.rate = 0;
+    CHECK(trt_acm_out_size(sf, df, 8) == 0, "acmStreamSize rejects a zero source rate");
+    sf.rate = 22050; df.rate = 0;
+    CHECK(trt_acm_in_size(sf, df, 8) == 0, "acmStreamSize rejects a zero destination rate");
+  }
+  // Float source NaN -> silence.
+  {
+    trt_acm_fmt sf{}, df{};
+    sf.tag = TRT_ACM_TAG_FLOAT; sf.channels = 1; sf.rate = 8000; sf.block_align = 4; sf.bits = 32;
+    df.tag = TRT_ACM_TAG_PCM; df.channels = 1; df.rate = 8000; df.block_align = 2; df.bits = 16;
+    u8 in[4]; put32(in, 0x7FC00000u);
+    i16 out[2] = {1234, 1234};
+    CHECK(trt_acm_convert(sf, df, in, 4, out, sizeof(out), nullptr, nullptr) == 0 && out[0] == 0,
+          "ACM float NaN converts to silence");
+  }
+}
+
 void check_output_mix() {
   using Create = int(TRT_GUEST_ABI*)(void**,u32,u32);
   auto create=(Create)trt_resolve_module(nullptr,"xaudio2_9.dll","XAudio2Create",0);
@@ -437,6 +621,8 @@ int main(int argc, char** argv) {
           "x3daudio1_7.dll + xapofx1_5.dll attenuation and CreateFX succeed");
   }
 
+  test_codec_hardening();
+  test_acm_hardening();
   check_output_mix();
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;
