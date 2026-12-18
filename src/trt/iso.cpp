@@ -54,6 +54,8 @@ struct iso_node {
   std::vector<extent> ext;      // file extents (empty for dirs)
   std::vector<iso_node*> kids;  // dir children
   iso_node* parent = nullptr;
+  bool embedded = false;        // UDF: data stored inside the file entry
+  std::vector<uint8_t> inline_data;
   uint32_t dir_lba = 0;         // where the directory records live
   uint64_t dir_len = 0;
 };
@@ -189,8 +191,11 @@ bool rd_at(const trt_iso* iso, uint64_t off, void* buf, size_t len) {
 // Read one 2048-byte logical sector (LBA) out of the image, honouring the
 // sector stride of a raw dump.
 bool rd_sector(trt_iso* iso, uint64_t lba, void* out) {
+  // Overflow-safe: a corrupt 32-bit LBA must not wrap the offset arithmetic.
+  if (iso->image_bytes < k_block) return false;
+  if (lba > (iso->image_bytes - k_block) / iso->sm.stride) return false;
   const uint64_t off = lba * iso->sm.stride + iso->sm.user_off;
-  if (off + k_block > iso->image_bytes) return false;
+  if (off > iso->image_bytes - k_block) return false;
   return rd_at(iso, off, out, k_block);
 }
 
@@ -216,15 +221,66 @@ iso_node* dir_find(iso_node* dir, const std::string& name) {
   return nullptr;
 }
 
+// Rock Ridge (RRIP) alternate name from a directory record's System Use area.
+// Walks SUSP entries looking for "NM"; honours the CONTINUE flag across
+// multiple NM entries in the same record. Returns empty when absent/malformed.
+std::string rr_alternate_name(const uint8_t* r, size_t rec_len,
+                              uint8_t name_len) {
+  size_t su = 33u + name_len;
+  if ((name_len & 1u) == 0) ++su;  // padding byte after even-length identifier
+  std::string nm;
+  bool in_nm = false;
+  int guard = 0;
+  while (su + 4 <= rec_len && guard++ < 256) {
+    const uint8_t* e = r + su;
+    const size_t elen = e[2];
+    if (elen < 4 || su + elen > rec_len) break;
+    if (e[0] == 'S' && e[1] == 'T') break;
+    if (e[0] == 'N' && e[1] == 'M' && elen >= 5) {
+      const uint8_t flags = e[4];
+      if ((flags & 0x06) == 0) {  // not CURRENT(2) / PARENT(4)
+        if (!in_nm) nm.clear();
+        nm.append((const char*)e + 5, elen - 5);
+        in_nm = true;
+        if ((flags & 0x01) == 0) {
+          while (!nm.empty() && nm.back() == '\0') nm.pop_back();
+          // A name carrying a path separator or NUL is not a single component.
+          if (nm.find('/') != std::string::npos ||
+              nm.find('\\') != std::string::npos ||
+              nm.find('\0') != std::string::npos)
+            return std::string();
+          return nm;
+        }
+      }
+    }
+    su += elen;
+  }
+  return std::string();
+}
+
 // ---- ISO9660 ---------------------------------------------------------------
 // Parse a directory extent into the node tree. Multi-extent files appear as
 // consecutive records with the "not final" flag; they are concatenated.
 bool parse_iso_dir(trt_iso* iso, iso_node* dir, uint32_t lba, uint64_t len,
-                   bool joliet) {
+                   bool joliet, int depth, std::vector<uint32_t>& ancestors) {
   if (!dir) return false;
   dir->is_dir = true;
   dir->dir_lba = lba;
   dir->dir_len = len;
+  // A crafted image can point a subdirectory back at an ancestor (or itself);
+  // without this the recursion never ends and overflows the stack.
+  if (depth > 64) return true;
+  for (uint32_t a : ancestors)
+    if (a == lba) return true;
+  // Never allocate more than the image can possibly hold.
+  const uint64_t max_dir_bytes = 64ull << 20;
+  if (len > iso->image_bytes) len = iso->image_bytes;
+  if (len > max_dir_bytes) len = max_dir_bytes;
+  ancestors.push_back(lba);
+  struct pop_guard {
+    std::vector<uint32_t>& v;
+    ~pop_guard() { v.pop_back(); }
+  } guard{ancestors};
   std::vector<uint8_t> data((size_t)len);
   // Directory extents are contiguous in cooked images; read sector by sector
   // so raw dumps work too.
@@ -252,12 +308,25 @@ bool parse_iso_dir(trt_iso* iso, iso_node* dir, uint32_t lba, uint64_t len,
       continue;
     }
     if (p + rec_len > data.size()) break;
+    // A record shorter than its fixed header (33 bytes + 1 name byte) is
+    // malformed: stop this sector rather than reading fields past the record.
+    if (rec_len < 34) {
+      const size_t next = ((p / k_block) + 1) * k_block;
+      if (next <= p) break;
+      p = next;
+      continue;
+    }
     const uint8_t* r = data.data() + p;
     const uint32_t ext_lba = rd32(r + 2);
     const uint32_t ext_len = rd32(r + 10);
     const uint8_t flags = r[25];
     const uint8_t name_len = r[32];
     const uint8_t* name_p = r + 33;
+    // The identifier must lie inside the record (truncated/corrupt records).
+    if (33u + name_len > rec_len) {
+      p += rec_len;
+      continue;
+    }
     const bool is_dir = (flags & 0x02) != 0;
     const bool multi = (flags & 0x80) != 0;
 
@@ -275,7 +344,13 @@ bool parse_iso_dir(trt_iso* iso, iso_node* dir, uint32_t lba, uint64_t len,
         name.resize(semi);
         if (!name.empty() && name.back() == '.') name.pop_back();
       }
-    } else name = iso_name_clean(name_p, name_len);
+    } else {
+      name = iso_name_clean(name_p, name_len);
+      // Rock Ridge NM: the real (mixed-case, long) POSIX name lives in the
+      // System Use area that follows the identifier.
+      std::string rr = rr_alternate_name(r, rec_len, name_len);
+      if (!rr.empty() && rr != "." && rr != "..") name = rr;
+    }
 
     p += rec_len;
     if (name.empty() || name == "." || name == "..") continue;
@@ -305,7 +380,7 @@ bool parse_iso_dir(trt_iso* iso, iso_node* dir, uint32_t lba, uint64_t len,
     dir->kids.push_back(n);
     if (is_dir) {
       iso->dir_count++;
-      parse_iso_dir(iso, n, ext_lba, ext_len, joliet);
+      parse_iso_dir(iso, n, ext_lba, ext_len, joliet, depth + 1, ancestors);
     } else {
       iso->file_count++;
       n->size = ext_len;
@@ -355,7 +430,9 @@ bool open_iso9660(trt_iso* iso) {
   const uint32_t root_lba = rd32(root + 2);
   const uint32_t root_len = rd32(root + 10);
   iso->root = node_new(nullptr, "/");
-  if (!parse_iso_dir(iso, iso->root, root_lba, root_len, have_joliet))
+  std::vector<uint32_t> ancestors;
+  if (!parse_iso_dir(iso, iso->root, root_lba, root_len, have_joliet, 0,
+                     ancestors))
     return false;
   return true;
 }
@@ -385,9 +462,23 @@ bool udf_read_block(trt_iso* iso, uint32_t block, void* out) {
 
 // Build a node from a UDF File Entry (ICB). Returns nullptr on a bad tag.
 iso_node* udf_build(trt_iso* iso, iso_node* parent, const std::string& name,
-                    uint32_t icb_block, int depth);
+                    uint32_t icb_block, int depth,
+                    std::vector<uint32_t>& ancestors);
 
-bool udf_parse_dir(trt_iso* iso, iso_node* dir, uint32_t icb_block, int depth) {
+// Allocation-descriptor form from the ICB tag flags (bits 0-2):
+// 0 = short_ad, 1 = long_ad, 3 = data embedded in the entry itself.
+inline uint32_t udf_ad_kind(const uint8_t* fe) { return rd16(fe + 34) & 7u; }
+
+// Map a partition-relative block to an image block (overflow-safe).
+inline bool udf_image_block(const trt_iso* iso, uint32_t rel, uint32_t* out) {
+  const uint64_t b = (uint64_t)iso->udf_part_start + rel;
+  if (b > 0xFFFFFFFFull) return false;
+  *out = (uint32_t)b;
+  return true;
+}
+
+bool udf_parse_dir(trt_iso* iso, iso_node* dir, uint32_t icb_block, int depth,
+                   std::vector<uint32_t>& ancestors) {
   uint8_t fe[k_block];
   if (!udf_read_block(iso, icb_block, fe)) return false;
   const uint16_t tag = rd16(fe);
@@ -404,23 +495,40 @@ bool udf_parse_dir(trt_iso* iso, iso_node* dir, uint32_t icb_block, int depth) {
   // Directory data may be split across several extents; read them in order.
   std::vector<uint8_t> data;
   data.reserve((size_t)std::min<uint64_t>(info_len, 1u << 22));
+  const uint32_t ad_kind = udf_ad_kind(fe);
+  const size_t ad_size = ad_kind == 0 ? 8u : 16u;
   size_t p = alloc_off;
-  const size_t end = alloc_off + alloc_len;
-  while (p + 8 <= end && p + 8 <= k_block) {
+  // Clamp the descriptor list to the entry's own block (corrupt alloc_len).
+  const size_t end = std::min<size_t>((size_t)alloc_off + alloc_len, k_block);
+  const uint64_t max_dir_bytes = 64ull << 20;
+  if (ad_kind == 3) {
+    // Embedded directory data lives right after the allocation area.
+    // The embedded bytes start at alloc_off and run for alloc_len bytes.
+    const size_t n = (size_t)std::min<uint64_t>(
+        alloc_len, k_block - std::min<size_t>(alloc_off, k_block));
+    data.assign(fe + std::min<size_t>(alloc_off, k_block),
+                fe + std::min<size_t>(alloc_off, k_block) + n);
+  }
+  while (ad_kind != 3 && (ad_kind == 0 || ad_kind == 1) && p + ad_size <= end) {
     size_t used = 0;
-    udf_ad a = parse_ad(fe + p, true, &used);  // UDF FEs use long_ad
+    udf_ad a = parse_ad(fe + p, ad_kind == 1, &used);
     p += used;
     if (a.type == 3) continue;  // next extent of descriptors: not handled
     if (a.type != 0 || a.len == 0) continue;
+    // A corrupt extent length must not request a multi-gigabyte allocation.
+    if (a.len > iso->image_bytes || data.size() + a.len > max_dir_bytes) break;
+    uint32_t cur = 0;
+    // Allocation descriptors are partition-relative (ECMA-167 / UDF).
+    if (!udf_image_block(iso, a.loc, &cur)) continue;
     std::vector<uint8_t> chunk(a.len);
     size_t got = 0;
-    uint32_t cur = a.loc;
     while (got < a.len) {
       uint8_t blk[k_block];
       if (!udf_read_block(iso, cur, blk)) break;
       const size_t take = std::min<size_t>(k_block, a.len - got);
       memcpy(chunk.data() + got, blk, take);
       got += take;
+      if (cur == 0xFFFFFFFFu) break;
       ++cur;
     }
     chunk.resize(got);
@@ -438,13 +546,19 @@ bool udf_parse_dir(trt_iso* iso, iso_node* dir, uint32_t icb_block, int depth) {
     const uint16_t impl_len = rd16(fid + 36);
     const size_t rec_len = (38u + impl_len + id_len + 3u) & ~3u;
     if (rec_len < 38 || q + rec_len > data.size()) break;
+    if (38u + impl_len + id_len > rec_len) break;
     const uint8_t* name_p = fid + 38 + impl_len;
     const bool is_parent = (chars & 0x08) != 0;
     const bool is_deleted = (chars & 0x04) != 0;
     if (!is_parent && !is_deleted && id_len > 0) {
       std::string nm = osta_to_utf8(name_p, id_len);
       if (!nm.empty() && !dir_find(dir, nm)) {
-        iso_node* n = udf_build(iso, dir, nm, icb_loc, depth + 1);
+        uint32_t child_icb = 0;
+        if (!udf_image_block(iso, icb_loc, &child_icb)) {
+          q += rec_len;  // skip the entry, but keep walking the directory
+          continue;
+        }
+        iso_node* n = udf_build(iso, dir, nm, child_icb, depth + 1, ancestors);
         if (n) dir->kids.push_back(n);
       }
     }
@@ -454,8 +568,12 @@ bool udf_parse_dir(trt_iso* iso, iso_node* dir, uint32_t icb_block, int depth) {
 }
 
 iso_node* udf_build(trt_iso* iso, iso_node* parent, const std::string& name,
-                    uint32_t icb_block, int depth) {
+                    uint32_t icb_block, int depth,
+                    std::vector<uint32_t>& ancestors) {
   if (depth > 48) return nullptr;
+  // Refuse directory cycles (an ICB that is already an ancestor).
+  for (uint32_t a : ancestors)
+    if (a == icb_block) return nullptr;
   uint8_t fe[k_block];
   if (!udf_read_block(iso, icb_block, fe)) return nullptr;
   const uint16_t tag = rd16(fe);
@@ -468,7 +586,9 @@ iso_node* udf_build(trt_iso* iso, iso_node* parent, const std::string& name,
   n->is_dir = (file_type == 4);
   if (n->is_dir) {
     iso->dir_count++;
-    udf_parse_dir(iso, n, icb_block, depth);
+    ancestors.push_back(icb_block);
+    udf_parse_dir(iso, n, icb_block, depth, ancestors);
+    ancestors.pop_back();
     return n;
   }
   iso->file_count++;
@@ -477,13 +597,27 @@ iso_node* udf_build(trt_iso* iso, iso_node* parent, const std::string& name,
   const uint32_t alloc_off = efe ? 184u : 176u;
   const uint32_t alloc_len = rd32(fe + alloc_len_off);
   n->size = info_len;
+  const uint32_t ad_kind = udf_ad_kind(fe);
+  const size_t ad_size = ad_kind == 0 ? 8u : 16u;
   size_t p = alloc_off;
-  const size_t end = std::min<size_t>(alloc_off + alloc_len, k_block);
-  while (p + 8 <= end) {
+  const size_t end = std::min<size_t>((size_t)alloc_off + alloc_len, k_block);
+  if (ad_kind == 3) {
+    // Embedded file data lives inside the entry itself, right after the
+    // (empty) allocation area; keep a copy so reads can serve it.
+    const size_t start = std::min<size_t>(alloc_off, k_block);
+    size_t n_emb = std::min<size_t>(alloc_len, k_block - start);
+    if (info_len < n_emb) n_emb = (size_t)info_len;
+    n->embedded = true;
+    n->inline_data.assign(fe + start, fe + start + n_emb);
+    n->size = n->inline_data.size();
+  }
+  while ((ad_kind == 0 || ad_kind == 1) && p + ad_size <= end) {
     size_t used = 0;
-    udf_ad a = parse_ad(fe + p, true, &used);
+    udf_ad a = parse_ad(fe + p, ad_kind == 1, &used);
     p += used;
-    if (a.type == 0 && a.len) n->ext.push_back({(uint64_t)a.loc, a.len});
+    uint32_t img_loc = 0;
+    if (a.type == 0 && a.len && udf_image_block(iso, a.loc, &img_loc))
+      n->ext.push_back({(uint64_t)img_loc, a.len});
     // types 1/2 are "allocated but not recorded"/"unallocated" -> zeros
   }
   return n;
@@ -532,7 +666,8 @@ bool open_udf(trt_iso* iso) {
   iso->udf = true;
   iso->udf_block = udf_block;
   iso->udf_part_start = part_start;
-  iso->root = udf_build(iso, nullptr, "/", part_start + root_icb, 0);
+  std::vector<uint32_t> ancestors;
+  iso->root = udf_build(iso, nullptr, "/", part_start + root_icb, 0, ancestors);
   if (!iso->root) return false;
   iso->root->is_dir = true;
   return true;
@@ -672,6 +807,13 @@ uint32_t trt_iso_read(const trt_iso* iso, const char* path, uint64_t off,
   if (!iso || !iso->root || !buf) return 0;
   iso_node* n = lookup(iso->root, path ? path : "/");
   if (!n || n->is_dir) return 0;
+  if (n->embedded) {
+    if (off >= n->inline_data.size()) return 0;
+    const uint32_t take = (uint32_t)std::min<uint64_t>(
+        len, n->inline_data.size() - off);
+    memcpy(buf, n->inline_data.data() + off, take);
+    return take;
+  }
   uint8_t* dst = (uint8_t*)buf;
   uint32_t done = 0;
   uint64_t base = 0;  // image offset of the current extent's first byte
@@ -728,6 +870,15 @@ int trt_iso_extract(const trt_iso* iso, const char* path, const char* host_out) 
   return off == size ? 0 : -1;
 }
 
+namespace {
+bool safe_leaf_name(const std::string& n) {
+  if (n.empty() || n == "." || n == "..") return false;
+  for (unsigned char c : n)
+    if (c == '/' || c == '\\' || c == 0) return false;
+  return true;
+}
+}  // namespace
+
 int trt_iso_extract_dir(const trt_iso* iso, const char* rel_dir,
                         const char* host_dir) {
   if (!iso || !iso->root || !host_dir) return 0;
@@ -736,8 +887,12 @@ int trt_iso_extract_dir(const trt_iso* iso, const char* rel_dir,
   int n = 0;
   for (iso_node* k : dir->kids) {
     if (k->is_dir) continue;
+    // A crafted image can carry '/', '\\' or ".." inside a Joliet/UDF/RR
+    // name; never let that escape host_dir.
+    if (!safe_leaf_name(k->name)) continue;
     char out[1600];
-    snprintf(out, sizeof(out), "%s/%s", host_dir, k->name.c_str());
+    const int wn = snprintf(out, sizeof(out), "%s/%s", host_dir, k->name.c_str());
+    if (wn < 0 || (size_t)wn >= sizeof(out)) continue;
     for (char* q = out; *q; ++q)
       if (*q == '\\') *q = '/';
     const std::string rel =
@@ -781,12 +936,26 @@ bool image_mounts(const char* path) {
 int cue_track(const char* cue_path, char* out, size_t out_cap) {
   FILE* f = fopen(cue_path, "r");
   if (!f) return 0;
-  char line[512];
+  char line[4096];
   int found = 0;
+  bool first_line = true;
   while (!found && fgets(line, sizeof(line), f)) {
     char* p = line;
+    // A UTF-8 BOM ahead of the first keyword must not hide the FILE line.
+    if (first_line && (unsigned char)p[0] == 0xEF &&
+        (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+      p += 3;
+    first_line = false;
+    // If the line did not fit, drop the remainder so it is not re-parsed as
+    // a new command line.
+    if (!strchr(line, '\n') && !feof(f)) {
+      int c;
+      while ((c = fgetc(f)) != EOF && c != '\n') {}
+    }
     while (*p == ' ' || *p == '\t') ++p;
     if (!starts_with_ci(p, "FILE")) continue;
+    // FILE must be a whole keyword (not e.g. "FILEX").
+    if (p[4] != ' ' && p[4] != '\t' && p[4] != '"' && p[4] != '\'') continue;
     p += 4;
     while (*p == ' ' || *p == '\t') ++p;
     char name[420] = {};

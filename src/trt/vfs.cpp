@@ -1151,6 +1151,12 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
   // Walk components.
   char buf[1024];
   snprintf(buf, sizeof(buf), "%s", path);
+  // Mixed separators: Windows accepts '\\' anywhere, so split on both.
+  for (char* q = buf; *q; ++q)
+    if (*q == '\\') *q = '/';
+  const size_t buf_len = strlen(buf);
+  // Remember a trailing separator ("dir/" names a directory) and restore it.
+  bool had_trailing_sep = buf_len > 1 && buf[buf_len - 1] == '/';
   // Find mount root (everything up to and including the drive letter + colon,
   // or leading slash).
   char resolved[1024];
@@ -1167,7 +1173,7 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
     i = 1;
   }
   // Now walk each path component.
-  char component[256];
+  char component[1024];
   while (i < strlen(buf)) {
     // Extract next component.
     size_t j = i;
@@ -1179,12 +1185,18 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
     component[comp_len] = '\0';
     // Try exact first.
     char candidate[1024];
-    snprintf(candidate, sizeof(candidate), "%s/%s", resolved, component);
+    if (resolved[0] && resolved[strlen(resolved) - 1] == '/')
+      snprintf(candidate, sizeof(candidate), "%s%s", resolved, component);
+    else if (resolved[0])
+      snprintf(candidate, sizeof(candidate), "%s/%s", resolved, component);
+    else
+      // Relative path: do not turn "sub/File" into "/sub/File".
+      snprintf(candidate, sizeof(candidate), "%s", component);
     // Trim trailing slash from resolved if present for the stat.
     struct stat cst{};
     if (stat(candidate, &cst) == 0) {
       // Exact exists; append as-is.
-      if (!resolved[0] || resolved[strlen(resolved)-1] != '/')
+      if (resolved[0] && resolved[strlen(resolved)-1] != '/')
         strncat(resolved, "/", sizeof(resolved) - strlen(resolved) - 1);
       strncat(resolved, component, sizeof(resolved) - strlen(resolved) - 1);
       i = j;
@@ -1221,6 +1233,12 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
     i = j;
     if (buf[j] == '/') ++i;
   }
+  if (had_trailing_sep && resolved[0] && resolved[strlen(resolved) - 1] != '/' &&
+      strlen(resolved) + 1 < sizeof(resolved)) {
+    strcat(resolved, "/");
+  }
+  // Never hand back an empty path for a non-empty input.
+  if (!resolved[0]) return;
   snprintf(path, cap, "%s", resolved);
 #endif
 }

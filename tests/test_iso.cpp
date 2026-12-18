@@ -322,7 +322,7 @@ static std::vector<unsigned char> build_udf() {
   }
   // --- root FE at partition block 3 (image block 103), data at block 4
   udf_file_entry(m.b.data() + (part_start + 3ull) * kSec, part_start + 3,
-                 true, 3 * kSec, part_start + 4, 0);
+                 true, 3 * kSec, 4, 0);  // data at partition block 4
   // --- root directory data at partition block 4
   {
     unsigned char* d = m.b.data() + (part_start + 4ull) * kSec;
@@ -330,7 +330,7 @@ static std::vector<unsigned char> build_udf() {
     udf_tag(d, 257, 0);
     d[18] = 0x08;  // parent
     d[19] = 0;
-    udf_long_ad(d + 20, kSec, part_start + 3, 0);
+    udf_long_ad(d + 20, kSec, 3, 0);  // partition-relative (spec)
     unsigned off = 40;
     // "hello.txt" -> ICB at partition block 10
     {
@@ -338,7 +338,7 @@ static std::vector<unsigned char> build_udf() {
       udf_tag(f, 257, 0);
       f[18] = 0x00;
       f[19] = 10;  // 1+9 bytes of CS0 name
-      udf_long_ad(f + 20, kSec, part_start + 10, 0);
+      udf_long_ad(f + 20, kSec, 10, 0);  // partition-relative (spec)
       m.put16(off + 36, 0);  // implementation use length
       f[38] = 8;             // CS0 compression id
       memcpy(f + 39, "hello.txt", 9);
@@ -350,7 +350,7 @@ static std::vector<unsigned char> build_udf() {
       udf_tag(f, 257, 0);
       f[18] = 0x02;  // directory
       f[19] = 6;
-      udf_long_ad(f + 20, kSec, part_start + 11, 0);
+      udf_long_ad(f + 20, kSec, 11, 0);  // partition-relative (spec)
       m.put16(off + 36, 0);
       f[38] = 8;
       memcpy(f + 39, "media", 5);
@@ -359,21 +359,21 @@ static std::vector<unsigned char> build_udf() {
   }
   // --- hello.txt FE at partition block 10 -> data at block 20
   udf_file_entry(m.b.data() + (part_start + 10ull) * kSec, part_start + 10,
-                 false, payload_len, part_start + 20, 0);
+                 false, payload_len, 20, 0);  // data at partition block 20
   // --- media dir FE at block 11, data at 12 with one file "movie.dat"
   udf_file_entry(m.b.data() + (part_start + 11ull) * kSec, part_start + 11,
-                 true, kSec, part_start + 12, 0);
+                 true, kSec, 12, 0);  // data at partition block 12
   {
     unsigned char* d = m.b.data() + (part_start + 12ull) * kSec;
     udf_tag(d, 257, 0);
     d[18] = 0x08;
     d[19] = 0;
-    udf_long_ad(d + 20, kSec, part_start + 11, 0);
+    udf_long_ad(d + 20, kSec, 11, 0);  // partition-relative (spec)
     unsigned char* f = d + 40;
     udf_tag(f, 257, 0);
     f[18] = 0x00;
     f[19] = 10;
-    udf_long_ad(f + 20, kSec, part_start + 13, 0);
+    udf_long_ad(f + 20, kSec, 13, 0);  // partition-relative (spec)
     m.put16(40 + 36, 0);
     f[38] = 8;
     memcpy(f + 39, "movie.dat", 9);
@@ -381,7 +381,7 @@ static std::vector<unsigned char> build_udf() {
   const char* movie = "media payload";
   m.bytes((part_start + 14ull) * kSec, movie, strlen(movie));
   udf_file_entry(m.b.data() + (part_start + 13ull) * kSec, part_start + 13,
-                 false, (unsigned long long)strlen(movie), part_start + 14, 0);
+                 false, (unsigned long long)strlen(movie), 14, 0);  // partition block 14
 
   return m.b;
 }
