@@ -70,6 +70,7 @@ struct telemetry_launch_input {
   uint32_t thread_id = 0;
   std::string fault_thread;  // "guest" | "worker" | "host"
   std::string exit_caller;   // for guest_exit: who called ExitProcess, resolved
+  std::vector<std::string> backtrace;  // optional fault/exit caller chain
   std::string engine;
   std::string settings;  // empty = snapshot live host_settings at record time
   std::string app_version;

@@ -1548,6 +1548,7 @@ void* TRT_STDCALL trt_CreateWaitableTimerA(void* attrs, int manual,
 
 void TRT_STDCALL trt_OutputDebugStringA(const char* s) {
   if (s && s[0]) {
+    trt_telemetry_note_guest_dbg(s);
     char line[256];
     snprintf(line, sizeof(line), "guest-dbg: %.230s", s);
     LOG(line);

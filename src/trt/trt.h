@@ -526,6 +526,10 @@ size_t trt_mono_sanitize_utf16(const u16* chars, size_t len, char* buf, size_t c
 void trt_exit_diag_format(char* out, size_t cap, u32 code, u64 caller,
                           const char* last_api, const char* gpa_tail);
 void trt_mono_log_unhandled(const u64* args, u32 count);
+void trt_mono_log_unhandled_ex(u32 flags, const u64* args, u32 count);
+void trt_telemetry_note_guest_dbg(const char* msg);
+const char* trt_telemetry_last_guest_dbg(void);
+void trt_telemetry_reset_guest_dbg(void);
 void gap_trace_dump_if_changed(void);
 void gap_trace_note_frame1(u32 tid);
 u32 gap_trace_frame1_tid(void);
