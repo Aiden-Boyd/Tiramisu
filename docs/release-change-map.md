@@ -1,6 +1,6 @@
 # Tiramisu release change map — next release candidate (`0.2.54.0`)
 
-Status: Planning document (no release tag or GitHub release cut yet). Full publication notes: [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md).
+Status: Finalized for `v0.2.54.0` release. Full publication notes: [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md).
 Updated: 2026-12-18 (America/New_York).
 
 ## 1. Version baseline
@@ -46,12 +46,22 @@ Checked against `git log v0.2.52.0..8bf981a` (65 commits) and the diffs for thos
 - **Already in `v0.2.52.0`, so not release-note items for `0.2.54.0`:** the Celeste `stb_vorbis_info` ABI overflow fix, the FADPCM/FSB5/Wwise codec ports, the Cuphead D3D11 `ResizeTarget(0, 0)` and sRGB blit fixes, the VFS case-insensitive fallback, ISO/CUE discovery, the universal stub fallback, and the EOS/Galaxy bridges. Their source files are unchanged in this range, or the relevant code already existed at the tag.
 - **Still open:** `fsb_decode` defaults to off (`src/host/settings.h`). No hardware verification of `0.2.54.0` is recorded.
 
-## 5. Late swarm commits (placeholder)
-
-<!-- SWARM-LATE-COMMITS-BEGIN -->
-Commits from other swarm workstreams that land after `8bf981a` and before tagging `v0.2.54.0` should be added here and in the "Changes Added After This Draft" section of [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md).
+## 5. Late swarm commits (merged for `v0.2.54.0`)
 
 | Commit | Summary | Area |
 |---|---|---|
-| _none recorded yet_ | | |
-<!-- SWARM-LATE-COMMITS-END -->
+| `4805052` | Fix UB caught by ASan/UBSan in guest audio, dinput, profile strings, shell PIDLs, UTF-16 conversion | Sanitizer |
+| `014e54a` | Link `bridge_membudget` into `libfmod-real.so` and shim host services | Mono Bridges |
+| `4fcfce5` | Relink fixed-base guest outside ASan shadow, full stage5 audio mask, `LP_NUM_THREADS=1` | Sanitize Gate |
+| `60070a1` | Implement `BinkGetFrameBuffersInfo` & `BinkGetRealtime` + `tests/test_bink_gap.cpp` | Bink 2 |
+| `9463172` | 12 D3D12 bridge hardening fixes + `tests/test_d3d12_harden.cpp` | D3D12 |
+| `55139ab` | Harden FMOD/ACM/Ogg/WAV/FSB5 codec bridges against malformed input | Audio |
+| `8a84892` | Harden ISO9660/UDF/CUE parsing and case-insensitive VFS path resolution | VFS / ISO |
+| `d8157b6` | Harden PE32/x86 interpreter bounds, flags, divides, string ops, and missing-import stops | PE32 / x86 |
+| `1fcbfee` | Harden settings, crash_report, update_check asset paths, and webxfer build | Host UI |
+| `641f42a` | Harden OpenGL, D3DX9, GDI, and GDI+ against malformed guest input | Graphics |
+| `93f8b64` | Initial `v0.2.54.0` release notes and change map | Docs |
+| `cfc241f` | Wire `test_bink_gap` and `test_d3d12_harden` into `build-test.sh` and `sanitize-gate.sh` | Test Gates |
+| `a56f0e5` | Fix 2-subresource stack array sizing in `tests/test_d3d12_harden.cpp` | D3D12 Tests |
+
+Offline verification gates on final code: `build-test.sh` PASS (`BT_RC=0`), `sanitize-gate.sh` 80/80 PASS (`SAN_RC=0`), `title-matrix.py --check` PASS (`5 rows, all evidence present`, `TM_RC=0`).

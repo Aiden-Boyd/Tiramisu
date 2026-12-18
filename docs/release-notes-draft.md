@@ -2,7 +2,7 @@
 
 > **Sorry this release took so long — it was a massive improvement, and I was waiting on additional hardware to test.**
 
-> DRAFT. Not tagged or published yet. Follows the latest published release \`v0.2.52.0\` (\`3c0e0ad\`). The full notes are in [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md), written against \`8bf981a\` (65 commits).
+> FINALIZED for **v0.2.54.0**. Follows `v0.2.52.0` (`3c0e0ad`). The full release notes are in [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md) (79 commits total, all offline gates green: `build-test.sh`, 80/80 `sanitize-gate.sh`, and `title-matrix.py --check`).
 
 ## Highlights
 
@@ -23,6 +23,6 @@ The Celeste \`stb_vorbis_info\` ABI fix, the FADPCM/FSB5/Wwise codec ports, the 
 - Release packaging and Xbox Series S hardware verification still need to run before \`v0.2.54.0\` is tagged.
 - ARM64 guests and Xbox GDK/GameOS packages remain unsupported.
 
-## Late swarm commits
+## Late swarm commits & upgrading
 
-See the "Changes Added After This Draft" placeholder in [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md). Any swarm commits that land after \`8bf981a\` must be appended there before tagging.
+All 13 post-draft commits (sanitizer UB fixes, mono-bridges membudget linkage, Bink 2 `BinkGetFrameBuffersInfo`/`BinkGetRealtime`, D3D12/Audio/VFS-ISO/PE32/Host-UI/OpenGL-D3DX9-GDI hardening, and gate test wiring) are merged and documented in [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md). Upgraders should trust the newly generated `dev.cer` / `edge-dev.cer` when sideloading.

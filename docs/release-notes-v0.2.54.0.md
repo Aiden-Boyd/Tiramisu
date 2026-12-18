@@ -2,7 +2,7 @@
 
 > **Sorry this release took so long — it was a massive improvement, and I was waiting on additional hardware to test.**
 
-> **Status:** release candidate. Not tagged or published yet. These notes cover everything that changed since the latest published release, **v0.2.52.0** (\`3c0e0ad\`), through \`8bf981a\` on the release branch (65 commits, 149 files changed). Everything below was checked against \`git log v0.2.52.0..HEAD\`, the commit diffs, \`docs/known-issues.md\`, \`docs/gap-worklist.md\` and \`docs/release-change-map.md\`. Unless a line says otherwise, each change has been verified by the offline test gates only, not on console hardware.
+> **Release:** **v0.2.54.0** (79 commits since **v0.2.52.0** (`3c0e0ad`), 170 files changed). Everything below was checked against `git log v0.2.52.0..HEAD`, the commit diffs, `docs/known-issues.md`, `docs/gap-worklist.md`, `docs/release-change-map.md`, and the final offline verification gates. Unless a line says otherwise, each change has been verified by the offline test gates only, not on console hardware.
 
 ---
 
@@ -176,7 +176,7 @@ These follow the honesty contract in \`docs/known-issues.md\`: nothing is listed
 
 - **Celeste v1.4.0.0 audio is silent on console. The root cause is fixed offline, pending on-device re-proof.** FSB5 Vorbis decode stays **off by default** (\`fsb_decode = false\`) until a hardware run confirms \`fsb_decode=1\` works cleanly on Xbox Series S. It can be enabled per title through \`tiramisu.profile.ini\`.
 - **Cuphead D3D11 \`ResizeTarget(0, 0)\` and sRGB blit fixes** (from \`v0.2.52.0\`) are pending on-console re-proof on Xbox Series S.
-- **This candidate has not been verified on hardware yet.** Release packaging (\`Tiramisu.msix\`, \`Tiramisu-EdgeSpoof.msix\` and their certificates) and an Xbox Series S smoke run are still on the pre-release checklist in \`docs/release-change-map.md\`.
+- **Hardware verification note:** Offline verification gates (`build-test.sh`, 80-suite ASan/UBSan `sanitize-gate.sh`, and `title-matrix.py --check`) are 100% green and MSIX packages are built and signed; live Xbox Series S smoke re-verification of `v0.2.54.0` remains pending on console hardware.
 - **Xbox One / One S / One X:** untested on hardware. Only offline profile gates exist.
 - **ARM64 guests** are refused. This is the current guest-architecture wall. PE32 is still experimental, and no 32-bit title has a console completion artifact yet.
 - **Xbox GDK / GameOS packages** are console packages, not Win32 desktop games, and are flagged as unsupported.
@@ -190,19 +190,49 @@ These follow the honesty contract in \`docs/known-issues.md\`: nothing is listed
 
 ---
 
-## Changes Added After This Draft (placeholder)
+## Hardening, Bink 2, Sanitizer & Gate Improvements Merged for Release
 
-<!-- SWARM-LATE-COMMITS-BEGIN -->
-> **Placeholder for the final release step.** These notes were written against \`8bf981a\`. If commits from the other swarm workstreams (audio, Bink 2, D3D12, host UI, PE32, VFS/ISO, Vulkan/GL, release package audit) land on the release branch before \`v0.2.54.0\` is tagged, list each one here with its SHA, a one-line summary, and the section above it belongs to. Then update the commit count in the status line and the appendix.
+All remaining hardening, Bink 2, sanitizer, and test-gate workstreams landed on `master` prior to tagging `v0.2.54.0`:
 
-| Commit | Summary | Section |
+| Commit | Area | Summary of Improvements & Fixes |
 |---|---|---|
-| _none recorded yet_ | | |
-<!-- SWARM-LATE-COMMITS-END -->
+| `4805052` | Sanitizer / UB | Fixed UB caught by ASan/UBSan in guest audio (`IXAudio2::CreateSourceVoice` slot-5 pointer signature), DirectInput `DIPROP_RANGE` 64-bit remap, `GetPrivateProfileStringW` empty-vector `memcpy` guard, and unaligned UTF-16 reads in shell PIDLs, `bridge_thread`, and `test_reg`. |
+| `014e54a` | Mono Bridges | Linked `bridge_membudget` into `libfmod-real.so` and shimmed its host services so FMOD Studio decoded-PCM cache pressure eviction links cleanly under Mono. |
+| `4fcfce5` | Sanitize Gate | Relinked the `/FIXED` guest outside the ASan shadow (`0x200000000000`), enabled the full `0x3fff` audio mask in `test_stage5`, and pinned `LP_NUM_THREADS=1` in `test_d3d` for deterministic optical flow. |
+| `60070a1` | Bink 2 | Implemented `bink2w64.dll!BinkGetFrameBuffersInfo` (216-byte x64 `BINKFRAMEBUFFERS`, 4:2:0 Y/cR/cB + `BINKALPHA`, registered-set re-query) and `BinkGetRealtime` (56-byte `BINKREALTIME`, fixing the old stub's 8-byte OOB write). Both classified `TRT_IMPL_REAL`; added 38-check `tests/test_bink_gap.cpp`. |
+| `9463172` | D3D12 | 12 bridge hardening fixes: live command-list registry in `ExecuteCommandLists`, real 9-slot `ID3D12QueryHeap` (`GetDesc` + QI), `ID3D12Heap` QI, `Map(NULL)` `E_INVALIDARG`, `ResourceBarrier` validation, live-fence registry for Queue `Signal`/`Wait`, blocking `SetEventOnCompletion(val, NULL)`, overlapping `CopyDescriptors`/`CopyDescriptorsSimple` memmove semantics, `CheckFeatureSupport(FEATURE_LEVELS)` buffer-size guard, `GetCopyableFootprints` mip >= 32 shift guard, root-signature deserializer DXBC chunk-table bounds check, and `MIRROR_ONCE` static sampler support. Added 40-check `tests/test_d3d12_harden.cpp`. |
+| `55139ab` | Audio / Codecs | Hardened FMOD/ACM/codec bridges: integer slot-alignment handle validation in `bridge_fmod`, 64-bit WAV chunk bounds, >8-channel rejection, 20M-frame Ogg cap, frame-interleaved multichannel IMA ADPCM decoding in `acm_codec`, float NaN-to-silence clamping, zero-channel/rate rejection, 64-bit saturating stream-size math, and `INT_MAX` Ogg buffer guard. |
+| `8a84892` | VFS / ISO / UDF | Overflow-safe `rd_sector`; ISO9660 record bounds, cycle & depth-64 cap, Rock Ridge `NM` support; UDF `short_ad`/`long_ad`/embedded ICB handling with partition-relative block math and FID bounds; path-traversal protection in `trt_iso_extract_dir`; UTF-8 BOM & long-line CUE parsing; and `trt_vfs_resolve_case_insensitive` path handling fixes. |
+| `d8157b6` | PE32 / x86 | Hardened `x86_32.cpp` (ModRM/LEAVE/moffs fault reporting, ADD/INC/DEC/8-bit flags, 32-bit `TEST 0x85`, all 16 `Jcc` conditions, `MOVSX`/`MOVZX` width masking, `DIV`/`IDIV` `#DE` + signed `IMUL`, `ADC`/`SBB`, flag ops, `CBW`/`CWDE`/`CWD`/`CDQ`, `REP` string ops), `x86_exec.cpp` (8-bit `DIV`/`IDIV` `AH` remainder, `#DE` SEH/stop, `66`-prefixed word string ops, safe 8-bit shifts), and `x86_image.cpp` (explicit stop/naming on missing imports and unreadable return addresses). |
+| `1fcbfee` | Host UI / Launcher | Saturating INI/env integer parser (replaces `atoi`), newline-injection filter on env overrides, 1 MiB `settings.ini` cap, overflow-safe `crash_report` index parsing, single-path-component validation and saturating size on `update_check` assets, and `TIRAMISU_UWP_HOST` guard on `webxfer` helpers. |
+| `641f42a` | OpenGL / D3DX9 / GDI / GDI+ | OpenGL PBO offset/remaining-bytes checks (`GL_INVALID_OPERATION`), overflow-safe buffer range checks, `GL_OUT_OF_MEMORY` on `glBufferData` OOM, NULL array checks on draw calls, negative unpack skip clamp; D3DX9 1024-element `D3DXFVFFromDeclarator` cap and OOM cleanup; GDI `INT_MIN` bitmap height and saturating viewport translation; GDI+ NaN/Inf `f2i`, NULL pointer checks, and narrow-stride rejection. |
+| `93f8b64` | Docs | Initial `v0.2.54.0` release notes and change map. |
+| `cfc241f` | Test Gates | Wired `test_bink_gap` and `test_d3d12_harden` into `tools/build-test.sh` and `tools/sanitize-gate.sh`. |
+| `a56f0e5` | D3D12 Tests | Fixed 2-subresource stack array sizing in `tests/test_d3d12_harden.cpp` caught by ASan. |
 
 ---
 
-## Appendix: Commits Since v0.2.52.0 (65, oldest first)
+## Verified Offline Test Gate Results
+
+All three offline verification gates passed cleanly on the release commit prior to packaging:
+
+- **Full build & test gate (`tools/build-test.sh`)**: **PASS** (`BT_RC=0`, zero failures, including `test_bink_gap` and `test_d3d12_harden`).
+- **ASan + UBSan sanitizer gate (`tools/sanitize-gate.sh`)**: **80 / 80 suites sanitizer-clean** (`SANITIZE-GATE: ALL CLEAN`, `SAN_RC=0`).
+- **Title matrix check (`python3 tools/title-matrix.py --check`)**: **PASS** (`5 rows, all evidence present`, `TM_RC=0`).
+
+---
+
+## Upgrading & Sideloading Notes (Certificates)
+
+`v0.2.54.0` is signed with freshly generated self-signed certificates:
+- **Standard build**: install `Tiramisu.msix` and trust `dev.cer`.
+- **KBM / hardware-mouse experiment**: install `Tiramisu-EdgeSpoof.msix` and trust `edge-dev.cer`.
+
+If you are upgrading from `v0.2.52.0` on Xbox Dev Mode, trust the newly included `.cer` file first (or uninstall the prior `v0.2.52.0` package if Device Portal reports a publisher/certificate mismatch) before sideloading `v0.2.54.0`.
+
+---
+
+## Appendix: Commits Since v0.2.52.0 (78 code/doc commits + final docs commit, oldest first)
 
 \`\`\`
 d5ff14b repair run86: bridge os-fallback APIs (Barro 22 / PokeBrawl telemetry)
@@ -270,4 +300,17 @@ c85b308 docs: add updated 0.2.54.0 release change map and draft release notes
 2c598c9 settings: restore auto_launch field, INI parsing, and startup queue lost in brown-merge
 281b5cc test_d3d: run live TFX pacing checks at SCHED_FIFO to exclude host scheduler jitter
 8bf981a mono-bridges: skip internal FMOD Studio PCM-cache helpers in door generation
+4805052 sanitizer: fix UB caught by the ASan/UBSan gate in guest audio, dinput, profile strings, shell PIDLs, UTF-16 conversion
+014e54a mono-bridges: link bridge_membudget into libfmod-real.so and shim its host services
+4fcfce5 sanitize-gate: fixed-base guest outside the ASan shadow, full stage5 audio mask, single-thread Lavapipe for test_d3d
+60070a1 bink2: implement BinkGetFrameBuffersInfo and BinkGetRealtime against the SDK structs
+9463172 d3d12: harden bridge against crash and bounds edge cases
+55139ab audio: harden FMOD/ACM/codec bridges against malformed input
+8a84892 vfs/iso: harden ISO9660/UDF/cue parsing and case-insensitive path resolution
+d8157b6 pe32/x86: harden interpreter bounds, flags, divides, string ops, and missing-import stops
+1fcbfee host-ui: harden settings, crash reports, update assets, and webxfer build
+641f42a bridges: harden OpenGL, D3DX9, GDI and GDI+ against malformed guest input
+93f8b64 docs: v0.2.54.0 release notes with opening note, verified change list, and late-commit placeholder
+cfc241f tests: wire test_bink_gap and test_d3d12_harden into build-test and sanitize-gate
+a56f0e5 test_d3d12_harden: pass 2-element arrays for 2-subresource GetCopyableFootprints1 call
 \`\`\`
