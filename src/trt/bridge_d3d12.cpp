@@ -8,6 +8,7 @@
 #include "thunk.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <stdint.h>
 #include <stdio.h>
@@ -151,6 +152,7 @@ std::unordered_set<void*> g_live_resources;
 std::unordered_set<void*> g_live_rootsigs;
 std::unordered_set<void*> g_live_psos;
 std::unordered_set<void*> g_live_cmdlists;
+std::unordered_set<void*> g_live_fences;
 std::unordered_map<u64, d3d12_simple_child*> g_pso_cache;
 
 // log-once gate for recording-level success lines / soft warnings (the
@@ -700,9 +702,11 @@ int rs_parse_desc(const void* body, u32 version, rs_desc* out, char* err, size_t
   for (u32 i = 0; i < ns; ++i) {
     const u8* s = out->samplers.data() + (size_t)i * k_rssampler_size;
     const u32 au = rs_get32(s, 4), av = rs_get32(s, 8), aw = rs_get32(s, 12);
-    if (au < 1 || au > 4 || av < 1 || av > 4 || aw < 1 || aw > 4) {
+    // 5 = D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE is valid (CreateSampler
+    // already accepts 1..5).
+    if (au < 1 || au > 5 || av < 1 || av > 5 || aw < 1 || aw > 5) {
       snprintf(err, err_sz,
-               "static sampler %u has an invalid AddressU/V/W (%u/%u/%u; valid 1..4)", i, au, av,
+               "static sampler %u has an invalid AddressU/V/W (%u/%u/%u; valid 1..5)", i, au, av,
                aw);
       return k_e_invalidarg;
     }
@@ -811,6 +815,14 @@ int rs_read_container(const void* blob, u64 size, rs_desc* out, char* err, size_
   }
   if (nchunks > 16) {
     snprintf(err, err_sz, "DXBC chunk count %u is implausible", nchunks);
+    return k_e_invalidarg;
+  }
+  // The chunk-offset table sits at byte 32; it must fit inside the declared
+  // container or reading it runs past the blob.
+  if ((u64)32 + (u64)nchunks * 4 > total) {
+    snprintf(err, err_sz,
+             "DXBC chunk offset table (%u chunks) overruns the %u-byte container",
+             nchunks, total);
     return k_e_invalidarg;
   }
   const u8* rts0 = nullptr;
@@ -1168,9 +1180,23 @@ struct d3d12_fence : com_base {
   std::atomic<u64> completed{0};
   u32 flags = 0;  // D3D12_FENCE_FLAGS from CreateFence (Fence1::GetCreationFlags)
   std::vector<fence_waiter> waiters;
+  // SetEventOnCompletion(value, NULL) blocks the caller until the value is
+  // reached (documented D3D12 behaviour); fence_notify wakes these waiters.
+  std::condition_variable cv;
 };
 
-void fence_destroy(com_base* b) { delete (d3d12_fence*)b; }
+void fence_destroy(com_base* b) {
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    g_live_fences.erase(b);
+  }
+  delete (d3d12_fence*)b;
+}
+static bool is_live_fence(const void* p) {
+  if (!p) return false;
+  std::lock_guard<std::mutex> lk(g_live_mu);
+  return g_live_fences.count(const_cast<void*>(p)) != 0;
+}
 
 void fence_notify(d3d12_fence* f, u64 value) {
   std::vector<u64> ready;
@@ -1189,6 +1215,7 @@ void fence_notify(d3d12_fence* f, u64 value) {
       }
     }
   }
+  f->cv.notify_all();
   for (u64 ev : ready) trt_SetEvent(ev);
 }
 
@@ -1199,6 +1226,13 @@ u64 TRT_GUEST_ABI fence_completed(void* self) {
 int TRT_GUEST_ABI fence_set_event(void* self, u64 value, void* hEvent) {
   auto* f = (d3d12_fence*)self;
   const u64 ev = (u64)(uintptr_t)hEvent;
+  if (!ev) {
+    // NULL event: block until the fence reaches `value` instead of returning
+    // S_OK immediately (which let games reuse resources still in flight).
+    std::unique_lock<std::mutex> lk(f->mu);
+    f->cv.wait(lk, [f, value] { return f->completed.load() >= value; });
+    return k_s_ok;
+  }
   if (f->completed.load() >= value) {
     if (ev) trt_SetEvent(ev);
     return k_s_ok;
@@ -1372,6 +1406,10 @@ size_t estimate_res_bytes(const d3d12_resource_desc_t& d) {
 int TRT_GUEST_ABI res_map(void* self, u32 subres, const void* read_range, void** ppData) {
   (void)subres; (void)read_range;
   auto* r = (d3d12_resource*)self;
+  if (!ppData) {
+    view_fail("ID3D12Resource::Map", "ppData is null");
+    return k_e_invalidarg;
+  }
   if (r->backing.empty()) {
     const size_t sz = estimate_res_bytes(r->desc);
     r->backing.resize(sz ? sz : 256);
@@ -1629,6 +1667,10 @@ struct d3d12_simple_child : com_base {
   u64 ps_size = 0;
   void* cs_blob = nullptr;
   u64 cs_size = 0;
+  // ID3D12QueryHeap desc (only meaningful for query heaps).
+  u32 qh_type = 0;
+  u32 qh_count = 0;
+  u32 qh_node_mask = 0;
 };
 
 void simple_child_destroy(com_base* b) {
@@ -1709,8 +1751,18 @@ int TRT_GUEST_ABI queryheap_qi(void* self, const void* riid, void** ppv) {
   return d3d12_qi_chain(self, riid, ppv, chain, "ID3D12QueryHeap");
 }
 
+// ID3D12Heap QI: the heap used to share the QueryHeap QI chain, so QI for
+// IID_ID3D12Heap failed and QI for IID_ID3D12QueryHeap succeeded on a heap.
+int TRT_GUEST_ABI d3d12heap_qi(void* self, const void* riid, void** ppv) {
+  static const qi_iid k_heap = TIRAMISU_IID(ID3D12Heap,
+      0x6b3b2502u, 0x6e51, 0x45b3, 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3);
+  static const qi_iid* const chain[] = {
+      &k_iid_object, &k_iid_device_child, &k_iid_pageable, &k_heap, nullptr};
+  return d3d12_qi_chain(self, riid, ppv, chain, "ID3D12Heap");
+}
+
 const void* g_heap_vtbl[9] = {
-    (const void*)&queryheap_qi, (const void*)&base_addref, (const void*)&base_release,
+    (const void*)&d3d12heap_qi, (const void*)&base_addref, (const void*)&base_release,
     (const void*)&child_get_priv, (const void*)&child_set_priv,
     (const void*)&child_set_priv_iface, (const void*)&child_set_name,
     (const void*)&child_get_device, (const void*)&heap_get_desc,
@@ -1903,7 +1955,72 @@ void TRT_GUEST_ABI cmd_draw_idx(void* self, u32 count, u32 insts, u32 start_idx,
   trt_core_log(line);
 }
 void TRT_GUEST_ABI cmd_dispatch(void* self, u32, u32, u32) { ++((d3d12_cmd_list*)self)->dispatches; }
-void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void*) { ((d3d12_cmd_list*)self)->barriers += n; }
+// D3D12_RESOURCE_BARRIER (32 bytes): Type@0, Flags@4, union@8.
+//   TRANSITION: pResource@8, Subresource@16, StateBefore@20, StateAfter@24
+//   ALIASING:   pResourceBefore@8, pResourceAfter@16
+//   UAV:        pResource@8 (NULL = all UAV accesses)
+struct d3d12_barrier_t {
+  u32 type;
+  u32 flags;
+  void* p0;
+  void* p1;
+  u32 s0;
+  u32 s1;
+};
+static_assert(sizeof(d3d12_barrier_t) == 32, "D3D12_RESOURCE_BARRIER is 32 bytes");
+
+void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void* barriers) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (n == 0) return;
+  if (!barriers) {
+    view_fail("cl ResourceBarrier", "NumBarriers > 0 but pBarriers is null");
+    return;
+  }
+  const d3d12_barrier_t* b = (const d3d12_barrier_t*)barriers;
+  for (u32 i = 0; i < n; ++i) {
+    char reason[160];
+    if (b[i].type > 2) {
+      snprintf(reason, sizeof(reason),
+               "pBarriers[%u].Type %u outside 0..2 (TRANSITION/ALIASING/UAV)",
+               i, b[i].type);
+      view_fail("cl ResourceBarrier", reason);
+      return;
+    }
+    if (b[i].flags & ~3u) {
+      snprintf(reason, sizeof(reason),
+               "pBarriers[%u].Flags 0x%x has bits outside BEGIN_ONLY|END_ONLY",
+               i, b[i].flags);
+      view_fail("cl ResourceBarrier", reason);
+      return;
+    }
+    const void* need[2] = {nullptr, nullptr};
+    u32 nneed = 0;
+    if (b[i].type == 0) {  // TRANSITION requires a resource
+      if (!b[i].p0) {
+        snprintf(reason, sizeof(reason),
+                 "pBarriers[%u] TRANSITION has a null pResource", i);
+        view_fail("cl ResourceBarrier", reason);
+        return;
+      }
+      need[nneed++] = b[i].p0;
+    } else if (b[i].type == 1) {  // ALIASING: either side may be null
+      if (b[i].p0) need[nneed++] = b[i].p0;
+      if (b[i].p1) need[nneed++] = b[i].p1;
+    } else {  // UAV: null means all
+      if (b[i].p0) need[nneed++] = b[i].p0;
+    }
+    for (u32 k = 0; k < nneed; ++k) {
+      if (!is_live_resource(need[k])) {
+        snprintf(reason, sizeof(reason),
+                 "pBarriers[%u] resource 0x%llx was not created by this device",
+                 i, (unsigned long long)(uintptr_t)need[k]);
+        view_fail("cl ResourceBarrier", reason);
+        return;
+      }
+    }
+  }
+  cl->barriers += n;
+}
 void TRT_GUEST_ABI cmd_clear_rtv(void* self, u64, const void*, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
 void TRT_GUEST_ABI cmd_clear_dsv(void* self, u64, u32, float, u8, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
 void TRT_GUEST_ABI cmd_ia_set_topo(void* self, u32 topo) {
@@ -2536,6 +2653,18 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
     constexpr size_t k_max_queue_history = 4096;
     for (u32 i = 0; i < count; ++i) {
       if (!lists[i]) continue;
+      // Only dereference pointers this bridge created as command lists: a
+      // null, stale, or foreign entry used to be cast to d3d12_cmd_list and
+      // read (crash). Skip it VISIBLY instead.
+      if (!is_live_cmdlist(lists[i])) {
+        char bad[160];
+        snprintf(bad, sizeof(bad),
+                 "d3d12: queue ExecuteCommandLists ppCommandLists[%u] = 0x%llx "
+                 "is not a live bridge command list - skipped",
+                 i, (unsigned long long)(uintptr_t)lists[i]);
+        trt_core_log(bad);
+        continue;
+      }
       if (q->recorded_lists.size() >= k_max_queue_history) {
         q->recorded_lists.erase(q->recorded_lists.begin());
       }
@@ -2581,12 +2710,20 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
 
 int TRT_GUEST_ABI queue_signal(void*, void* fence, u64 value) {
   if (!fence) return k_e_invalidarg;
+  if (!is_live_fence(fence)) {
+    view_fail("ID3D12CommandQueue::Signal", "pFence is not a live bridge fence");
+    return k_e_invalidarg;
+  }
   fence_notify((d3d12_fence*)fence, value);
   return k_s_ok;
 }
 
 int TRT_GUEST_ABI queue_wait(void*, void* fence, u64 value) {
   if (!fence) return k_e_invalidarg;
+  if (!is_live_fence(fence)) {
+    view_fail("ID3D12CommandQueue::Wait", "pFence is not a live bridge fence");
+    return k_e_invalidarg;
+  }
   (void)value;
   return k_s_ok;
 }
@@ -3165,7 +3302,12 @@ int TRT_GUEST_ABI dev_check_feature(void* self, u32 feature, void* data, u32 sz)
     ((u32*)data)[2] = 3;  // ResourceBindingTier = TIER_3
     return k_s_ok;
   }
-  if (feature == 2 && sz >= 8) {
+  if (feature == 2 && sz >= 8 && sz < 24) {
+    // D3D12_FEATURE_DATA_FEATURE_LEVELS is 24 bytes; MaxSupportedFeatureLevel
+    // sits at offset 16, so a smaller buffer would be written past its end.
+    return k_e_invalidarg;
+  }
+  if (feature == 2 && sz >= 24) {
     // D3D12_FEATURE_FEATURE_LEVELS
     struct fl_data { u32 num; const u32* list; u32 max_fl; };
     auto* fl = (fl_data*)data;
@@ -3770,8 +3912,15 @@ void TRT_GUEST_ABI dev_copy_descriptors(void* self, u32 num_dst,
     trt_core_log(line);
     return;
   }
+  // Snapshot the sources first: overlapping copies within one heap (e.g.
+  // shifting a range up by one slot) must behave like memmove, not memcpy.
+  std::vector<d3d12_view_record> snapshot;
+  snapshot.reserve(src.size());
+  for (size_t i = 0; i < src.size(); ++i) {
+    snapshot.push_back(src[i].first->records[src[i].second]);
+  }
   for (size_t i = 0; i < dst.size(); ++i) {
-    dst[i].first->records[dst[i].second] = src[i].first->records[src[i].second];
+    dst[i].first->records[dst[i].second] = snapshot[i];
   }
   char line[160];
   snprintf(line, sizeof(line),
@@ -3813,8 +3962,12 @@ void TRT_GUEST_ABI dev_copy_descriptors_simple(void* self, u32 num, u64 dst,
     trt_core_log(line);
     return;
   }
+  // Overlap-safe (memmove semantics) for ranges inside the same heap.
+  std::vector<d3d12_view_record> snapshot(
+      src_heap->records.begin() + src_idx,
+      src_heap->records.begin() + src_idx + num);
   for (u32 i = 0; i < num; ++i) {
-    dst_heap->records[dst_idx + i] = src_heap->records[src_idx + i];
+    dst_heap->records[dst_idx + i] = snapshot[i];
   }
   char line[160];
   snprintf(line, sizeof(line),
@@ -3970,6 +4123,10 @@ int TRT_GUEST_ABI dev_create_fence(void* self, u64 init_val, u32 flags,
   f->destroy_fn = &fence_destroy;
   f->completed.store(init_val);
   f->flags = flags;
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    g_live_fences.insert(f);
+  }
   *out_fence = f;
   return k_s_ok;
 }
@@ -3989,8 +4146,10 @@ void TRT_GUEST_ABI dev_footprints(void*, const d3d12_resource_desc_t* desc,
   u64 off = base_off;
   for (u32 i = 0; i < num_sub; ++i) {
     const u32 mip = first_sub + i;
-    const u32 mw = (w >> mip) ? (w >> mip) : 1u;
-    const u32 mh = (desc && desc->dimension == 1) ? 1u : ((h >> mip) ? (h >> mip) : 1u);
+    // Shifting a 32-bit value by >= 32 is undefined; a mip past 31 is 1x1.
+    const u32 mw = (mip < 32 && (w >> mip)) ? (w >> mip) : 1u;
+    const u32 mh = (desc && desc->dimension == 1) ? 1u
+                   : ((mip < 32 && (h >> mip)) ? (h >> mip) : 1u);
     const u32 mrb = mw * bpp;
     const u32 mpitch = (mrb + 255u) & ~255u;
     if (layouts) {
@@ -4007,6 +4166,55 @@ void TRT_GUEST_ABI dev_footprints(void*, const d3d12_resource_desc_t* desc,
     off = (off + 511ULL) & ~511ULL;
   }
   if (total_bytes) *total_bytes = off ? (off - base_off) : (u64)pitch * h;
+}
+
+// ID3D12QueryHeap: slot 8 is GetDesc (returns D3D12_QUERY_HEAP_DESC, 12
+// bytes). CreateQueryHeap used to hand out the 8-slot RootSignature shape, so
+// GetDesc called off the end of the vtbl (crash) and QI answered the
+// RootSignature/CommandSignature IIDs.
+struct d3d12_query_heap_desc_t {
+  u32 type;
+  u32 count;
+  u32 node_mask;
+};
+static_assert(sizeof(d3d12_query_heap_desc_t) == 12, "query heap desc 12");
+
+d3d12_query_heap_desc_t* TRT_GUEST_ABI queryheap_get_desc(
+    void* self, d3d12_query_heap_desc_t* ret) {
+  if (ret) {
+    const auto* o = (const d3d12_simple_child*)self;
+    ret->type = o->qh_type;
+    ret->count = o->qh_count;
+    ret->node_mask = o->qh_node_mask;
+  }
+  return ret;
+}
+
+const void* g_queryheap_vtbl[9] = {
+    (const void*)&queryheap_qi, (const void*)&base_addref, (const void*)&base_release,
+    (const void*)&child_get_priv, (const void*)&child_set_priv,
+    (const void*)&child_set_priv_iface, (const void*)&child_set_name,
+    (const void*)&child_get_device, (const void*)&queryheap_get_desc,
+};
+
+int TRT_GUEST_ABI dev_create_query_heap(void* self,
+                                        const d3d12_query_heap_desc_t* desc,
+                                        const void*, void** out) {
+  if (!out) return k_e_invalidarg;
+  *out = nullptr;
+  if (!desc) {
+    view_fail("CreateQueryHeap", "pDesc is null");
+    return k_e_invalidarg;
+  }
+  auto* o = new d3d12_simple_child();
+  o->vtbl = g_queryheap_vtbl;
+  o->device = (d3d12_device*)self;
+  o->destroy_fn = &simple_child_destroy;
+  o->qh_type = desc->type;
+  o->qh_count = desc->count;
+  o->qh_node_mask = desc->node_mask;
+  *out = o;
+  return k_s_ok;
 }
 
 int TRT_GUEST_ABI dev_create_simple8(void* self, const void*, const void*, void** out) {
@@ -4169,7 +4377,7 @@ const void* g_device_vtbl[76] = {
     (const void*)&dev_create_fence,     // 36 CreateFence
     (const void*)&dev_removed_reason,   // 37 GetDeviceRemovedReason
     (const void*)&dev_footprints,       // 38 GetCopyableFootprints
-    (const void*)&dev_create_simple8,   // 39 CreateQueryHeap
+    (const void*)&dev_create_query_heap,// 39 CreateQueryHeap
     (const void*)&dev_ok,               // 40 SetStablePowerState
     (const void*)&dev_create_cmdsig,    // 41 CreateCommandSignature
     (const void*)&dev_view_noop,        // 42 GetResourceTiling

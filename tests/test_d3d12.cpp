@@ -42,13 +42,6 @@ struct raw_guid {
 };
 static_assert(sizeof(raw_guid) == 16, "GUID must be 16 bytes");
 
-bool guid_is(const void* g, u32 d1, u16 d2, u16 d3,
-             u8 b0, u8 b1, u8 b2, u8 b3, u8 b4, u8 b5, u8 b6, u8 b7) {
-  const raw_guid* r = (const raw_guid*)g;
-  return r->d1 == d1 && r->d2 == d2 && r->d3 == d3 && r->d4[0] == b0 &&
-         r->d4[1] == b1 && r->d4[2] == b2 && r->d4[3] == b3 &&
-         r->d4[4] == b4 && r->d4[5] == b5 && r->d4[6] == b6 && r->d4[7] == b7;
-}
 
 // ID3D12CommandQueue IIDs, written in the bridge's guid_eq byte order.
 bool make_iid(raw_guid* g, u32 d1, u16 d2, u16 d3,
@@ -167,8 +160,6 @@ int main() {
   // already having passed; here assert slots 0-7 are the IUnknown/Object/Pageable
   // prefix by calling GetDevice through slot 7.)
   void* dev_back = nullptr;
-  const int gdhr = ((qi_fn)0, 0);  // silence unused-warning shape
-  (void)gdhr;
   using gd_fn = int (TRT_GUEST_ABI*)(void*, const void*, void**);
   CHECK(((gd_fn)qvt[7])(q, nullptr, &dev_back) == 0 && dev_back == dev,
         "GetDevice via slot 7 returns the creating device");
