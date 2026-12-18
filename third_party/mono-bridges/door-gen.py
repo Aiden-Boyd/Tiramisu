@@ -52,7 +52,10 @@ ALIASES = {
 # Engine functions with no door (introspection, or hand-written in the door).
 SKIP_ENGINE = {'total_event_count', 'total_sample_count',
                'total_pcm_bytes_submitted', 'bank_sample_count',
-               'global_event_count'}
+               'global_event_count',
+               # Internal PCM-cache helpers (memory-budget eviction, tests),
+               # not FMOD exports, so they get no generated door wrapper.
+               'trim_pcm_cache', 'register_pressure_cb', 'test_seed_pcm'}
 # FMOD names hand-written in mono_fmod_door.cpp (not generated).
 SKIP_FMOD = {'FMOD_Studio_ParseID',
              'FMOD_Studio_EventInstance_SetParameterValuesByIndices'}
