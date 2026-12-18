@@ -24,6 +24,7 @@
 #include "trt.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -414,10 +415,61 @@ int TRT_GUEST_ABI bink_BinkGetAudioInfo(void* bnk, void* info) {
   return 0;
 }
 
-unsigned TRT_GUEST_ABI bink_BinkGetRealtime(void* bnk, void* rt) {
-  (void)bnk;
-  if (rt) memset(rt, 0, 64);
-  return 0;
+// BINKREALTIME as the Bink / Bink 2 SDK declares it: fourteen U32s, 56 bytes.
+// (The previous stub cleared 64 bytes, which wrote 8 bytes past the caller's
+// struct.)
+struct BinkRealtime {
+  unsigned int FrameNum;                  // current frame number (1 based)
+  unsigned int FrameRate;                 // frame rate numerator
+  unsigned int FrameRateDiv;              // frame rate divisor
+  unsigned int Frames;                    // frames in this sample period
+  unsigned int FramesTime;                // time in ms for these frames
+  unsigned int FramesVideoDecompTime;     // time decompressing video
+  unsigned int FramesAudioDecompTime;     // time decompressing audio
+  unsigned int FramesReadTime;            // time reading
+  unsigned int FramesIdleReadTime;        // time reading while idle
+  unsigned int FramesThreadReadTime;      // time reading in background
+  unsigned int FramesBlitTime;            // time blitting
+  unsigned int ReadBufferSize;            // size of the read buffer
+  unsigned int ReadBufferUsed;            // amount of the read buffer in use
+  unsigned int FramesDataRate;            // data rate for these frames
+};
+static_assert(sizeof(BinkRealtime) == 56, "BINKREALTIME is 14 U32s");
+
+// void BinkGetRealtime(HBINK bink, BINKREALTIME* run, U32 frames): fills the
+// playback telemetry for a sample period of 'frames' frames (0 = the whole
+// movie, as Bink does). Everything the bridge can know is answered from the
+// handle: the current frame, the header's raw fps pair, the nominal duration
+// of the sample at that rate, the IO buffer size the title configured and the
+// movie's average byte rate (file size over its duration). The decode, read
+// and blit timers stay 0: this bridge decodes nothing, so it spent no time
+// there, and inventing timings would be a lie a profiler would act on.
+void TRT_GUEST_ABI bink_BinkGetRealtime(void* bnk, void* rt, unsigned frames) {
+  if (!rt) return;
+  BinkRealtime out = {};
+  if (auto* inst = as_bink(bnk)) {
+    const unsigned int rate = inst->hdr.FrameRate ? inst->hdr.FrameRate : 30u;
+    const unsigned int div = inst->hdr.FrameRateDiv ? inst->hdr.FrameRateDiv : 1u;
+    const unsigned int movie_frames = inst->hdr.Frames ? inst->hdr.Frames : 1u;
+    unsigned int sample = frames ? frames : movie_frames;
+    if (sample > movie_frames) sample = movie_frames;
+    out.FrameNum = inst->hdr.FrameNum;
+    out.FrameRate = inst->hdr.FrameRate;
+    out.FrameRateDiv = inst->hdr.FrameRateDiv;
+    out.Frames = sample;
+    const unsigned long long ms =
+        static_cast<unsigned long long>(sample) * 1000ull * div / rate;
+    out.FramesTime = ms > 0xFFFFFFFFull ? 0xFFFFFFFFu
+                                        : static_cast<unsigned int>(ms);
+    out.ReadBufferSize = inst->io_size ? inst->io_size : g_bink_io_size;
+    if (inst->file_size) {
+      const unsigned long long bps = inst->file_size * rate /
+                                     (static_cast<unsigned long long>(movie_frames) * div);
+      out.FramesDataRate = bps > 0xFFFFFFFFull ? 0xFFFFFFFFu
+                                               : static_cast<unsigned int>(bps);
+    }
+  }
+  memcpy(rt, &out, sizeof(out));
 }
 
 int TRT_GUEST_ABI bink_BinkGoto(void* bnk, unsigned frame, int flags) {
@@ -537,10 +589,81 @@ int TRT_GUEST_ABI bink_BinkDoFrameAsyncWait(void* bnk, unsigned int max_wait) {
   if (auto* inst = as_bink(bnk)) inst->async_frame_pending = 0;
   return 0;
 }
-int TRT_GUEST_ABI bink_BinkGetFrameBuffersInfo(void* bnk, void* fb_set) {
-  (void)bnk;
-  if (fb_set) memset(fb_set, 0, 128);
-  return 0;
+// BINKFRAMEBUFFERS as the Bink / Bink 2 SDK declares it (x64 layout):
+//   BINKPLANE         { S32 Allocate; void* Buffer; U32 BufferPitch; }  24 bytes
+//   BINKFRAMEPLANESET { YPlane, cRPlane, cBPlane, APlane }              96 bytes
+//   BINKFRAMEBUFFERS  { S32 TotalFrames; U32 YABufferWidth, YABufferHeight,
+//                       cRcBBufferWidth, cRcBBufferHeight; U32 FrameNum;
+//                       BINKFRAMEPLANESET Frames[2]; }                  216 bytes
+// (The previous stub cleared only 128 bytes, so it never even covered the
+// plane sets, let alone described them.)
+struct BinkPlane {
+  int Allocate;
+  void* Buffer;
+  unsigned int BufferPitch;
+};
+struct BinkFramePlaneSet {
+  BinkPlane YPlane;
+  BinkPlane cRPlane;
+  BinkPlane cBPlane;
+  BinkPlane APlane;
+};
+struct BinkFrameBuffers {
+  int TotalFrames;
+  unsigned int YABufferWidth;
+  unsigned int YABufferHeight;
+  unsigned int cRcBBufferWidth;
+  unsigned int cRcBBufferHeight;
+  unsigned int FrameNum;
+  BinkFramePlaneSet Frames[2];
+};
+static_assert(sizeof(BinkPlane) == 24, "BINKPLANE x64 layout");
+static_assert(offsetof(BinkPlane, Buffer) == 8, "BINKPLANE::Buffer offset");
+static_assert(offsetof(BinkPlane, BufferPitch) == 16, "BINKPLANE::BufferPitch offset");
+static_assert(sizeof(BinkFramePlaneSet) == 96, "BINKFRAMEPLANESET x64 layout");
+static_assert(offsetof(BinkFrameBuffers, Frames) == 24, "BINKFRAMEBUFFERS::Frames offset");
+static_assert(sizeof(BinkFrameBuffers) == 216, "BINKFRAMEBUFFERS x64 layout");
+
+constexpr unsigned int k_bink_alpha_flag = 0x00100000u;  // BINKALPHA
+
+// void BinkGetFrameBuffersInfo(HBINK bink, BINKFRAMEBUFFERS* fbset): tells the
+// title how to lay out the plane buffers it will hand back through
+// BinkRegisterFrameBuffers. The luma/alpha planes are the movie's own size,
+// rounded up to the 8x8 block grid Bink codes in; the chroma planes are half
+// of that (4:2:0). Two plane sets (double buffering) are described, the Y, cR
+// and cB planes are marked for the caller to allocate, and the alpha plane
+// only when the title opened the movie with BINKALPHA. Buffer and BufferPitch
+// are left for the caller, which is what real Bink leaves them as.
+// If the title already registered this very set, its Buffer/BufferPitch are
+// kept: re-describing the layout must not forget the planes it allocated.
+void TRT_GUEST_ABI bink_BinkGetFrameBuffersInfo(void* bnk, void* fb_set) {
+  if (!fb_set) return;
+  BinkFrameBuffers out = {};
+  auto* inst = as_bink(bnk);
+  if (!inst) {
+    memcpy(fb_set, &out, sizeof(out));
+    return;
+  }
+  if (inst->registered_buffers == fb_set)
+    memcpy(&out, fb_set, sizeof(out));
+  const unsigned int w = inst->hdr.Width;
+  const unsigned int h = inst->hdr.Height;
+  out.TotalFrames = 2;
+  out.YABufferWidth = (w + 7u) & ~7u;
+  out.YABufferHeight = (h + 7u) & ~7u;
+  out.cRcBBufferWidth = out.YABufferWidth / 2u;
+  out.cRcBBufferHeight = out.YABufferHeight / 2u;
+  if (out.FrameNum >= 2u) out.FrameNum = 0;
+  const int alpha = (inst->hdr.OpenFlags & k_bink_alpha_flag) ? 1 : 0;
+  const int have_geometry = (w && h) ? 1 : 0;
+  for (int i = 0; i < 2; ++i) {
+    BinkFramePlaneSet& f = out.Frames[i];
+    f.YPlane.Allocate = have_geometry;
+    f.cRPlane.Allocate = have_geometry;
+    f.cBPlane.Allocate = have_geometry;
+    f.APlane.Allocate = have_geometry ? alpha : 0;
+  }
+  memcpy(fb_set, &out, sizeof(out));
 }
 // Bink's async decode threads are process-wide. Nothing decodes here, so the
 // thread state is the whole observable contract: a started thread is "running"

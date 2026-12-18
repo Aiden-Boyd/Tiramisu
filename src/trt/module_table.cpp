@@ -581,6 +581,10 @@ const impl_override k_impl_classes[] = {
     {"bink2w64.dll", "BinkWaitStopAsyncThread", TRT_IMPL_REAL},
     {"bink2w64.dll", "BinkDoFrameAsyncMulti", TRT_IMPL_REAL},
     {"bink2w64.dll", "BinkDoFrameAsyncWait", TRT_IMPL_REAL},
+    // BinkGetRealtime / BinkGetFrameBuffersInfo fill the SDK BINKREALTIME (56 B)
+    // and BINKFRAMEBUFFERS (216 B, x64) structs from the parsed header.
+    {"bink2w64.dll", "BinkGetRealtime", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkGetFrameBuffersInfo", TRT_IMPL_REAL},
     {"mss32.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"miles.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"mss64.dll", nullptr, TRT_IMPL_NAMED_SILENT},
