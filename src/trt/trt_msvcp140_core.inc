@@ -1053,6 +1053,23 @@ extern "C" bool trt_msvcp140_ios_base_bad(const trt_msvcp140_env* env, u64 self_
   return (env->read_i32(env->user, self_va + off.ib_state) & kIoBadbit) != 0;
 }
 
+// Wine dlls/msvcp90/ios.c (ios_base_rdstate): returns current iostate flags.
+extern "C" i32 trt_msvcp140_ios_base_rdstate(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return kIoBadbit;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  return env->read_i32(env->user, self_va + off.ib_state);
+}
+
+// Wine dlls/msvcp90/ios.c (basic_streambuf_char_pubsetbuf): default setbuf
+// is a no-op that returns this.
+extern "C" u64 trt_msvcp140_basic_streambuf_pubsetbuf(const trt_msvcp140_env* env,
+                                                      u64 self_va, u64 buf_va, i64 count) {
+  (void)env;
+  (void)buf_va;
+  (void)count;
+  return self_va;
+}
+
 // Wine dlls/msvcp90/ios.c:8394-8398 (basic_istream_char_gcount @ 42c95e676ec8)
 extern "C" i64 trt_msvcp140_basic_istream_gcount(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return 0;
@@ -1993,6 +2010,32 @@ extern "C" u64 trt_msvcp120_basic_ostream_print_ulonglong(const trt_msvcp140_env
       int len = snprintf(tmp, sizeof(tmp), fmt, (unsigned long long)val);
       if (len < 0) len = 0;
       err_state = ostream_emit_padded(env, off, bios_va, sb_va, tmp, len, true);
+    }
+  } else {
+    err_state = kIoBadbit;
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, err_state, false);
+  return self_va;
+}
+
+// Wine dlls/msvcp90/ios.c (basic_ostream_char_print_ptr): formats pointer as
+// uppercase zero-padded hex (matching MSVC's num_put<char>::do_put(const void*)).
+extern "C" u64 trt_msvcp140_basic_ostream_print_ptr(const trt_msvcp140_env* env, u64 self_va,
+                                                    u64 val) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 err_state = kIoGoodbit;
+  if (ostream_sentry_create(env, off, self_va)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      err_state = kIoBadbit;
+    } else {
+      char tmp[32];
+      const int len = snprintf(tmp, sizeof(tmp), "%016llX", (unsigned long long)val);
+      err_state = ostream_emit_padded(env, off, bios_va, sb_va, tmp, len > 0 ? len : 0, true);
     }
   } else {
     err_state = kIoBadbit;

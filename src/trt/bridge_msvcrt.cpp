@@ -3900,6 +3900,57 @@ static void* TRT_GUEST_ABI crt_set_unexpected_handler(void* h) {
 static int TRT_GUEST_ABI crt__purecall(void);
 static void TRT_GUEST_ABI crt__CxxThrowException(void* obj, const void* info);
 
+// Sweep #2 real CRT helpers for msvcr80.dll (Worms Crazy Golf) and msvcr120.dll (POSTAL 2).
+static i32 TRT_GUEST_ABI crt_memmove_s(void* dst, u64 dstsz, const void* src, u64 count) {
+  if (count == 0) return 0;
+  if (!dst || !src) return 22;  // EINVAL
+  if (count > dstsz) return 34; // ERANGE
+  memmove(dst, src, static_cast<size_t>(count));
+  return 0;
+}
+
+static char* TRT_GUEST_ABI crt_asctime(const struct tm* tm_ptr) {
+  static thread_local char buf[32];
+  if (!tm_ptr) return nullptr;
+  static const char* const k_wday[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  static const char* const k_mon[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  const int wd = (tm_ptr->tm_wday >= 0 && tm_ptr->tm_wday < 7) ? tm_ptr->tm_wday : 0;
+  const int mo = (tm_ptr->tm_mon >= 0 && tm_ptr->tm_mon < 12) ? tm_ptr->tm_mon : 0;
+  snprintf(buf, sizeof(buf), "%.3s %.3s%3d %02d:%02d:%02d %d\n",
+           k_wday[wd], k_mon[mo], tm_ptr->tm_mday,
+           tm_ptr->tm_hour, tm_ptr->tm_min, tm_ptr->tm_sec,
+           1900 + tm_ptr->tm_year);
+  return buf;
+}
+
+static constexpr uintptr_t k_crt_ptr_cookie = static_cast<uintptr_t>(0x5A5A3C3C96966969ULL);
+static void* TRT_GUEST_ABI crt__encode_pointer(void* p) {
+  return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p) ^ k_crt_ptr_cookie);
+}
+static void* TRT_GUEST_ABI crt__decode_pointer(void* p) {
+  return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p) ^ k_crt_ptr_cookie);
+}
+static i32 TRT_GUEST_ABI crt__heapchk(void) {
+  return -2;  // _HEAPOK
+}
+static u64 TRT_GUEST_ABI crt__beginthread(void* start, u32 stack_size, void* arg) {
+  return crt__beginthreadex(nullptr, stack_size, start, arg, 0, nullptr);
+}
+static i32 TRT_GUEST_ABI crt__except_handler3(void* rec, void* frame, void* ctx, void* disp) {
+  (void)rec; (void)frame; (void)ctx; (void)disp;
+  return 1;  // ExceptionContinueSearch
+}
+static u16 TRT_GUEST_ABI crt___crtGetShowWindowMode(void) {
+  return 1;  // SW_SHOWNORMAL
+}
+static void* TRT_GUEST_ABI crt__set_se_translator(void* new_fn) {
+  static thread_local void* s_se_translator = nullptr;
+  void* prev = s_se_translator;
+  s_se_translator = new_fn;
+  return prev;
+}
+
 extern "C" int trt_bridge_register_msvcrt(void) {
   trt_set_ucrt_open_osfhandle((void*)&trt_ucrt_open_osfhandle);
   trt_module_register("msvcrt.dll", TRT_ROUTE_BUILTIN, k_msvcrt_fns,
@@ -4051,6 +4102,7 @@ extern "C" int trt_bridge_register_msvcrt(void) {
   trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
                       (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));
   // Wine forwarder pattern: msvcr80.dll forwards to the one msvcrt core.
+  // Sweep #2: cover Worms Crazy Golf (v0.2.54.0 code-19) and general VS2005 CRT imports.
   static const trt_named_fn k_vc80_fns[] = {
     {"__iob_func", (void*)&crt___iob_func},
     {"_fileno", (void*)&crt__fileno},
@@ -4075,6 +4127,60 @@ extern "C" int trt_bridge_register_msvcrt(void) {
     {"_localtime64", (void*)&crt__localtime64},
     {"abs", (void*)&crt_abs},
     {"labs", (void*)&crt_labs},
+    {"fopen", (void*)&crt_fopen},
+    {"fclose", (void*)&crt_fclose},
+    {"fread", (void*)&crt_fread},
+    {"fwrite", (void*)&crt_fwrite},
+    {"fseek", (void*)&crt_fseek},
+    {"ftell", (void*)&crt_ftell},
+    {"qsort", (void*)&crt_qsort},
+    {"bsearch", (void*)&crt_bsearch},
+    {"memmove", (void*)&crt_memmove},
+    {"memmove_s", (void*)&crt_memmove_s},
+    {"abort", (void*)&crt_abort},
+    {"exit", (void*)&crt_exit},
+    {"fmod", (void*)&crt_fmod},
+    {"atan", (void*)&crt_atan},
+    {"acos", (void*)&crt_acos},
+    {"tan", (void*)&crt_tan},
+    {"_itoa", (void*)&crt__itoa},
+    {"_ltoa", (void*)&crt__ltoa},
+    {"_gmtime64", (void*)&crt__gmtime64},
+    {"asctime", (void*)&crt_asctime},
+    {"tolower", (void*)&crt_tolower},
+    {"toupper", (void*)&crt_toupper},
+    {"_stricmp", (void*)&crt__stricmp},
+    {"strtoul", (void*)&crt_strtoul},
+    {"_stat64i32", (void*)&crt__stat64i32},
+    {"_unlock", (void*)&crt_unlock},
+    {"_lock", (void*)&crt_lock},
+    {"_onexit", (void*)&crt__onexit},
+    {"__dllonexit", (void*)&crt___dllonexit},
+    {"strstr", (void*)&crt_strstr},
+    {"_decode_pointer", (void*)&crt__decode_pointer},
+    {"_encode_pointer", (void*)&crt__encode_pointer},
+    {"_amsg_exit", (void*)&crt__amsg_exit},
+    {"_wassert", (void*)&crt__wassert},
+    {"_heapchk", (void*)&crt__heapchk},
+    {"_beginthread", (void*)&crt__beginthread},
+    {"_beginthreadex", (void*)&crt__beginthreadex},
+    {"_except_handler3", (void*)&crt__except_handler3},
+    {"getenv", (void*)&crt_getenv},
+    {"_control87", (void*)&crt__controlfp},
+    {"sscanf", (void*)&crt_sscanf},
+    {"malloc", (void*)&crt_malloc},
+    {"calloc", (void*)&crt_calloc},
+    {"realloc", (void*)&crt_realloc},
+    {"free", (void*)&crt_free},
+    {"memcpy", (void*)&crt_memcpy},
+    {"memset", (void*)&crt_memset},
+    {"strlen", (void*)&crt_strlen},
+    {"strcmp", (void*)&crt_strcmp},
+    {"strcpy", (void*)&crt_strcpy},
+    {"strcat", (void*)&crt_strcat},
+    {"sprintf", (void*)&crt_sprintf},
+    {"?terminate@@YAXXZ", (void*)&crt_vc10_terminate},
+    {"?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void*)&crt__set_se_translator},
   };
   trt_module_register("msvcr80.dll", TRT_ROUTE_BUILTIN, k_vc80_fns,
                       (int)(sizeof(k_vc80_fns) / sizeof(k_vc80_fns[0])));
@@ -4118,6 +4224,9 @@ extern "C" int trt_bridge_register_msvcrt(void) {
     {"?_type_info_dtor_internal_method@type_info@@QEAAXXZ", (void*)&crt__type_info_dtor},
     {"__CppXcptFilter", (void*)&crt___CppXcptFilter},
     {"__dllonexit", (void*)&crt___dllonexit},
+    {"__crtGetShowWindowMode", (void*)&crt___crtGetShowWindowMode},
+    {"_XcptFilter", (void*)&crt__XcptFilter},
+    {"_invoke_watson", (void*)&crt__invoke_watson},
   };
   trt_module_register("msvcr120.dll", TRT_ROUTE_BUILTIN, k_vc12_fns,
                       (int)(sizeof(k_vc12_fns) / sizeof(k_vc12_fns[0])));
@@ -5448,6 +5557,18 @@ static void* TRT_GUEST_ABI msvcp_basic_ios_rdbuf_set(void* self, void* sb) {
 static u8 TRT_GUEST_ABI msvcp_ios_base_bad(void* self) {
   const trt_msvcp140_env env = make_pe64_msvcp_env();
   return trt_msvcp140_ios_base_bad(&env, as_va(self)) ? 1u : 0u;
+}
+static i32 TRT_GUEST_ABI msvcp_ios_base_rdstate(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_ios_base_rdstate(&env, as_va(self));
+}
+static void* TRT_GUEST_ABI msvcp_basic_streambuf_pubsetbuf(void* self, char* buf, i64 count) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_streambuf_pubsetbuf(&env, as_va(self), as_va(buf), count));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_ptr(void* self, const void* val) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_print_ptr(&env, as_va(self), as_va(val)));
 }
 static i64 TRT_GUEST_ABI msvcp_basic_istream_gcount(void* self) {
   const trt_msvcp140_env env = make_pe64_msvcp_env();
@@ -7883,6 +8004,10 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"?_Xout_of_range@std@@YAXPEBD@Z", (void*)&msvcp_xout_of_range},
       // basic_ios<wchar_t>::clear (char-agnostic)
       {"?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", (void*)&msvcp_basic_ios_clear},
+      // Sweep #2: Rigs of Rods (code-11) & ElyPrismLauncher (code-11)
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z", (void*)&msvcp_basic_ostream_print_ptr},
+      {"?rdstate@ios_base@std@@QEBAHXZ", (void*)&msvcp_ios_base_rdstate},
+      {"?pubsetbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAPEAV12@PEAD_J@Z", (void*)&msvcp_basic_streambuf_pubsetbuf},
       // ios_base state accessors
       {"?eof@ios_base@std@@QEBA_NXZ", (void*)&msvcp_ios_base_eof},
       {"?fail@ios_base@std@@QEBA_NXZ", (void*)&msvcp_ios_base_fail},

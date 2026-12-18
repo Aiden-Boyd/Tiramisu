@@ -1166,15 +1166,20 @@ void* TRT_STDCALL trt_VirtualAlloc(void* addr, u64 bytes, u32 type, u32 prot) {
     // reserve-only: no commit, but the VA is consumed — charge the VA
     // ledger (a reservation that never commits still exhausts address
     // space, and the old code charged nothing at all here)
+    const bool low_2gb_hint = addr && (uintptr_t)addr < 0x80000000ULL;
     if (trt_mem_budget_charge_va((u64)sz) != 0) return nullptr;  // 8 set
     void* p = rfn ? rfn(sz, (u64)(uintptr_t)addr)
                   : g_be.alloc(sz, (u64)(uintptr_t)addr);
-    if (!p && addr) {
+    if (p && low_2gb_hint && ((uintptr_t)p + sz > 0x80000000ULL || (uintptr_t)p + sz < (uintptr_t)p)) {
+      if (g_be.release) g_be.release(p, sz);
+      p = nullptr;
+    }
+    if (!p && addr && !low_2gb_hint) {
       p = rfn ? rfn(sz, 0) : g_be.alloc(sz, 0);
     }
     if (!p) {
       trt_mem_budget_discharge_va((u64)sz);
-      set_err_for_current_thread(8);  // NOT_ENOUGH_MEMORY
+      set_err_for_current_thread(low_2gb_hint ? 487u /*ERROR_INVALID_ADDRESS*/ : 8u);
       return nullptr;
     }
     // Keep reserved pages inaccessible on POSIX fallback without exhausting W^X or commit
@@ -1239,16 +1244,25 @@ void* TRT_STDCALL trt_VirtualAlloc(void* addr, u64 bytes, u32 type, u32 prot) {
     trt_mem_budget_discharge_va((u64)sz);
     return nullptr;  // 1455 set
   }
+  const bool low_2gb_hint = addr && (uintptr_t)addr < 0x80000000ULL;
   void* p = g_be.alloc(sz, (u64)(uintptr_t)addr);
-  if (!p && addr) {
-    // hint address unavailable: retry at any free base
+  if (p && low_2gb_hint && ((uintptr_t)p + sz > 0x80000000ULL || (uintptr_t)p + sz < (uintptr_t)p)) {
+    // Backend ignored low-2GB hint (e.g. LuaJIT 32-bit GC heap probe): never
+    // hand back an address >= 2 GB, which breaks LuaJIT's 32-bit GC references.
+    if (g_be.release) g_be.release(p, sz);
+    p = nullptr;
+  }
+  if (!p && addr && !low_2gb_hint) {
+    // High hint address unavailable: retry at any free base.
     p = g_be.alloc(sz, 0);
   }
   if (!p) {
     trt_mem_budget_discharge_commit(sz);
     trt_mem_budget_discharge_va((u64)sz);
-    set_err_for_current_thread(8);  // NOT_ENOUGH_MEMORY
-    trt_core_log("kernel32: VirtualAlloc -> NULL (g_be.alloc failed)");
+    set_err_for_current_thread(low_2gb_hint ? 487u /*ERROR_INVALID_ADDRESS*/ : 8u);
+    trt_core_log(low_2gb_hint
+                     ? "kernel32: VirtualAlloc(low-2GB hint) -> NULL (ERROR_INVALID_ADDRESS)"
+                     : "kernel32: VirtualAlloc -> NULL (g_be.alloc failed)");
     return nullptr;
   }
   char rlog[128];

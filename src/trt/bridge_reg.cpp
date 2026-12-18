@@ -19,7 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
 #include <mutex>
+#include <unordered_set>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -4157,6 +4159,124 @@ int trt_bridge_register_registry(void) {
                       k_advapi32_fns, n_adv);
   trt_module_register("api-ms-win-core-registry-l2-1-0.dll", TRT_ROUTE_BUILTIN,
                       k_advapi32_fns, n_adv);
+
+  // authz.dll (ElyPrismLauncher / Qt QFileInfo NTFS permission checks)
+  static std::mutex g_authz_mu;
+  static std::unordered_set<uintptr_t> g_authz_rms;
+  static std::unordered_set<uintptr_t> g_authz_ctxs;
+  static std::atomic<uintptr_t> g_authz_next{0x41555400ULL};
+
+  static auto authz_init_rm = [](u32 flags, void* cb_access, void* cb_comp,
+                                 void* cb_free, const u16* rm_name,
+                                 void** out_rm) TRT_GUEST_ABI -> i32 {
+    (void)flags; (void)cb_access; (void)cb_comp; (void)cb_free; (void)rm_name;
+    if (!out_rm) { trt_SetLastError(87u); return 0; }
+    const uintptr_t h = g_authz_next.fetch_add(4u);
+    {
+      std::lock_guard<std::mutex> lk(g_authz_mu);
+      g_authz_rms.insert(h);
+    }
+    *out_rm = reinterpret_cast<void*>(h);
+    return 1;
+  };
+  static auto authz_free_rm = [](void* rm) TRT_GUEST_ABI -> i32 {
+    if (!rm) { trt_SetLastError(6u); return 0; }
+    std::lock_guard<std::mutex> lk(g_authz_mu);
+    if (g_authz_rms.erase(reinterpret_cast<uintptr_t>(rm)) == 0) {
+      trt_SetLastError(6u);
+      return 0;
+    }
+    return 1;
+  };
+  static auto authz_init_ctx_sid = [](u32 flags, void* sid, void* rm,
+                                      void* exp_time, u64 luid, void* dyn_args,
+                                      void** out_ctx) TRT_GUEST_ABI -> i32 {
+    (void)flags; (void)sid; (void)exp_time; (void)luid; (void)dyn_args;
+    if (!rm || !out_ctx) { trt_SetLastError(87u); return 0; }
+    {
+      std::lock_guard<std::mutex> lk(g_authz_mu);
+      if (g_authz_rms.find(reinterpret_cast<uintptr_t>(rm)) == g_authz_rms.end()) {
+        trt_SetLastError(6u);
+        return 0;
+      }
+      const uintptr_t h = g_authz_next.fetch_add(4u);
+      g_authz_ctxs.insert(h);
+      *out_ctx = reinterpret_cast<void*>(h);
+    }
+    return 1;
+  };
+  static auto authz_init_ctx_token = [](u32 flags, void* token, void* rm,
+                                        void* exp_time, u64 luid, void* dyn_args,
+                                        void** out_ctx) TRT_GUEST_ABI -> i32 {
+    (void)token;
+    return authz_init_ctx_sid(flags, nullptr, rm, exp_time, luid, dyn_args, out_ctx);
+  };
+  static auto authz_free_ctx = [](void* ctx) TRT_GUEST_ABI -> i32 {
+    if (!ctx) { trt_SetLastError(6u); return 0; }
+    std::lock_guard<std::mutex> lk(g_authz_mu);
+    if (g_authz_ctxs.erase(reinterpret_cast<uintptr_t>(ctx)) == 0) {
+      trt_SetLastError(6u);
+      return 0;
+    }
+    return 1;
+  };
+  struct authz_access_request_t {
+    u32 desired_access;
+    void* principal_self_sid;
+    void* object_type_list;
+    u32 object_type_list_len;
+    void* optional_args;
+  };
+  struct authz_access_reply_t {
+    u32 result_list_len;
+    u32* granted_access_mask;
+    u32* sacl_eval_results;
+    u32* error;
+  };
+  static auto authz_access_check = [](u32 flags, void* ctx,
+                                      const authz_access_request_t* req,
+                                      void* audit, void* sd, void* opt_sd,
+                                      u32 opt_sd_count, authz_access_reply_t* reply,
+                                      void** out_handle) TRT_GUEST_ABI -> i32 {
+    (void)flags; (void)audit; (void)sd; (void)opt_sd; (void)opt_sd_count;
+    if (!ctx || !req || !reply || reply->result_list_len == 0) {
+      trt_SetLastError(87u);
+      return 0;
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_authz_mu);
+      if (g_authz_ctxs.find(reinterpret_cast<uintptr_t>(ctx)) == g_authz_ctxs.end()) {
+        trt_SetLastError(6u);
+        return 0;
+      }
+    }
+    const u32 granted = (req->desired_access == 0x02000000u /*MAXIMUM_ALLOWED*/)
+                            ? 0x001F01FFu /*FILE_ALL_ACCESS*/
+                            : req->desired_access;
+    for (u32 i = 0; i < reply->result_list_len; ++i) {
+      if (reply->granted_access_mask) reply->granted_access_mask[i] = granted;
+      if (reply->sacl_eval_results) reply->sacl_eval_results[i] = 0u;
+      if (reply->error) reply->error[i] = 0u;
+    }
+    if (out_handle) *out_handle = nullptr;
+    return 1;
+  };
+  static i32 (TRT_GUEST_ABI *const k_authz_init_rm)(u32, void*, void*, void*, const u16*, void**) = authz_init_rm;
+  static i32 (TRT_GUEST_ABI *const k_authz_free_rm)(void*) = authz_free_rm;
+  static i32 (TRT_GUEST_ABI *const k_authz_init_ctx_sid)(u32, void*, void*, void*, u64, void*, void**) = authz_init_ctx_sid;
+  static i32 (TRT_GUEST_ABI *const k_authz_init_ctx_token)(u32, void*, void*, void*, u64, void*, void**) = authz_init_ctx_token;
+  static i32 (TRT_GUEST_ABI *const k_authz_free_ctx)(void*) = authz_free_ctx;
+  static i32 (TRT_GUEST_ABI *const k_authz_access_check)(u32, void*, const authz_access_request_t*, void*, void*, void*, u32, authz_access_reply_t*, void**) = authz_access_check;
+  static const trt_named_fn k_authz_fns[] = {
+      {"AuthzInitializeResourceManager", reinterpret_cast<void*>(k_authz_init_rm)},
+      {"AuthzFreeResourceManager", reinterpret_cast<void*>(k_authz_free_rm)},
+      {"AuthzInitializeContextFromSid", reinterpret_cast<void*>(k_authz_init_ctx_sid)},
+      {"AuthzInitializeContextFromToken", reinterpret_cast<void*>(k_authz_init_ctx_token)},
+      {"AuthzFreeContext", reinterpret_cast<void*>(k_authz_free_ctx)},
+      {"AuthzAccessCheck", reinterpret_cast<void*>(k_authz_access_check)},
+  };
+  trt_module_register("authz.dll", TRT_ROUTE_BUILTIN, k_authz_fns,
+                      (int)(sizeof(k_authz_fns) / sizeof(k_authz_fns[0])));
   return 0;
 }
 

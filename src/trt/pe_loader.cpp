@@ -573,7 +573,13 @@ extern "C" void* trt_pe32_crt_intrinsic(const char* module, const char* symbol) 
       trt_pe32_find_msvcrt_exception(symbol))
     return &trt_pe32_intrinsic_marker;
   if (trt_pe32_find_ci(symbol) &&
-      (vc10 || pe32_mod_ieq(module, "msvcr120.dll") || pe32_mod_ieq(module, "msvcr120")))
+      (vc10 ||
+       pe32_mod_ieq(module, "msvcr70.dll") || pe32_mod_ieq(module, "msvcr70") ||
+       pe32_mod_ieq(module, "msvcr71.dll") || pe32_mod_ieq(module, "msvcr71") ||
+       pe32_mod_ieq(module, "msvcr80.dll") || pe32_mod_ieq(module, "msvcr80") ||
+       pe32_mod_ieq(module, "msvcr90.dll") || pe32_mod_ieq(module, "msvcr90") ||
+       pe32_mod_ieq(module, "msvcr110.dll") || pe32_mod_ieq(module, "msvcr110") ||
+       pe32_mod_ieq(module, "msvcr120.dll") || pe32_mod_ieq(module, "msvcr120")))
     return &trt_pe32_intrinsic_marker;
   return nullptr;
 }

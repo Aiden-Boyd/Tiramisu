@@ -1229,6 +1229,7 @@ const mod_default k_defaults[] = {
     {"dinput.dll", TRT_ROUTE_STUB},
     {"gameinput.dll", TRT_ROUTE_STUB},   // GDK input
     {"advapi32.dll", TRT_ROUTE_STUB},    // M4: registry (HKLM/HKCU hive)
+    {"authz.dll", TRT_ROUTE_BUILTIN},    // authorization context / access check (Qt/ElyPrismLauncher)
     {"msacm32.dll", TRT_ROUTE_BUILTIN},  // M6: codec probes (PCM only)
     {"msvfw32.dll", TRT_ROUTE_BUILTIN},  // M6: no AVI codecs (skip logos)
     {"winspool.drv", TRT_ROUTE_BUILTIN}, // M6: no printers

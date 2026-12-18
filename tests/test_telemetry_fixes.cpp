@@ -13128,6 +13128,125 @@ static void test_queued35_patterns() {
   }
 }
 
+
+static void test_sweep2_patterns() {
+  // 1. Balatro / Gravity Circuit (LuaJIT x64): VirtualAlloc with a low-2GB hint
+  //    (< 0x80000000) must NEVER fall back to an address >= 0x80000000.
+  {
+    using VAlloc = void*(TRT_GUEST_ABI*)(void*, u64, u32, u32);
+    using VFree = i32(TRT_GUEST_ABI*)(void*, u64, u32);
+    using GetErr = u32(TRT_GUEST_ABI*)();
+    auto va = resolve_fn<VAlloc>("kernel32.dll", "VirtualAlloc");
+    auto vf = resolve_fn<VFree>("kernel32.dll", "VirtualFree");
+    auto gle = resolve_fn<GetErr>("kernel32.dll", "GetLastError");
+    check(va && vf && gle, "Sweep #2: VirtualAlloc/VirtualFree/GetLastError resolved");
+    if (va && vf && gle) {
+      // Probe an unmapped low-2GB address (0x00010000 is typically reserved/unusable on Linux/Windows)
+      void* p = va(reinterpret_cast<void*>(static_cast<uintptr_t>(0x00010000ULL)),
+                   65536ULL, 0x3000u /*MEM_COMMIT|MEM_RESERVE*/, 0x04u /*PAGE_READWRITE*/);
+      if (p) {
+        check(reinterpret_cast<uintptr_t>(p) + 65536ULL <= 0x80000000ULL,
+              "Sweep #2: VirtualAlloc low-2GB hint returned address strictly below 2 GB");
+        vf(p, 0, 0x8000u /*MEM_RELEASE*/);
+      } else {
+        check(gle() == 487u /*ERROR_INVALID_ADDRESS*/,
+              "Sweep #2: VirtualAlloc low-2GB hint failure sets ERROR_INVALID_ADDRESS (487)");
+      }
+    }
+  }
+
+  // 2. Worms Crazy Golf (v0.2.54.0 code-19) msvcr80.dll & POSTAL 2 msvcr120.dll
+  {
+    using MemmoveS = i32(TRT_GUEST_ABI*)(void*, u64, const void*, u64);
+    using HeapChk = i32(TRT_GUEST_ABI*)();
+    using PtrCodec = void*(TRT_GUEST_ABI*)(void*);
+    using AscTime = char*(TRT_GUEST_ABI*)(const struct tm*);
+    using ShowMode = u16(TRT_GUEST_ABI*)();
+    auto mms = resolve_fn<MemmoveS>("msvcr80.dll", "memmove_s");
+    auto hc = resolve_fn<HeapChk>("msvcr80.dll", "_heapchk");
+    auto enc = resolve_fn<PtrCodec>("msvcr80.dll", "_encode_pointer");
+    auto dec = resolve_fn<PtrCodec>("msvcr80.dll", "_decode_pointer");
+    auto asc = resolve_fn<AscTime>("msvcr80.dll", "asctime");
+    check(mms && hc && enc && dec && asc, "Sweep #2: msvcr80 core helpers resolved");
+    if (mms && hc && enc && dec && asc) {
+      char buf[16] = "abcdef";
+      check(mms(buf + 2, 14, buf, 4) == 0 && memcmp(buf, "ababcd", 6) == 0,
+            "Sweep #2: msvcr80!memmove_s handles overlapping move");
+      check(mms(buf, 2, buf, 4) == 34, "Sweep #2: msvcr80!memmove_s rejects ERANGE");
+      check(hc() == -2, "Sweep #2: msvcr80!_heapchk returns _HEAPOK (-2)");
+      void* sentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678ULL));
+      check(dec(enc(sentinel)) == sentinel && enc(sentinel) != sentinel,
+            "Sweep #2: msvcr80!_encode_pointer/_decode_pointer round-trip");
+      struct tm t{};
+      t.tm_year = 126; t.tm_mon = 11; t.tm_mday = 18; t.tm_wday = 5;
+      t.tm_hour = 16; t.tm_min = 30; t.tm_sec = 0;
+      const char* s = asc(&t);
+      check(s && strstr(s, "Dec 18 16:30:00 2026") != nullptr,
+            "Sweep #2: msvcr80!asctime formats timestamp");
+    }
+    for (const char* sym : {"fopen", "fclose", "fread", "fwrite", "fseek", "ftell",
+                            "qsort", "bsearch", "memmove", "abort", "exit", "_itoa",
+                            "_ltoa", "_gmtime64", "_stat64i32", "_beginthread",
+                            "_beginthreadex", "_except_handler3", "_amsg_exit",
+                            "?terminate@@YAXXZ",
+                            "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z"}) {
+      check(resolve_fn<void*>("msvcr80.dll", sym) != nullptr,
+            "Sweep #2: msvcr80 export resolved");
+    }
+    auto swm = resolve_fn<ShowMode>("msvcr120.dll", "__crtGetShowWindowMode");
+    check(swm && swm() == 1, "Sweep #2: msvcr120!__crtGetShowWindowMode returns SW_SHOWNORMAL");
+    check(resolve_fn<void*>("msvcr120.dll", "_XcptFilter") != nullptr &&
+          resolve_fn<void*>("msvcr120.dll", "_invoke_watson") != nullptr,
+          "Sweep #2: msvcr120 POSTAL 2 exports resolved");
+  }
+
+  // 3. Rigs of Rods & ElyPrismLauncher (code-11): MSVCP140 & AUTHZ.dll
+  {
+    check(resolve_fn<void*>("msvcp140.dll",
+                             "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z") != nullptr,
+          "Sweep #2: msvcp140 basic_ostream::operator<<(const void*) resolved");
+    check(resolve_fn<void*>("msvcp140.dll", "?rdstate@ios_base@std@@QEBAHXZ") != nullptr,
+          "Sweep #2: msvcp140 ios_base::rdstate resolved");
+    check(resolve_fn<void*>("msvcp140.dll",
+                             "?pubsetbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAPEAV12@PEAD_J@Z") != nullptr,
+          "Sweep #2: msvcp140 basic_streambuf::pubsetbuf resolved");
+
+    struct AuthzReq { u32 desired; void* sid; void* otl; u32 otl_len; void* opt; };
+    struct AuthzRep { u32 len; u32* granted; u32* sacl; u32* err; };
+    using InitRM = i32(TRT_GUEST_ABI*)(u32, void*, void*, void*, const u16*, void**);
+    using FreeRM = i32(TRT_GUEST_ABI*)(void*);
+    using InitCtxSid = i32(TRT_GUEST_ABI*)(u32, void*, void*, void*, u64, void*, void**);
+    using FreeCtx = i32(TRT_GUEST_ABI*)(void*);
+    using AccessChk = i32(TRT_GUEST_ABI*)(u32, void*, const AuthzReq*, void*, void*, void*, u32, AuthzRep*, void**);
+    auto init_rm = resolve_fn<InitRM>("authz.dll", "AuthzInitializeResourceManager");
+    auto free_rm = resolve_fn<FreeRM>("authz.dll", "AuthzFreeResourceManager");
+    auto init_ctx = resolve_fn<InitCtxSid>("authz.dll", "AuthzInitializeContextFromSid");
+    auto free_ctx = resolve_fn<FreeCtx>("authz.dll", "AuthzFreeContext");
+    auto acc_chk = resolve_fn<AccessChk>("authz.dll", "AuthzAccessCheck");
+    check(init_rm && free_rm && init_ctx && free_ctx && acc_chk &&
+          resolve_fn<void*>("authz.dll", "AuthzInitializeContextFromToken") != nullptr,
+          "Sweep #2: authz.dll exports resolved");
+    if (init_rm && free_rm && init_ctx && free_ctx && acc_chk) {
+      void* rm = nullptr;
+      void* ctx = nullptr;
+      check(init_rm(1u, nullptr, nullptr, nullptr, nullptr, &rm) == 1 && rm != nullptr,
+            "Sweep #2: AuthzInitializeResourceManager succeeds");
+      check(init_ctx(0u, nullptr, rm, nullptr, 0u, nullptr, &ctx) == 1 && ctx != nullptr,
+            "Sweep #2: AuthzInitializeContextFromSid succeeds");
+      AuthzReq req{0x02000000u /*MAXIMUM_ALLOWED*/, nullptr, nullptr, 0u, nullptr};
+      u32 granted = 0, err = 99;
+      AuthzRep rep{1u, &granted, nullptr, &err};
+      check(acc_chk(0u, ctx, &req, nullptr, nullptr, nullptr, 0u, &rep, nullptr) == 1 &&
+            granted == 0x001F01FFu && err == 0u,
+            "Sweep #2: AuthzAccessCheck grants MAXIMUM_ALLOWED");
+      check(free_ctx(ctx) == 1 && free_ctx(ctx) == 0,
+            "Sweep #2: AuthzFreeContext frees once and rejects double-free");
+      check(free_rm(rm) == 1 && free_rm(rm) == 0,
+            "Sweep #2: AuthzFreeResourceManager frees once and rejects double-free");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -13448,6 +13567,7 @@ int main(int argc, char** argv) {
   test_security_base_nullsleep();
   test_halflife_pe32_guest_string_mem_and_paths();
   test_queued35_patterns();
+  test_sweep2_patterns();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

@@ -278,18 +278,19 @@ void* uwp_alloc(size_t bytes, u64 preferred_base) {
   // free address, so try it first and fall back to anywhere if occupied.
   // Ignoring it here used to force every fixed-base image to NO_BASE.
   if (preferred_base) {
-    void* p = VirtualAllocFromApp((void*)(uintptr_t)preferred_base, bytes,
-                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (p) return p;
+    // Honor exact address requests (e.g. LuaJIT low-2GB probing and fixed-base
+    // PE images). Callers that allow relocation (pe_loader can_relocate,
+    // VirtualAlloc high hints) explicitly retry with preferred_base == 0.
+    return VirtualAllocFromApp((void*)(uintptr_t)preferred_base, bytes,
+                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
   }
   return VirtualAllocFromApp(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
                              PAGE_READWRITE);
 }
 void* uwp_reserve(size_t bytes, u64 preferred_base) {
   if (preferred_base) {
-    void* p = VirtualAllocFromApp((void*)(uintptr_t)preferred_base, bytes,
-                                  MEM_RESERVE, PAGE_NOACCESS);
-    if (p) return p;
+    return VirtualAllocFromApp((void*)(uintptr_t)preferred_base, bytes,
+                               MEM_RESERVE, PAGE_NOACCESS);
   }
   return VirtualAllocFromApp(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
 }
@@ -2637,7 +2638,15 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       longan::log_line(errline);
       note_fault_frames(map_seh_code, g_launch_fault_frames,
                         g_launch_fault_frame_count);
-      checkpoint_outcome(longan::launch_outcome::host_fault, map_seh_code, map_seh_addr,
+      char map_fault_mod[128]{};
+      describe_fault_pc_parts(map_seh_addr, map_fault_mod, sizeof(map_fault_mod),
+                              nullptr, 0, nullptr, 0);
+      const bool map_is_guest =
+          strncmp(map_fault_mod, "[GUEST]", 7) == 0 ||
+          strncmp(map_fault_mod, "[JIT]", 5) == 0;
+      checkpoint_outcome(map_is_guest ? longan::launch_outcome::guest_fault
+                                      : longan::launch_outcome::host_fault,
+                         map_seh_code, map_seh_addr,
                          static_cast<uint32_t>(GetCurrentThreadId()), "worker",
                          reinterpret_cast<const uint64_t*>(g_launch_fault_frames),
                          g_launch_fault_frame_count);
@@ -2734,7 +2743,15 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       }
       note_fault_frames(run_seh_code, g_launch_fault_frames,
                         g_launch_fault_frame_count);
-      checkpoint_outcome(longan::launch_outcome::host_fault, run_seh_code, run_seh_addr,
+      char run_fault_mod[128]{};
+      describe_fault_pc_parts(run_seh_addr, run_fault_mod, sizeof(run_fault_mod),
+                              nullptr, 0, nullptr, 0);
+      const bool run_is_guest =
+          strncmp(run_fault_mod, "[GUEST]", 7) == 0 ||
+          strncmp(run_fault_mod, "[JIT]", 5) == 0;
+      checkpoint_outcome(run_is_guest ? longan::launch_outcome::guest_fault
+                                      : longan::launch_outcome::host_fault,
+                         run_seh_code, run_seh_addr,
                          static_cast<uint32_t>(GetCurrentThreadId()), "worker",
                          reinterpret_cast<const uint64_t*>(g_launch_fault_frames),
                          g_launch_fault_frame_count);

@@ -5045,7 +5045,7 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         *out = 0;
         return 1;
     }
-    const bool legacy_heap = mod_eq(module, "msvcr100") || mod_eq(module, "msvcr120");
+    const bool legacy_heap = x86_ansi_crt(module) && !mod_eq(module, "msvcrt") && !mod_eq(module, "ucrtbase");
     if (mod_eq(module, "msvcrt") || mod_eq(module, "ucrtbase") || legacy_heap) {
         if (sym_eq(symbol, "malloc") || (legacy_heap && sym_eq(symbol, "_malloc_crt"))) { *out = x86_guest_alloc(ctx, args[0], 0); return 1; }
         if (sym_eq(symbol, "calloc")) {
