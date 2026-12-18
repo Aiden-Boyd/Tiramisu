@@ -1,6 +1,6 @@
 # Tiramisu release change map — next release candidate (`0.2.54.0`)
 
-Status: Planning document on `master` (no release tag or GitHub release cut yet).
+Status: Planning document (no release tag or GitHub release cut yet). Full publication notes: [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md).
 Updated: 2026-12-18 (America/New_York).
 
 ## 1. Version baseline
@@ -36,3 +36,22 @@ Updated: 2026-12-18 (America/New_York).
 2. Run live Xbox Series S smoke verification (`hello` fixture + screenshot/log).
 3. Dogfood Celeste with `fsb_decode=1` on Xbox Series S before considering flipping `fsb_decode` default-on.
 4. Cut git tag `v0.2.54.0` and publish GitHub release assets only after hardware verification passes.
+
+
+## 4. Verification of release-note claims (2026-12-18)
+
+Checked against `git log v0.2.52.0..8bf981a` (65 commits) and the diffs for those commits.
+
+- **Confirmed new since `v0.2.52.0`:** everything listed in section 2, plus the launcher `auto_launch` setting (`036a21b`, restored in `2c598c9`), disc overlay/loader mounted-image consistency (`5acdcff`), the `game:`/`ms-appx:` VFS drive mapping and the `steam_api64.dll` `DllMain` hang workaround (both in `036a21b`), the host-build MSVC STL atomic hardening (`tools/build-host.sh`), and the TFX test-determinism fixes (`2bcfa16`, `281b5cc`).
+- **Already in `v0.2.52.0`, so not release-note items for `0.2.54.0`:** the Celeste `stb_vorbis_info` ABI overflow fix, the FADPCM/FSB5/Wwise codec ports, the Cuphead D3D11 `ResizeTarget(0, 0)` and sRGB blit fixes, the VFS case-insensitive fallback, ISO/CUE discovery, the universal stub fallback, and the EOS/Galaxy bridges. Their source files are unchanged in this range, or the relevant code already existed at the tag.
+- **Still open:** `fsb_decode` defaults to off (`src/host/settings.h`). No hardware verification of `0.2.54.0` is recorded.
+
+## 5. Late swarm commits (placeholder)
+
+<!-- SWARM-LATE-COMMITS-BEGIN -->
+Commits from other swarm workstreams that land after `8bf981a` and before tagging `v0.2.54.0` should be added here and in the "Changes Added After This Draft" section of [release-notes-v0.2.54.0.md](release-notes-v0.2.54.0.md).
+
+| Commit | Summary | Area |
+|---|---|---|
+| _none recorded yet_ | | |
+<!-- SWARM-LATE-COMMITS-END -->
