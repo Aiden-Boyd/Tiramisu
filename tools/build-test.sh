@@ -293,7 +293,7 @@ rm -f "$out/d3d11.lib" "$out/dxgi.lib"
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_d3d.cpp "$out/libtrt.a" \
   -o "$out/test_d3d"
-"$out/test_d3d" "$out/guest_d3d.exe"
+LP_NUM_THREADS="${LP_NUM_THREADS:-1}" "$out/test_d3d" "$out/guest_d3d.exe"
 else
   echo "SKIP graphics bridge suite: no Windows SDK at $SDK"
 fi
