@@ -28,7 +28,7 @@ Wine's job, targeting UWP instead of POSIX.
 </div>
 
 > [!IMPORTANT]
-> **Current release v0.2.45.0 — out now. Everything below was tested live on a Series S:**
+> **Latest published release: v0.2.52.0** (next candidate `0.2.54.0` in development on `master`). Everything below was tested live on a Series S:
 > - The in-game menu works now. Press F9, or View+Menu on the controller, while a game is running. Resume, switch to another game, check Steam, or go back home, without closing the game. The game gets no input while the menu is open.
 > - Mods work now. Enabled mods load when a game launches. Manage them on the console in Tools, Mods, or in the dashboard Mod Manager, where you can drop in a zip file or loose files.
 > - Steam is finished. Sign in with a QR code, see your library and the store, and download games. Buying a game shows a QR code and finishes in the Steam app on your phone.
@@ -229,7 +229,7 @@ War. Two titles are not universal compatibility.
 | **Cuphead** | Unity, Windows x64, D3D11 | **Native on Xbox Series S.** Main menu, tutorial, overworld, and opening Forest Follies gameplay verified. |
 | **RACCOIN** | Unity 6 IL2CPP, Steam, D3D11 | **Playable on console.** Menu, live run, coin physics, HUD progression; 7.2 s capture. |
 | **God of War** (PC) | AAA in-house engine, x64, D3D11 | **Boots and renders on console.** The opening forest, across four boots; menu and gameplay next. |
-| **Celeste** (v1.4.0.0) | XNA / Mono + FNA (managed .NET) | **Playable on console.** Title, menu, Chapter 1 gameplay; first managed game to run. Audio is broken on the released build (loud noise, then the app crashes) — fixed on main, ships in v0.2.46.0. |
+| **Celeste** (v1.4.0.0) | XNA / Mono + FNA (managed .NET) | **Playable on console.** Title, menu, Chapter 1 gameplay; first managed game to run. FSB5 decode hardening is on `master` behind `fsb_decode` (default off pending Series S audio verification). |
 | **Ultra Pool** | Godot 4.3 + GodotSteam (Vulkan) | **Full lifecycle** — scene load → pump → Godot's own quit chain, exit(0) |
 | **Go Next (demo)** | Unity IL2CPP | boots, reaches `UNITYMAIN2` |
 | **OrTMM** | PyInstaller / commercial | full CRT→WinMain→window→pump lifecycle |
