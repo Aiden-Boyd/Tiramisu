@@ -33,6 +33,16 @@ printf '%s\n' src/trt/*.cpp | xargs -P"${TRT_JOBS:-$(nproc)}" -I{} env \
 "$CLANG" -O1 -g $SANFLAGS -fno-pie -c src/trt/vendor_dr_mp3.c -o "$objdir/vendor_dr_mp3.o" || exit 1
 ar rcs "$out/libtrt_san.a" "$objdir"/*.o
 
+# ASan reserves 0x140000000 inside its shadow (PROT_NONE 0x8fff7000-0x2008fff7000),
+# so the /FIXED guest linked at 0x140000000 can never be placed at its preferred
+# base under ASan and the loader rightly refuses it with TRT_ERR_NO_BASE. Relink
+# the same objects at a fixed base outside that reservation so the sanitizer
+# still exercises the fixed-base (delta == 0) load path.
+LLD_LINK="${LLD_LINK:-$HOME/.local/bin/lld-link}"
+if [[ -e tests/out/guest_hello.obj && -e tests/out/guest_data.obj && -e tests/out/tiramisu_host.lib ]]; then
+  "$LLD_LINK" tests/out/guest_hello.obj tests/out/guest_data.obj tests/out/tiramisu_host.lib /NODEFAULTLIB /ENTRY:guest_main /SUBSYSTEM:WINDOWS /MACHINE:X64 /FIXED /BASE:0x200000000000 /OUT:"$out/guest_hello_fixed_san.exe" || { echo "SANITIZE-GATE: fixed-base sanitizer guest link FAILED" >&2; exit 1; }
+fi
+
 # ---- 2. per-suite guest arguments (mirrored from build-test.sh) -------------
 guest_args() {
   case "$1" in
@@ -60,13 +70,13 @@ guest_args() {
     test_opengl)                echo "tests/out/guest_opengl.exe";;
     test_pc2xb_translator)      echo "tests/out/guest_hello.exe";;
     test_pe32)                  echo "tests/out/guest_hello32.exe tests/out/guest_lib32.dll tests/out/guest_libcaller32.exe";;
-    test_pe_loader)             echo "tests/out/guest_hello.exe tests/out/guest_hello_reloc.exe";;
+    test_pe_loader)             echo "tests/out/guest_hello.exe tests/out/guest_hello_reloc.exe $out/guest_hello_fixed_san.exe";;
     test_real_load)             echo "tests/out/guest_realload.exe";;
     test_reg)                   echo "tests/out/guest_reg.exe /tmp/tir-san-drive_c";;
     test_res)                   echo "tests/out/guest_res.exe";;
     test_shell)                 echo "tests/out/guest_shell.exe";;
     test_shlwapi)               echo "tests/out/guest_shlwapi.exe";;
-    test_stage5)                echo "tests/out/guest_wininet.exe 0x3ff";;
+    test_stage5)                echo "tests/out/guest_wininet.exe 0x3fff";;
     test_steam)                 echo "tests/out/guest_steam.exe";;
     test_universal_guest)       echo "tests/out/guest_hello.exe";;
     test_universal_profile)     echo "tests/out/guest_hello.exe";;
@@ -134,6 +144,13 @@ for t in $suites; do
   fi
   asan_opts="detect_leaks=0:abort_on_error=1"
   [[ "$t" == test_mem_crash ]] && asan_opts="$asan_opts:handle_segv=0"
+  # Mirror build-test.sh: pin Lavapipe to one thread for test_d3d so the TFX
+  # optical-flow output is deterministic (multi-threaded Lavapipe made
+  # "camera-off produces byte-for-byte identical output to Dispatch A" fail
+  # intermittently under host load).
+  lp_env=()
+  if [[ "$t" == test_d3d ]]; then lp_env=(LP_NUM_THREADS="${LP_NUM_THREADS:-1}"); fi
+  env "${lp_env[@]}" \
   ASAN_OPTIONS="$asan_opts" \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   TRT_FUZZ_ITERS="${TRT_FUZZ_ITERS:-600}" \
