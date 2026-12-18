@@ -2183,6 +2183,93 @@ i32 TRT_GUEST_ABI gdiplus_GdipMeasureString(void* graphics, const u16* text,
   return 0;
 }
 
+
+// ---- FontCollection, Font metrics & ImageEncoders (Angry Birds Portable, UploadedGame) ----
+static i32 TRT_GUEST_ABI gdiplus_GdipNewInstalledFontCollection(void** col) {
+  if (!col) return 2;
+  gp_obj* o = obj_new(GP_FONT);
+  if (!o) return 3;
+  *col = o;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFontCollectionFamilyCount(void* col, i32* count) {
+  if (!col || !count) return 2;
+  *count = 1;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFontCollectionFamilyList(void* col, i32 num_sought,
+                                                                 void** families, i32* num_found) {
+  if (!col || !families || !num_found || num_sought <= 0) return 2;
+  gp_obj* fam = obj_new(GP_FONT);
+  if (!fam) return 3;
+  fam->width = 13.0f;
+  families[0] = fam;
+  *num_found = 1;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneFontFamily(void* fam, void** out_fam) {
+  if (!fam || !out_fam) return 2;
+  gp_obj* c = obj_new(GP_FONT);
+  if (!c) return 3;
+  c->width = ((gp_obj*)fam)->width;
+  *out_fam = c;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFamilyName(void* fam, u16* name, u16 /*lang_id*/) {
+  if (!fam || !name) return 2;
+  static const char k_fam[] = "Arial";
+  for (size_t i = 0; i < sizeof(k_fam); ++i) name[i] = (u16)(u8)k_fam[i];
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipIsStyleAvailable(void* fam, i32 /*style*/, i32* avail) {
+  if (!fam || !avail) return 2;
+  *avail = 1;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetCellAscent(void* fam, i32 /*style*/, u16* ascent) {
+  if (!fam || !ascent) return 2;
+  *ascent = 1854;  // standard Arial 2048-em cell ascent
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetCellDescent(void* fam, i32 /*style*/, u16* descent) {
+  if (!fam || !descent) return 2;
+  *descent = 434;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetLineSpacing(void* fam, i32 /*style*/, u16* spacing) {
+  if (!fam || !spacing) return 2;
+  *spacing = 2355;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFontStyle(void* font, i32* style) {
+  if (!font || !style) return 2;
+  *style = 0;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFontHeight(void* font, void* /*gfx*/, float* height) {
+  if (!font || !height) return 2;
+  float em = ((gp_obj*)font)->width;
+  *height = (em > 0.0f ? em : 13.0f) * 1.15f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageEncodersSize(u32* num_encoders, u32* size) {
+  if (!num_encoders || !size) return 2;
+  *num_encoders = 0;
+  *size = 0;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageEncoders(u32 /*num*/, u32 /*size*/, void* /*encoders*/) {
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipLoadImageFromStream(void* /*stream*/, void** image) {
+  if (image) *image = nullptr;
+  return 1;  // GenericError (honest fail when stream decoding not implemented)
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSaveImageToFile(void* /*image*/, const u16* /*filename*/,
+                                                     const void* /*clsid*/, const void* /*params*/) {
+  return 1;  // GenericError
+}
+
 int trt_bridge_register_gdiplus(void) {
   static const trt_named_fn k_gdiplus_fns[] = {
       {"GdiplusStartup", (void*)&gdiplus_GdiplusStartup},
@@ -2338,6 +2425,21 @@ int trt_bridge_register_gdiplus(void) {
        (void*)&gdiplus_GdipCreateHBITMAPFromBitmap},
       {"GdipDrawString", (void*)&gdiplus_GdipDrawString},
       {"GdipMeasureString", (void*)&gdiplus_GdipMeasureString},
+      {"GdipNewInstalledFontCollection", (void*)&gdiplus_GdipNewInstalledFontCollection},
+      {"GdipGetFontCollectionFamilyCount", (void*)&gdiplus_GdipGetFontCollectionFamilyCount},
+      {"GdipGetFontCollectionFamilyList", (void*)&gdiplus_GdipGetFontCollectionFamilyList},
+      {"GdipCloneFontFamily", (void*)&gdiplus_GdipCloneFontFamily},
+      {"GdipGetFamilyName", (void*)&gdiplus_GdipGetFamilyName},
+      {"GdipIsStyleAvailable", (void*)&gdiplus_GdipIsStyleAvailable},
+      {"GdipGetCellAscent", (void*)&gdiplus_GdipGetCellAscent},
+      {"GdipGetCellDescent", (void*)&gdiplus_GdipGetCellDescent},
+      {"GdipGetLineSpacing", (void*)&gdiplus_GdipGetLineSpacing},
+      {"GdipGetFontStyle", (void*)&gdiplus_GdipGetFontStyle},
+      {"GdipGetFontHeight", (void*)&gdiplus_GdipGetFontHeight},
+      {"GdipGetImageEncodersSize", (void*)&gdiplus_GdipGetImageEncodersSize},
+      {"GdipGetImageEncoders", (void*)&gdiplus_GdipGetImageEncoders},
+      {"GdipLoadImageFromStream", (void*)&gdiplus_GdipLoadImageFromStream},
+      {"GdipSaveImageToFile", (void*)&gdiplus_GdipSaveImageToFile},
   };
   trt_module_register("gdiplus.dll", TRT_ROUTE_BUILTIN, k_gdiplus_fns,
                       (int)(sizeof(k_gdiplus_fns) / sizeof(k_gdiplus_fns[0])));

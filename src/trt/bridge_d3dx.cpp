@@ -491,6 +491,29 @@ d3dcompile_t g_real_d3dcompile = nullptr;
 void trt_d3dx_set_compiler(void* fn) { g_real_d3dcompile = (d3dcompile_t)fn; }
 void* trt_d3dx_get_compiler(void) { return (void*)g_real_d3dcompile; }
 
+int TRT_GUEST_ABI dx11_CompileFromMemory(const char* src_data, size_t src_len,
+                                          const char* src_name,
+                                          const void* defines,
+                                          const void* includes,
+                                          const char* entry, const char* target,
+                                          u32 flags1, u32 flags2,
+                                          void* /*pump*/, void** out_code,
+                                          void** out_errors, int* out_hr) {
+  if (out_code) *out_code = nullptr;
+  if (out_errors) *out_errors = nullptr;
+  if (!src_data || src_len == 0 || !out_code) {
+    if (out_hr) *out_hr = k_e_invalidarg;
+    return k_e_invalidarg;
+  }
+  int hr = g_real_d3dcompile
+               ? g_real_d3dcompile(src_data, src_len, src_name, defines,
+                                   includes, entry, target, flags1, flags2,
+                                   out_code, out_errors)
+               : (int)0x80004001u;  // E_NOTIMPL when compiler not bound
+  if (out_hr) *out_hr = hr;
+  return hr;
+}
+
 int TRT_GUEST_ABI dx11_CompileFromFileW(const u16* path, const void* defines,
                                         const void* includes,
                                         const char* entry, const char* target,
@@ -867,6 +890,7 @@ const trt_named_fn k_d3dx_fns[] = {
     {"D3DX11CreateShaderResourceViewFromFileW", (void*)&dx11_CreateSRVFromFileW},
     {"D3DX11CreateShaderResourceViewFromFileA", (void*)&dx11_CreateSRVFromFileA},
     {"D3DX11CompileFromFile", (void*)&dx11_CompileFromFileW},
+    {"D3DX11CompileFromMemory", (void*)&dx11_CompileFromMemory},
     {"D3DX11SaveTextureToFileW", (void*)&dx11_SaveTextureToFileW},
     // d3dx10 aliases
     {"D3DX10GetImageInfoFromMemory", (void*)&dx10_GetImageInfoFromMemory},

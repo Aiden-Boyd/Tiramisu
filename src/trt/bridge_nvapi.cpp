@@ -247,6 +247,15 @@ static const trt_named_fn k_atiadl_fns[] = {
     {"ADL2_Adapter_AdapterInfo_Get", (void*)&trt_ADL2_Adapter_AdapterInfo_Get},
 };
 
+static int TRT_GUEST_ABI trt_agsDriverExtensionsDX11_SetDiskShaderCacheEnabled(
+    void* /*ctx*/, int /*enable*/) {
+  return 1;  // AGS_FAILURE
+}
+static int TRT_GUEST_ABI trt_agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount(
+    void* /*ctx*/, u32 /*count*/) {
+  return 1;  // AGS_FAILURE
+}
+
 int trt_bridge_register_nvapi(void) {
   // nvapi: the real DLL exports the NvAPI_* gateway (capital N-v-A-P-I);
   // engines import those names, so that is the honest surface. Both nvapi.dll (x86)
@@ -274,6 +283,8 @@ int trt_bridge_register_nvapi(void) {
       {"agsDriverExtensionsDX11_CreateDevice", (void*)&trt_agsDriverExtensionsDX11_CreateDevice},
       {"agsDriverExtensionsDX11_DestroyDevice", (void*)&trt_agsDriverExtensionsDX11_DestroyDevice},
       {"agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth", (void*)&trt_agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth},
+      {"agsDriverExtensionsDX11_SetDiskShaderCacheEnabled", (void*)&trt_agsDriverExtensionsDX11_SetDiskShaderCacheEnabled},
+      {"agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount", (void*)&trt_agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount},
   };
   trt_module_register("amd_ags_x64.dll", TRT_ROUTE_BUILTIN, k_amdags_fns,
                       (int)(sizeof(k_amdags_fns) / sizeof(k_amdags_fns[0])));

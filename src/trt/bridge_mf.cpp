@@ -1772,6 +1772,14 @@ static i32 TRT_GUEST_ABI mf_MFPCreateMediaPlayer(const u16* url, int async,
   return (i32)0xC00D36B2u;
 }
 
+static i32 TRT_GUEST_ABI mf_MFEnumDeviceSources(void* /*attrs*/,
+                                                void*** out_sources,
+                                                u32* out_count) {
+  if (out_sources) *out_sources = nullptr;
+  if (out_count) *out_count = 0;
+  return 0;  // S_OK (0 capture devices on console)
+}
+
 extern "C" int trt_bridge_register_mf(void) {
   static const trt_named_fn k_mfplat[] = {
       {"MFStartup", (void*)&mf_MFStartup},
@@ -1813,6 +1821,7 @@ extern "C" int trt_bridge_register_mf(void) {
 
   static const trt_named_fn k_mf[] = {
       {"MFCreateSourceResolver", (void*)&mf_MFCreateSourceResolver},
+      {"MFEnumDeviceSources", (void*)&mf_MFEnumDeviceSources},
   };
   trt_module_register("mf.dll", TRT_ROUTE_BUILTIN, k_mf,
                       (int)(sizeof(k_mf) / sizeof(k_mf[0])));

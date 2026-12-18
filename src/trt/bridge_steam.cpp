@@ -246,6 +246,12 @@ int TRT_GUEST_ABI trt_SteamGameServer_Init(u32 ip, u16 steam_port, u16 game_port
   }
   return 1;
 }
+int TRT_GUEST_ABI trt_SteamInternal_GameServer_Init(
+    u32 ip, u16 steam_port, u16 game_port, u16 query_port, int server_mode,
+    const char* version) {
+  return trt_SteamGameServer_Init(ip, steam_port, game_port, query_port,
+                                  server_mode, version);
+}
 int TRT_GUEST_ABI trt_SteamInternal_GameServer_Init_V2(
     u32 ip, u16 game_port, u16 query_port, int server_mode,
     const char* version, const char* /*iface_versions*/, char* err_out) {
@@ -783,6 +789,11 @@ int TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_GetNextCallback(int pipe, void* ms
   return 0;
 }
 void TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_FreeLastCallback(int pipe) { (void)pipe; }
+int TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_GetAPICallResult(
+    int /*pipe*/, u64 call, void* buf, int buf_sz, int expected_cb,
+    int* failed) {
+  return trt_SteamAPI_GetAPICallResult(call, buf, buf_sz, expected_cb, failed);
+}
 
 // Flat Steamworks SDK interface singletons (no virtual calls needed when callers
 // use flat SteamAPI_ISteam* helpers; vtable slots are always non-null and
@@ -5809,6 +5820,10 @@ int trt_bridge_register_steam(void) {
        (void*)&trt_SteamAPI_ManualDispatch_GetNextCallback},
       {"SteamAPI_ManualDispatch_FreeLastCallback",
        (void*)&trt_SteamAPI_ManualDispatch_FreeLastCallback},
+      {"SteamAPI_ManualDispatch_GetAPICallResult",
+       (void*)&trt_SteamAPI_ManualDispatch_GetAPICallResult},
+      {"SteamInternal_GameServer_Init",
+       (void*)&trt_SteamInternal_GameServer_Init},
       {"SteamInternal_ContextInit", (void*)&trt_SteamInternal_ContextInit},
       {"SteamInternal_CreateInterface",
        (void*)&trt_SteamInternal_CreateInterface},

@@ -43,6 +43,9 @@ extern "C" void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle,
 extern "C" i64 TRT_STDCALL trt_DefWindowProcW(void* hwnd, u32 msg, u64 wp, i64 lp);
 extern "C" void* TRT_STDCALL trt_GetActiveWindow(void);
 extern "C" int TRT_STDCALL trt_GetMessageW(void* out, void* hwnd, u32 min, u32 max);
+extern "C" int TRT_STDCALL trt_IsWindow(void* hwnd);
+extern "C" u32 TRT_STDCALL trt_GetModuleFileNameW(void* mod, u16* buf, u32 len);
+extern "C" u32 TRT_STDCALL trt_GetModuleFileNameA(void* mod, char* buf, u32 len);
 extern "C" int TRT_STDCALL trt_PeekMessageW(void* out, void* hwnd, u32 min, u32 max, u32 remove);
 extern "C" int TRT_STDCALL trt_PostMessageW(void* hwnd, u32 msg, u64 wp, i64 lp);
 extern "C" u32 TRT_STDCALL trt_GetCurrentProcessId(void);
@@ -4109,6 +4112,42 @@ void* TRT_GUEST_ABI trt_LoadCursorFromFileA(const char* file) {
   return trt_LoadCursorFromFileW(w);
 }
 
+
+u32 TRT_STDCALL trt_GetWindowModuleFileNameW(void* hwnd, u16* buf, u32 max_cch) {
+  if (!hwnd || !trt_IsWindow(hwnd)) {
+    trt_SetLastError(1400);  // ERROR_INVALID_WINDOW_HANDLE
+    return 0;
+  }
+  if (!buf || max_cch == 0) return 0;
+  void* hinst = (void*)(uintptr_t)trt_GetWindowLongPtrW((u64)(uintptr_t)hwnd, -6);  // GWLP_HINSTANCE
+  return trt_GetModuleFileNameW(hinst, buf, max_cch);
+}
+
+u32 TRT_STDCALL trt_GetWindowModuleFileNameA(void* hwnd, char* buf, u32 max_cch) {
+  if (!hwnd || !trt_IsWindow(hwnd)) {
+    trt_SetLastError(1400);  // ERROR_INVALID_WINDOW_HANDLE
+    return 0;
+  }
+  if (!buf || max_cch == 0) return 0;
+  void* hinst = (void*)(uintptr_t)trt_GetWindowLongPtrW((u64)(uintptr_t)hwnd, -6);  // GWLP_HINSTANCE
+  return trt_GetModuleFileNameA(hinst, buf, max_cch);
+}
+
+int TRT_STDCALL trt_GetCurrentInputMessageSource(void* out_src) {
+  if (!out_src) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  u32* fields = (u32*)out_src;
+  fields[0] = 0;  // IMDT_UNAVAILABLE
+  fields[1] = 0;  // IMO_UNAVAILABLE
+  return 1;
+}
+
+i32 TRT_STDCALL trt_DisplayConfigSetDeviceInfo(const void* /*req*/) {
+  return 50;  // ERROR_NOT_SUPPORTED (console display topology is fixed)
+}
+
 static const trt_named_fn k_u32_gap_fns[] = {
   {"RegisterClassW", (void*)&trt_RegisterClassW},
   {"RegisterClassA", (void*)&trt_RegisterClassA},
@@ -4540,6 +4579,10 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"DefFrameProcW", (void*)&trt_DefFrameProcW},
   {"DefMDIChildProcA", (void*)&trt_DefMDIChildProcA},
   {"DefMDIChildProcW", (void*)&trt_DefMDIChildProcW},
+  {"GetWindowModuleFileNameW", (void*)&trt_GetWindowModuleFileNameW},
+  {"GetWindowModuleFileNameA", (void*)&trt_GetWindowModuleFileNameA},
+  {"GetCurrentInputMessageSource", (void*)&trt_GetCurrentInputMessageSource},
+  {"DisplayConfigSetDeviceInfo", (void*)&trt_DisplayConfigSetDeviceInfo},
 };
 
 void trt_u32_gap_register(void) {

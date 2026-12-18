@@ -3759,6 +3759,50 @@ void TRT_GUEST_ABI trt_glBufferSubData(u32 target, i64 offset, i64 size, const v
   memcpy(b->data.data() + offset, data, (size_t)size);
   b->dirty = true;
 }
+static size_t gl_clear_elem_size(u32 format, u32 type) {
+  size_t comps = 1;
+  switch (format) {
+    case 0x1903: /* GL_RED */ case 0x8D94: /* GL_RED_INTEGER */ comps = 1; break;
+    case 0x8227: /* GL_RG */ case 0x8228: /* GL_RG_INTEGER */ comps = 2; break;
+    case 0x1907: /* GL_RGB */ case 0x8D98: /* GL_RGB_INTEGER */ comps = 3; break;
+    case 0x1908: /* GL_RGBA */ case 0x8D99: /* GL_RGBA_INTEGER */ comps = 4; break;
+    default: comps = 1; break;
+  }
+  size_t bpc = 1;
+  switch (type) {
+    case 0x1400: case 0x1401: bpc = 1; break;  // BYTE / UNSIGNED_BYTE
+    case 0x1402: case 0x1403: case 0x140B: bpc = 2; break;  // SHORT / USHORT / HALF_FLOAT
+    case 0x1404: case 0x1405: case 0x1406: bpc = 4; break;  // INT / UINT / FLOAT
+    default: bpc = 4; break;
+  }
+  return comps * bpc;
+}
+
+void TRT_GUEST_ABI trt_glClearBufferSubData(u32 target, u32 /*internalformat*/,
+                                            i64 offset, i64 size, u32 format,
+                                            u32 type, const void* data) {
+  if (offset < 0 || size <= 0) return;
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  gl_buf_obj* b = get_target_buf(c, target);
+  if (!b || offset > (i64)b->data.size() || size > (i64)b->data.size() - offset) return;
+  u8* dst = b->data.data() + offset;
+  if (!data) {
+    memset(dst, 0, (size_t)size);
+  } else {
+    size_t esz = gl_clear_elem_size(format, type);
+    if (esz == 0) esz = 1;
+    size_t pos = 0;
+    while (pos < (size_t)size) {
+      size_t chunk = ((size_t)size - pos < esz) ? ((size_t)size - pos) : esz;
+      memcpy(dst + pos, data, chunk);
+      pos += chunk;
+    }
+  }
+  b->dirty = true;
+}
+
 void TRT_GUEST_ABI trt_glGetBufferSubData(u32 target, i64 offset, i64 size, void* data) {
   if (!data || offset < 0 || size <= 0) return;
   std::lock_guard<std::mutex> lk(g_gl_mu);
@@ -5258,6 +5302,7 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glBufferDataARB", (void*)&trt_glBufferData},
     {"glBufferSubData", (void*)&trt_glBufferSubData},
     {"glBufferSubDataARB", (void*)&trt_glBufferSubData},
+    {"glClearBufferSubData", (void*)&trt_glClearBufferSubData},
     {"glGetBufferSubData", (void*)&trt_glGetBufferSubData},
     {"glMapBuffer", (void*)&trt_glMapBuffer},
     {"glMapBufferARB", (void*)&trt_glMapBuffer},
@@ -5477,6 +5522,166 @@ int trt_wgl_swap_buffers(void* hdc) {
   return 1;
 }
 
+
+// ---- glu32.dll (Cube World tessellator, Wallpaper Engine, Counter-Strike Source) ----
+static const u8* TRT_GUEST_ABI trt_gluErrorString(u32 err) {
+  switch (err) {
+    case 0: return (const u8*)"no error";
+    case 0x0500: return (const u8*)"invalid enumerant";
+    case 0x0501: return (const u8*)"invalid value";
+    case 0x0502: return (const u8*)"invalid operation";
+    case 0x0503: return (const u8*)"stack overflow";
+    case 0x0504: return (const u8*)"stack underflow";
+    case 0x0505: return (const u8*)"out of memory";
+    case 0x0506: return (const u8*)"invalid framebuffer operation";
+    default: return (const u8*)"unknown error";
+  }
+}
+
+static void TRT_GUEST_ABI trt_gluPerspective(double fovy, double aspect,
+                                             double znear, double zfar) {
+  if (fovy <= 0.0 || aspect == 0.0 || znear == zfar) return;
+  const double rad = fovy * 3.14159265358979323846 / 360.0;
+  const double s = sin(rad);
+  if (s == 0.0) return;
+  const double f = cos(rad) / s;
+  double m[16] = {};
+  m[0] = f / aspect;
+  m[5] = f;
+  m[10] = (zfar + znear) / (znear - zfar);
+  m[11] = -1.0;
+  m[14] = (2.0 * zfar * znear) / (znear - zfar);
+  trt_glMultMatrixd(m);
+}
+
+struct glu_quadric {
+  u32 draw_style;
+  u32 normals;
+  u8 texture;
+};
+
+static void* TRT_GUEST_ABI trt_gluNewQuadric(void) {
+  auto* q = new (std::nothrow) glu_quadric{0x186ACu, 0x186A0u, 0};
+  return q;
+}
+static void TRT_GUEST_ABI trt_gluDeleteQuadric(void* q) {
+  delete static_cast<glu_quadric*>(q);
+}
+static void TRT_GUEST_ABI trt_gluQuadricDrawStyle(void* q, u32 style) {
+  if (q) static_cast<glu_quadric*>(q)->draw_style = style;
+}
+static void TRT_GUEST_ABI trt_gluQuadricNormals(void* q, u32 normals) {
+  if (q) static_cast<glu_quadric*>(q)->normals = normals;
+}
+static void TRT_GUEST_ABI trt_gluQuadricTexture(void* q, u8 tex) {
+  if (q) static_cast<glu_quadric*>(q)->texture = tex;
+}
+static void TRT_GUEST_ABI trt_gluSphere(void* q, double radius, i32 slices, i32 stacks) {
+  (void)q;
+  if (radius <= 0.0 || slices < 3 || stacks < 2) return;
+  if (slices > 128) slices = 128;
+  if (stacks > 128) stacks = 128;
+  const double pi = 3.14159265358979323846;
+  for (i32 i = 0; i < stacks; ++i) {
+    double lat0 = pi * (-0.5 + (double)i / (double)stacks);
+    double lat1 = pi * (-0.5 + (double)(i + 1) / (double)stacks);
+    double z0 = sin(lat0), zr0 = cos(lat0);
+    double z1 = sin(lat1), zr1 = cos(lat1);
+    trt_glBegin(0x0005u);  // GL_TRIANGLE_STRIP
+    for (i32 j = 0; j <= slices; ++j) {
+      double lng = 2.0 * pi * (double)j / (double)slices;
+      double x = cos(lng), y = sin(lng);
+      trt_glVertex3f((float)(x * zr0 * radius), (float)(y * zr0 * radius), (float)(z0 * radius));
+      trt_glVertex3f((float)(x * zr1 * radius), (float)(y * zr1 * radius), (float)(z1 * radius));
+    }
+    trt_glEnd();
+  }
+}
+
+// GLU tessellator (Cube World)
+struct glu_tess_vert {
+  double coords[3];
+  void* data;
+};
+struct glu_tesselator {
+  void (TRT_GUEST_ABI *cb_begin)(u32) = nullptr;
+  void (TRT_GUEST_ABI *cb_begin_data)(u32, void*) = nullptr;
+  void (TRT_GUEST_ABI *cb_vertex)(void*) = nullptr;
+  void (TRT_GUEST_ABI *cb_vertex_data)(void*, void*) = nullptr;
+  void (TRT_GUEST_ABI *cb_end)(void) = nullptr;
+  void (TRT_GUEST_ABI *cb_end_data)(void*) = nullptr;
+  void* poly_data = nullptr;
+  std::vector<std::vector<glu_tess_vert>> contours;
+  bool in_poly = false;
+  bool in_contour = false;
+};
+
+static void* TRT_GUEST_ABI trt_gluNewTess(void) {
+  return new (std::nothrow) glu_tesselator();
+}
+static void TRT_GUEST_ABI trt_gluDeleteTess(void* t) {
+  delete static_cast<glu_tesselator*>(t);
+}
+static void TRT_GUEST_ABI trt_gluTessProperty(void* /*t*/, u32 /*which*/, double /*val*/) {}
+static void TRT_GUEST_ABI trt_gluTessCallback(void* t_ptr, u32 which, void* fn) {
+  auto* t = static_cast<glu_tesselator*>(t_ptr);
+  if (!t) return;
+  switch (which) {
+    case 100100u: t->cb_begin = (void (TRT_GUEST_ABI *)(u32))fn; break;
+    case 100101u: t->cb_vertex = (void (TRT_GUEST_ABI *)(void*))fn; break;
+    case 100102u: t->cb_end = (void (TRT_GUEST_ABI *)(void))fn; break;
+    case 100106u: t->cb_begin_data = (void (TRT_GUEST_ABI *)(u32, void*))fn; break;
+    case 100107u: t->cb_vertex_data = (void (TRT_GUEST_ABI *)(void*, void*))fn; break;
+    case 100108u: t->cb_end_data = (void (TRT_GUEST_ABI *)(void*))fn; break;
+    default: break;
+  }
+}
+static void TRT_GUEST_ABI trt_gluTessBeginPolygon(void* t_ptr, void* poly_data) {
+  auto* t = static_cast<glu_tesselator*>(t_ptr);
+  if (!t) return;
+  t->contours.clear();
+  t->poly_data = poly_data;
+  t->in_poly = true;
+  t->in_contour = false;
+}
+static void TRT_GUEST_ABI trt_gluTessBeginContour(void* t_ptr) {
+  auto* t = static_cast<glu_tesselator*>(t_ptr);
+  if (!t || !t->in_poly) return;
+  t->contours.emplace_back();
+  t->in_contour = true;
+}
+static void TRT_GUEST_ABI trt_gluTessVertex(void* t_ptr, const double* coords, void* data) {
+  auto* t = static_cast<glu_tesselator*>(t_ptr);
+  if (!t || !t->in_contour || t->contours.empty() || !coords) return;
+  if (t->contours.back().size() >= 65536) return;
+  glu_tess_vert v;
+  v.coords[0] = coords[0]; v.coords[1] = coords[1]; v.coords[2] = coords[2];
+  v.data = data;
+  t->contours.back().push_back(v);
+}
+static void TRT_GUEST_ABI trt_gluTessEndContour(void* t_ptr) {
+  auto* t = static_cast<glu_tesselator*>(t_ptr);
+  if (!t) return;
+  t->in_contour = false;
+}
+static void TRT_GUEST_ABI trt_gluTessEndPolygon(void* t_ptr) {
+  auto* t = static_cast<glu_tesselator*>(t_ptr);
+  if (!t || !t->in_poly) return;
+  t->in_poly = false;
+  for (const auto& c : t->contours) {
+    if (c.size() < 3) continue;
+    if (t->cb_begin_data) t->cb_begin_data(0x0006u, t->poly_data);  // GL_TRIANGLE_FAN
+    else if (t->cb_begin) t->cb_begin(0x0006u);
+    for (const auto& v : c) {
+      if (t->cb_vertex_data) t->cb_vertex_data(v.data, t->poly_data);
+      else if (t->cb_vertex) t->cb_vertex(v.data);
+    }
+    if (t->cb_end_data) t->cb_end_data(t->poly_data);
+    else if (t->cb_end) t->cb_end();
+  }
+  t->contours.clear();
+}
+
 int trt_bridge_register_opengl32(void) {
   static std::vector<trt_named_fn> s_reg;
   if (s_reg.empty()) {
@@ -5487,6 +5692,27 @@ int trt_bridge_register_opengl32(void) {
   }
   trt_module_register("opengl32.dll", TRT_ROUTE_BUILTIN, s_reg.data(),
                       (int)s_reg.size());
+  static const trt_named_fn k_glu32[] = {
+      {"gluErrorString", (void*)&trt_gluErrorString},
+      {"gluPerspective", (void*)&trt_gluPerspective},
+      {"gluNewQuadric", (void*)&trt_gluNewQuadric},
+      {"gluDeleteQuadric", (void*)&trt_gluDeleteQuadric},
+      {"gluQuadricDrawStyle", (void*)&trt_gluQuadricDrawStyle},
+      {"gluQuadricNormals", (void*)&trt_gluQuadricNormals},
+      {"gluQuadricTexture", (void*)&trt_gluQuadricTexture},
+      {"gluSphere", (void*)&trt_gluSphere},
+      {"gluNewTess", (void*)&trt_gluNewTess},
+      {"gluDeleteTess", (void*)&trt_gluDeleteTess},
+      {"gluTessProperty", (void*)&trt_gluTessProperty},
+      {"gluTessCallback", (void*)&trt_gluTessCallback},
+      {"gluTessBeginPolygon", (void*)&trt_gluTessBeginPolygon},
+      {"gluTessBeginContour", (void*)&trt_gluTessBeginContour},
+      {"gluTessVertex", (void*)&trt_gluTessVertex},
+      {"gluTessEndContour", (void*)&trt_gluTessEndContour},
+      {"gluTessEndPolygon", (void*)&trt_gluTessEndPolygon},
+  };
+  trt_module_register("glu32.dll", TRT_ROUTE_BUILTIN, k_glu32,
+                      (int)(sizeof(k_glu32) / sizeof(k_glu32[0])));
   return 0;
 }
 

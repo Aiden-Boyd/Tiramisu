@@ -4978,6 +4978,56 @@ int TRT_STDCALL trt_QueryFullProcessImageNameA(void* proc, u32 flags,
   return 1;
 }
 
+extern int TRT_GUEST_ABI psapi_GetModuleBaseNameA(void*, void*, char*, u32);
+extern int TRT_GUEST_ABI psapi_K32GetMappedFileNameW(void*, void*, u16*, u32);
+extern int TRT_GUEST_ABI psapi_EnumProcesses(u32*, u32, u32*);
+
+int TRT_STDCALL trt_PrefetchVirtualMemory(void* /*proc*/, size_t /*num*/,
+                                          const void* /*entries*/, u32 /*flags*/) {
+  return 1;
+}
+
+u32 TRT_STDCALL trt_SetCriticalSectionSpinCount(void* cs, u32 spin_count) {
+  if (!cs) return 0;
+  u32* slot = (u32*)((u8*)cs + 32);
+  u32 prev = *slot;
+  *slot = spin_count;
+  return prev;
+}
+
+int TRT_STDCALL trt_GetCurrencyFormatW(u32 /*locale*/, u32 /*flags*/,
+                                       const u16* value, const void* /*fmt*/,
+                                       u16* out, int out_cch) {
+  if (!value) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  char tmp[128];
+  size_t o = 0;
+  tmp[o++] = '$';
+  for (size_t i = 0; value[i] && o + 2 < sizeof(tmp); ++i) {
+    u16 ch = value[i];
+    if ((ch >= '0' && ch <= '9') || ch == '.' || ch == '-') tmp[o++] = (char)ch;
+  }
+  tmp[o] = 0;
+  int need = (int)o + 1;
+  if (out_cch == 0) return need;
+  if (!out || out_cch < need) {
+    trt_SetLastError(122);
+    return 0;
+  }
+  for (int i = 0; i < need; ++i) out[i] = (u16)(u8)tmp[i];
+  return need;
+}
+
+u32 TRT_STDCALL trt_GetSystemWow64DirectoryW(u16* buf, u32 size) {
+  static const char k_dir[] = "C:\\Windows\\SysWOW64";
+  const u32 len = (u32)(sizeof(k_dir) - 1);
+  if (!buf || size < len + 1) return len + 1;
+  for (u32 i = 0; i <= len; ++i) buf[i] = (u16)(u8)k_dir[i];
+  return len;
+}
+
 static const trt_named_fn k_gap_fns[] = {
   {"IsWow64Process", (void*)&trt_IsWow64Process},
   {"IsWow64Process2", (void*)&trt_IsWow64Process2},
@@ -5322,6 +5372,13 @@ static const trt_named_fn k_gap_fns[] = {
   {"lstrcmpiW", (void*)&trt_lstrcmpiW},
   {"lstrcmpA", (void*)&trt_lstrcmpA},
   {"lstrcmpiA", (void*)&trt_lstrcmpiA},
+  {"K32GetModuleBaseNameA", (void*)&psapi_GetModuleBaseNameA},
+  {"K32GetMappedFileNameW", (void*)&psapi_K32GetMappedFileNameW},
+  {"K32EnumProcesses", (void*)&psapi_EnumProcesses},
+  {"PrefetchVirtualMemory", (void*)&trt_PrefetchVirtualMemory},
+  {"SetCriticalSectionSpinCount", (void*)&trt_SetCriticalSectionSpinCount},
+  {"GetCurrencyFormatW", (void*)&trt_GetCurrencyFormatW},
+  {"GetSystemWow64DirectoryW", (void*)&trt_GetSystemWow64DirectoryW},
 };
 
 // registered by trt_bridge_register_kernel32 after the core table

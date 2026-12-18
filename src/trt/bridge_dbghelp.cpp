@@ -349,6 +349,48 @@ int TRT_GUEST_ABI dbg_SymGetSearchPathA(void* proc, char* buf, u32 len) {
   return 1;
 }
 
+static int TRT_GUEST_ABI dbg_SymGetModuleInfo64(void* /*proc*/, u64 addr,
+                                                void* mod_info) {
+  if (!mod_info) return 0;
+  u32 struct_sz = 0;
+  memcpy(&struct_sz, mod_info, sizeof(struct_sz));
+  if (struct_sz < 584) return 0;
+  const int n = trt_images_count();
+  for (int i = 0; i < n; ++i) {
+    trt_image* im = trt_images_nth(i);
+    if (!im || !im->base) continue;
+    const u64 base = (u64)(uintptr_t)im->base;
+    if (addr >= base && addr < base + (u64)im->size_of_image) {
+      memset((u8*)mod_info + 4, 0, struct_sz - 4);
+      u64 base_img = base;
+      u32 img_sz = (u32)im->size_of_image;
+      memcpy((u8*)mod_info + 8, &base_img, 8);
+      memcpy((u8*)mod_info + 16, &img_sz, 4);
+      const char* n0 = trt_images_nth_name(i); const char* name = (n0 && n0[0]) ? n0 : "guest.exe";
+      snprintf((char*)mod_info + 32, 32, "%s", name);
+      snprintf((char*)mod_info + 64, 256, "%s", name);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+using enum_mod_cb64_t = int (TRT_GUEST_ABI *)(const char*, u64, u32, void*);
+static int TRT_GUEST_ABI dbg_EnumerateLoadedModules64(void* /*proc*/,
+                                                      void* cb_ptr,
+                                                      void* user_ctx) {
+  if (!cb_ptr) return 0;
+  auto cb = (enum_mod_cb64_t)cb_ptr;
+  const int n = trt_images_count();
+  for (int i = 0; i < n; ++i) {
+    trt_image* im = trt_images_nth(i);
+    if (!im || !im->base) continue;
+    const char* n0 = trt_images_nth_name(i); const char* name = (n0 && n0[0]) ? n0 : "guest.exe";
+    if (!cb(name, (u64)(uintptr_t)im->base, (u32)im->size_of_image, user_ctx)) break;
+  }
+  return 1;
+}
+
 int trt_bridge_register_dbghelp(void) {
   static const trt_named_fn k_fns[] = {
       {"SymInitialize", (void*)&dbg_SymInitializeA},
@@ -370,6 +412,10 @@ int trt_bridge_register_dbghelp(void) {
       {"SymGetLineFromAddr", (void*)&dbg_SymGetLineFromAddr64},
       {"SymGetModuleBase64", (void*)&dbg_SymGetModuleBase64},
       {"SymGetModuleBase", (void*)&dbg_SymGetModuleBase64},
+      {"SymGetModuleInfo64", (void*)&dbg_SymGetModuleInfo64},
+      {"SymGetModuleInfo", (void*)&dbg_SymGetModuleInfo64},
+      {"EnumerateLoadedModules64", (void*)&dbg_EnumerateLoadedModules64},
+      {"EnumerateLoadedModules", (void*)&dbg_EnumerateLoadedModules64},
       {"SymFunctionTableAccess64", (void*)&dbg_SymFunctionTableAccess64},
       {"SymFunctionTableAccess", (void*)&dbg_SymFunctionTableAccess64},
       {"StackWalk64", (void*)&dbg_StackWalk64},

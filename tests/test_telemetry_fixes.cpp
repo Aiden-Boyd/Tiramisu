@@ -12886,6 +12886,248 @@ static void test_security_base_nullsleep() {
         "AdjustTokenPrivileges bad token -> FALSE");
 }
 
+
+static void test_queued35_patterns() {
+  // 1. ApiSet downlevel rules (Wallpaper Engine)
+  {
+    check(resolve_fn<void*>("api-ms-win-downlevel-shell32-l1-1-0.dll", "SHGetFolderPathW") != nullptr,
+          "apiset downlevel-shell32 -> shell32.dll");
+    check(resolve_fn<void*>("api-ms-win-downlevel-advapi32-l1-1-0.dll", "RegOpenKeyExW") != nullptr,
+          "apiset downlevel-advapi32 -> advapi32.dll");
+    check(resolve_fn<void*>("api-ms-win-downlevel-user32-l1-1-0.dll", "GetWindowModuleFileNameW") != nullptr,
+          "apiset downlevel-user32 -> user32.dll");
+  }
+
+  // 2. sys_extras: atlthunk, urlmon, sfc, wevtapi, winusb, windowscodecs
+  {
+    using AllocFn = void* (TRT_GUEST_ABI*)();
+    using Hr3Fn = i32 (TRT_GUEST_ABI*)(void*, void**, u32);
+    using WinUsbInitFn = int (TRT_GUEST_ABI*)(void*, void**);
+    using EvtCloseFn = int (TRT_GUEST_ABI*)(void*);
+    auto atl = resolve_fn<AllocFn>("atlthunk.dll", "AtlThunk_AllocateData");
+    auto url = resolve_fn<Hr3Fn>("urlmon.dll", "CoInternetCreateSecurityManager");
+    auto wusb = resolve_fn<WinUsbInitFn>("winusb.dll", "WinUsb_Initialize");
+    auto evtc = resolve_fn<EvtCloseFn>("wevtapi.dll", "EvtClose");
+    auto wic = resolve_fn<void*>("windowscodecs.dll", "WICConvertBitmapSource");
+    auto sfc = resolve_fn<void*>("sfc.dll", "SRSetRestorePointW");
+    void* out = (void*)0x1;
+    check(atl && atl() == nullptr, "atlthunk AtlThunk_AllocateData returns NULL (honest fallback)");
+    check(url && url(nullptr, &out, 0) == (i32)0x80004001u && out == nullptr, "urlmon CoInternetCreateSecurityManager E_NOTIMPL");
+    out = (void*)0x1;
+    check(wusb && wusb(nullptr, &out) == 0 && out == nullptr, "winusb WinUsb_Initialize honest FALSE");
+    check(evtc && evtc(nullptr) == 1 && wic && sfc, "wevtapi/windowscodecs/sfc exports resolve");
+  }
+
+  // 3. cfgmgr32 / setupapi (Nebula, UploadedGame, NULLSLEEP)
+  {
+    using LocateW = i32 (TRT_GUEST_ABI*)(u32*, const u16*, u32);
+    using ListSzW = i32 (TRT_GUEST_ABI*)(u32*, const void*, const u16*, u32);
+    using ListW = i32 (TRT_GUEST_ABI*)(const void*, const u16*, u16*, u32, u32);
+    auto loc = resolve_fn<LocateW>("cfgmgr32.dll", "CM_Locate_DevNodeW");
+    auto lsz = resolve_fn<ListSzW>("setupapi.dll", "CM_Get_Device_Interface_List_SizeW");
+    auto lst = resolve_fn<ListW>("setupapi.dll", "CM_Get_Device_Interface_ListW");
+    u32 dev = 0, len = 0;
+    const u16 id[] = {'R','O','O','T',0};
+    u16 buf[4] = {1, 1, 1, 1};
+    check(loc && loc(&dev, id, 0) == 0 && dev != 0, "cfgmgr32 CM_Locate_DevNodeW succeeds");
+    check(lsz && lsz(&len, nullptr, nullptr, 0) == 0 && len == 1, "setupapi CM_Get_Device_Interface_List_SizeW -> 1");
+    check(lst && lst(nullptr, nullptr, buf, 4, 0) == 0 && buf[0] == 0, "setupapi CM_Get_Device_Interface_ListW -> empty list");
+  }
+
+  // 4. user32_gap (Nebula, Drunken Wrestlers 2)
+  {
+    using InputSrcFn = int (TRT_GUEST_ABI*)(void*);
+    using DispCfgFn = i32 (TRT_GUEST_ABI*)(const void*);
+    auto isrc = resolve_fn<InputSrcFn>("user32.dll", "GetCurrentInputMessageSource");
+    auto dcfg = resolve_fn<DispCfgFn>("user32.dll", "DisplayConfigSetDeviceInfo");
+    auto wmfn = resolve_fn<void*>("user32.dll", "GetWindowModuleFileNameW");
+    u32 fields[2] = {99, 99};
+    check(isrc && isrc(fields) == 1 && fields[0] == 0 && fields[1] == 0, "user32 GetCurrentInputMessageSource");
+    check(dcfg && dcfg(nullptr) == 50 && wmfn, "user32 DisplayConfigSetDeviceInfo + GetWindowModuleFileNameW");
+  }
+
+  // 5. kernel32 / psapi / dbghelp / mf / nvapi / d3dx11 / steam
+  {
+    using PrefetchFn = int (TRT_GUEST_ABI*)(void*, size_t, const void*, u32);
+    using SpinFn = u32 (TRT_GUEST_ABI*)(void*, u32);
+    using CurrFn = int (TRT_GUEST_ABI*)(u32, u32, const u16*, const void*, u16*, int);
+    using Wow64Fn = u32 (TRT_GUEST_ABI*)(u16*, u32);
+    using EnumProcFn = int (TRT_GUEST_ABI*)(u32*, u32, u32*);
+    using MfEnumFn = i32 (TRT_GUEST_ABI*)(void*, void***, u32*);
+    auto pref = resolve_fn<PrefetchFn>("kernel32.dll", "PrefetchVirtualMemory");
+    auto spin = resolve_fn<SpinFn>("kernel32.dll", "SetCriticalSectionSpinCount");
+    auto curr = resolve_fn<CurrFn>("kernel32.dll", "GetCurrencyFormatW");
+    auto wow64 = resolve_fn<Wow64Fn>("kernel32.dll", "GetSystemWow64DirectoryW");
+    auto ep = resolve_fn<EnumProcFn>("kernel32.dll", "K32EnumProcesses");
+    auto mfe = resolve_fn<MfEnumFn>("mf.dll", "MFEnumDeviceSources");
+    u8 cs_buf[48] = {};
+    u16 in_val[] = {'1','2','.','5','0',0};
+    u16 out_w[32] = {};
+    u32 pids[4] = {}, ret_cb = 0;
+    void** mf_out = (void**)0x1;
+    u32 mf_cnt = 99;
+    check(pref && pref(nullptr, 0, nullptr, 0) == 1, "kernel32 PrefetchVirtualMemory");
+    check(spin && spin(cs_buf, 4000) == 0 && spin(cs_buf, 1000) == 4000, "kernel32 SetCriticalSectionSpinCount");
+    check(curr && curr(0, 0, in_val, nullptr, out_w, 32) > 0 && out_w[0] == '$', "kernel32 GetCurrencyFormatW");
+    check(wow64 && wow64(out_w, 32) > 0 && out_w[0] == 'C', "kernel32 GetSystemWow64DirectoryW");
+    check(ep && ep(pids, sizeof(pids), &ret_cb) == 1 && ret_cb == 4, "kernel32 K32EnumProcesses");
+    check(resolve_fn<void*>("kernel32.dll", "K32GetModuleBaseNameA") &&
+          resolve_fn<void*>("kernel32.dll", "K32GetMappedFileNameW") &&
+          resolve_fn<void*>("dbghelp.dll", "SymGetModuleInfo64") &&
+          resolve_fn<void*>("dbghelp.dll", "EnumerateLoadedModules64"),
+          "K32* and dbghelp SymGetModuleInfo64/EnumerateLoadedModules64 resolve");
+    check(mfe && mfe(nullptr, &mf_out, &mf_cnt) == 0 && mf_out == nullptr && mf_cnt == 0, "mf MFEnumDeviceSources");
+    check(resolve_fn<void*>("amd_ags_x64.dll", "agsDriverExtensionsDX11_SetDiskShaderCacheEnabled") &&
+          resolve_fn<void*>("amd_ags_x64.dll", "agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount") &&
+          resolve_fn<void*>("d3dx11_43.dll", "D3DX11CompileFromMemory") &&
+          resolve_fn<void*>("steam_api64.dll", "SteamInternal_GameServer_Init") &&
+          resolve_fn<void*>("steam_api64.dll", "SteamAPI_ManualDispatch_GetAPICallResult"),
+          "amd_ags / d3dx11 / steam_api64 queued imports resolve");
+  }
+
+  // 6. OpenGL glClearBufferSubData + GLU32 (Cube World tessellator, Wallpaper Engine, CSS)
+  {
+    using ErrFn = const u8* (TRT_GUEST_ABI*)(u32);
+    using NewTessFn = void* (TRT_GUEST_ABI*)();
+    using DelTessFn = void (TRT_GUEST_ABI*)(void*);
+    using CbTessFn = void (TRT_GUEST_ABI*)(void*, u32, void*);
+    using BegPolyFn = void (TRT_GUEST_ABI*)(void*, void*);
+    using BegContFn = void (TRT_GUEST_ABI*)(void*);
+    using VertFn = void (TRT_GUEST_ABI*)(void*, const double*, void*);
+    auto gerr = resolve_fn<ErrFn>("glu32.dll", "gluErrorString");
+    auto ntess = resolve_fn<NewTessFn>("glu32.dll", "gluNewTess");
+    auto dtess = resolve_fn<DelTessFn>("glu32.dll", "gluDeleteTess");
+    auto cbtess = resolve_fn<CbTessFn>("glu32.dll", "gluTessCallback");
+    auto bpoly = resolve_fn<BegPolyFn>("glu32.dll", "gluTessBeginPolygon");
+    auto bcont = resolve_fn<BegContFn>("glu32.dll", "gluTessBeginContour");
+    auto vtx = resolve_fn<VertFn>("glu32.dll", "gluTessVertex");
+    auto econt = resolve_fn<BegContFn>("glu32.dll", "gluTessEndContour");
+    auto epoly = resolve_fn<BegContFn>("glu32.dll", "gluTessEndPolygon");
+    check(resolve_fn<void*>("opengl32.dll", "glClearBufferSubData") != nullptr, "opengl32 glClearBufferSubData resolves");
+    check(gerr && strcmp((const char*)gerr(0), "no error") == 0, "glu32 gluErrorString");
+    check(resolve_fn<void*>("glu32.dll", "gluPerspective") && resolve_fn<void*>("glu32.dll", "gluSphere"), "glu32 perspective/quadrics resolve");
+    struct TessState { int begins = 0; int verts = 0; int ends = 0; };
+    TessState ts;
+    auto on_begin = +[](u32, void* ud) TRT_GUEST_ABI { static_cast<TessState*>(ud)->begins++; };
+    auto on_vert = +[](void*, void* ud) TRT_GUEST_ABI { static_cast<TessState*>(ud)->verts++; };
+    auto on_end = +[](void* ud) TRT_GUEST_ABI { static_cast<TessState*>(ud)->ends++; };
+    void* t = ntess ? ntess() : nullptr;
+    if (t && cbtess && bpoly && bcont && vtx && econt && epoly && dtess) {
+      cbtess(t, 100106u, (void*)on_begin);
+      cbtess(t, 100107u, (void*)on_vert);
+      cbtess(t, 100108u, (void*)on_end);
+      bpoly(t, &ts);
+      bcont(t);
+      double p0[3] = {0,0,0}, p1[3] = {1,0,0}, p2[3] = {0,1,0};
+      vtx(t, p0, p0); vtx(t, p1, p1); vtx(t, p2, p2);
+      econt(t);
+      epoly(t);
+      dtess(t);
+    }
+    check(ts.begins == 1 && ts.verts == 3 && ts.ends == 1, "glu32 tessellator invokes begin/vertex/end callbacks");
+  }
+
+  // 7. GDI+ FontCollection & GDI WorldTransform
+  {
+    using NewColFn = i32 (TRT_GUEST_ABI*)(void**);
+    using CntFn = i32 (TRT_GUEST_ABI*)(void*, i32*);
+    using ListFn = i32 (TRT_GUEST_ABI*)(void*, i32, void**, i32*);
+    using NameFn = i32 (TRT_GUEST_ABI*)(void*, u16*, u16);
+    auto ncol = resolve_fn<NewColFn>("gdiplus.dll", "GdipNewInstalledFontCollection");
+    auto fcnt = resolve_fn<CntFn>("gdiplus.dll", "GdipGetFontCollectionFamilyCount");
+    auto flst = resolve_fn<ListFn>("gdiplus.dll", "GdipGetFontCollectionFamilyList");
+    auto fnam = resolve_fn<NameFn>("gdiplus.dll", "GdipGetFamilyName");
+    void* col = nullptr; i32 cnt = 0, found = 0; void* fam = nullptr; u16 name[32] = {};
+    check(ncol && ncol(&col) == 0 && col && fcnt && fcnt(col, &cnt) == 0 && cnt == 1 &&
+          flst && flst(col, 1, &fam, &found) == 0 && found == 1 && fam &&
+          fnam && fnam(fam, name, 0) == 0 && name[0] == 'A',
+          "gdiplus FontCollection enumerates family");
+
+    using SetGmFn = int (TRT_GUEST_ABI*)(void*, int);
+    using XfFn = int (TRT_GUEST_ABI*)(void*, float*);
+    using SetXfFn = int (TRT_GUEST_ABI*)(void*, const float*);
+    auto sgm = resolve_fn<SetGmFn>("gdi32.dll", "SetGraphicsMode");
+    auto sxf = resolve_fn<SetXfFn>("gdi32.dll", "SetWorldTransform");
+    auto gxf = resolve_fn<XfFn>("gdi32.dll", "GetWorldTransform");
+    void* fake_dc = (void*)0x12340000;
+    float in_xf[6] = {2.0f, 0.0f, 0.0f, 3.0f, 10.0f, 20.0f};
+    float out_xf[6] = {};
+    check(sgm && sgm(fake_dc, 2) == 1 && sxf && sxf(fake_dc, in_xf) == 1 &&
+          gxf && gxf(fake_dc, out_xf) == 1 && out_xf[0] == 2.0f && out_xf[4] == 10.0f,
+          "gdi32 SetGraphicsMode + SetWorldTransform/GetWorldTransform roundtrip");
+  }
+
+  // 8. WinMM real MMIO RIFF parsing (Call of Juarez Gunslinger)
+  {
+    using OpenAFn = void* (TRT_GUEST_ABI*)(const char*, void*, u32);
+    using DescFn = u32 (TRT_GUEST_ABI*)(void*, void*, const void*, u32);
+    using ReadFn = i32 (TRT_GUEST_ABI*)(void*, char*, i32);
+    using AscFn = u32 (TRT_GUEST_ABI*)(void*, void*, u32);
+    using CloseFn = u32 (TRT_GUEST_ABI*)(void*, u32);
+    auto mopen = resolve_fn<OpenAFn>("winmm.dll", "mmioOpenA");
+    auto mdesc = resolve_fn<DescFn>("winmm.dll", "mmioDescend");
+    auto mread = resolve_fn<ReadFn>("winmm.dll", "mmioRead");
+    auto masc = resolve_fn<AscFn>("winmm.dll", "mmioAscend");
+    auto mclose = resolve_fn<CloseFn>("winmm.dll", "mmioClose");
+    // Build a minimal 28-byte RIFF/WAVE memory buffer with a 4-byte "fmt " chunk
+    u8 riff[28] = {
+      'R','I','F','F', 20,0,0,0, 'W','A','V','E',
+      'f','m','t',' ', 4,0,0,0,  1,2,3,4,
+      'd','a','t','a'
+    };
+    u8 mmioinfo[72] = {};
+    u32 fcc_mem = 0x204D454Du;
+    i32 cch = (i32)sizeof(riff);
+    void* pch = riff;
+    memcpy(mmioinfo + 4, &fcc_mem, 4);
+    memcpy(mmioinfo + 24, &cch, 4);
+    memcpy(mmioinfo + 32, &pch, sizeof(void*));
+    void* h = mopen ? mopen(nullptr, mmioinfo, 0) : nullptr;
+    struct { u32 ckid, cksize, fcc, off, flags; } ck_riff = {}, ck_fmt = {};
+    ck_riff.fcc = 0x45564157u;  // 'WAVE'
+    ck_fmt.ckid = 0x20746D66u;  // 'fmt '
+    u8 payload[4] = {};
+    bool ok = h && mdesc && mread && masc && mclose &&
+              mdesc(h, &ck_riff, nullptr, 0x20u) == 0 &&
+              mdesc(h, &ck_fmt, &ck_riff, 0x10u) == 0 &&
+              ck_fmt.cksize == 4 &&
+              mread(h, (char*)payload, 4) == 4 &&
+              payload[0] == 1 && payload[3] == 4 &&
+              masc(h, &ck_fmt, 0) == 0 &&
+              mclose(h, 0) == 0;
+    check(ok, "winmm mmioOpenA/Descend/Read/Ascend/Close parses RIFF WAVE memory stream");
+  }
+
+  // 9. MSVCRT _dup + MSVCP140 / MSVCP140_1 (NBA 2K20, Spider-Man, Metro 2033, ps3 emulator)
+  {
+    check(resolve_fn<void*>("msvcrt.dll", "_dup") != nullptr, "msvcrt _dup resolves");
+    using PmrFn = void* (TRT_GUEST_ABI*)();
+    auto pmr = resolve_fn<PmrFn>("msvcp140_1.dll", "_Aligned_get_default_resource");
+    bool pmr_ok = false;
+    if (pmr) {
+      void* res = pmr();
+      if (res) {
+        void** vtbl = *(void***)res;
+        auto do_alloc = (void* (TRT_GUEST_ABI*)(void*, size_t, size_t))vtbl[1];
+        auto do_dealloc = (void (TRT_GUEST_ABI*)(void*, void*, size_t, size_t))vtbl[2];
+        void* p = do_alloc(res, 64, 32);
+        if (p && ((uintptr_t)p % 32) == 0) {
+          pmr_ok = true;
+          do_dealloc(res, p, 64, 32);
+        }
+      }
+    }
+    check(pmr_ok, "msvcp140_1 _Aligned_get_default_resource allocates aligned memory");
+    check(resolve_fn<void*>("msvcp140.dll", "??_7ios_base@std@@6B@") &&
+          resolve_fn<void*>("msvcp140.dll", "?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ") &&
+          resolve_fn<void*>("msvcp140.dll", "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z") &&
+          resolve_fn<void*>("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z") &&
+          resolve_fn<void*>("msvcp140.dll", "?widen@?$ctype@_W@std@@QEBA_WD@Z") &&
+          resolve_fn<void*>("msvcp140.dll", "_Mbrtowc"),
+          "msvcp140 NBA 2K20 / Spider-Man / Metro 2033 / OpenTTD exports resolve");
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -13205,6 +13447,7 @@ int main(int argc, char** argv) {
   test_run113_portal_coffin();
   test_security_base_nullsleep();
   test_halflife_pe32_guest_string_mem_and_paths();
+  test_queued35_patterns();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
