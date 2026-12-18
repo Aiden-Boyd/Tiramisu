@@ -1408,6 +1408,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_telemetry"
 "$out/test_telemetry"
 
+# --- 49c. Parked telemetry clusters: detail-free faults, Mono 0xe0000001, code-1 exits ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_parked_clusters.cpp src/host/telemetry.cpp src/host/crash_report.cpp \
+  src/host/console_detect.cpp src/host/settings.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_parked_clusters"
+"$out/test_parked_clusters"
+
 # --- 50. ABI conformance ratchet: every claimed BUILTIN symbol must answer the
 #         x86 dispatcher's argument-count question. A symbol without an entry
 #         is a silent stack corruption, not a missing feature. The gap set is
