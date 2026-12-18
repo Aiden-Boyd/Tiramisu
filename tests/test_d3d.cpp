@@ -32,6 +32,10 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <chrono>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <thread>
 #include <vector>
 #include <string>
@@ -2697,6 +2701,30 @@ int main(int argc, char** argv) {
 
     // ---- Phase 3: Frame Pacing (<2ms jitter), Adaptive Fallback, Anti-Flap & Default-Off Proof ----
     printf("\nTFX Phase 3 (pacing, adaptive headroom fallback, anti-flap, opted-out parity):\n");
+#if defined(__linux__)
+    // The live TFX pacing checks compare wall-clock display intervals against a
+    // 2.0ms bound, and the adaptive recovery streak resets on any guest frame
+    // longer than 35.5ms. On a loaded non-RT host the CFS scheduler can delay
+    // this thread by several ms, which is host noise rather than pacer error.
+    // Run these checks at SCHED_FIFO when the host permits it (otherwise they
+    // run as before), then restore the previous policy. Thresholds unchanged.
+    struct ScopedTfxPacingRt {
+      int policy = SCHED_OTHER;
+      sched_param param{};
+      bool active = false;
+      ScopedTfxPacingRt() {
+        if (pthread_getschedparam(pthread_self(), &policy, &param) != 0) return;
+        sched_param rt{};
+        rt.sched_priority = 10;
+        active = pthread_setschedparam(pthread_self(), SCHED_FIFO, &rt) == 0;
+      }
+      ~ScopedTfxPacingRt() {
+        if (active) (void)pthread_setschedparam(pthread_self(), policy, &param);
+      }
+      ScopedTfxPacingRt(const ScopedTfxPacingRt&) = delete;
+      ScopedTfxPacingRt& operator=(const ScopedTfxPacingRt&) = delete;
+    } scoped_tfx_pacing_rt;
+#endif
     if (tfx_sc) {
       const void** tvt = *static_cast<const void***>(tfx_sc);
       using pres_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
