@@ -227,4 +227,12 @@ void trt_pad_set_vibration(u32 index, u16 left_motor, u16 right_motor) {
   (void)right_motor;
 }
 
+// bridge_membudget.cpp (linked for the FMOD Studio PCM-cache pressure
+// callback) calls these host services. The harness has no CRT heap ledger
+// or guest VA tracker, and keeps its own last-error slot.
+void trt_crt_forget_all(void) {}
+void trt_va_forget_all(void) {}
+static thread_local u32 g_shim_last_error = 0;
+void TRT_STDCALL trt_SetLastError(u32 err) { g_shim_last_error = err; }
+
 }  // extern "C"

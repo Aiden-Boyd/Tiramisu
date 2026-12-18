@@ -49,6 +49,7 @@ if [[ "${1:-}" != "--force" ]] && [[ -f "$out/libfmod-real.so" ]] &&
    [[ -f "$here/gen/gen_steam_failvisible.inc" ]]; then
   stale=0
   for src in src/trt/bridge_fmod.cpp src/trt/bridge_fmod_studio.cpp \
+             src/trt/bridge_membudget.cpp \
              src/trt/audio_codecs.cpp src/trt/audio_codecs.h \
              src/trt/acm_codec.cpp src/trt/acm_codec.h \
              src/trt/trt_trace.cpp src/trt/trt_trace.h \
@@ -84,6 +85,9 @@ objs="$out/objs"
 mkdir -p "$objs"
 $CXX $CXXFLAGS -c src/trt/bridge_fmod.cpp -o "$objs/bridge_fmod.o"
 $CXX $CXXFLAGS -c src/trt/bridge_fmod_studio.cpp -o "$objs/bridge_fmod_studio.o"
+# bridge_fmod_studio registers a decoded-PCM pressure callback with the
+# memory-budget governor, so the .so carries the governor too.
+$CXX $CXXFLAGS -c src/trt/bridge_membudget.cpp -o "$objs/bridge_membudget.o"
 $CXX $CXXFLAGS -c src/trt/audio_codecs.cpp -o "$objs/audio_codecs.o"
 $CXX $CXXFLAGS -c src/trt/acm_codec.cpp -o "$objs/acm_codec.o"
 $CXX $CXXFLAGS -c src/trt/trt_trace.cpp -o "$objs/trt_trace.o"
@@ -102,7 +106,7 @@ $CXX $CXXFLAGS -c third_party/mono-bridges/mono_steam_door.cpp \
 
 # 3. Link.
 $CXX -shared -fPIC -Wl,-Bsymbolic -Wl,-Bsymbolic-functions -Wl,--no-undefined \
-  "$objs/bridge_fmod.o" "$objs/bridge_fmod_studio.o" "$objs/audio_codecs.o" \
+  "$objs/bridge_fmod.o" "$objs/bridge_fmod_studio.o" "$objs/bridge_membudget.o" "$objs/audio_codecs.o" \
   "$objs/acm_codec.o" "$objs/trt_trace.o" \
   "$objs/vendor_stb_vorbis.o" "$objs/vendor_dr_mp3.o" "$objs/mono_dllmap_shim.o" \
   "$objs/mono_fmod_door.o" -lpthread -lm \
