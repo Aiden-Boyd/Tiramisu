@@ -1137,11 +1137,41 @@ std::atomic<int64_t> g_launch_issue_code{-1};
 
 std::atomic<bool> g_worker_fault_recorded{false};
 
+static bool describe_fault_pc_parts(uintptr_t pc, char* mod_out, size_t mod_cap,
+                                    char* off_out, size_t off_cap,
+                                    char* out, size_t cap,
+                                    char* leaf_mod_out, size_t leaf_mod_cap,
+                                    bool resolve_guest);
+
 void checkpoint_worker_fault(u32 code, u64 addr, u32 tid) {
   const auto phase = g_launch_phase.load();
   if (phase == longan::launch_phase::none || g_worker_fault_recorded.exchange(true)) return;
   longan::launch_worker_fault_write(g_local_state, {phase, longan::launch_outcome::guest_fault, code});
-  longan::launch_fault_detail_write(g_local_state, {code, addr, tid});
+  longan::launch_fault_detail detail{};
+  detail.code = code;
+  detail.addr = addr;
+  detail.tid = tid;
+  if (addr) {
+    describe_fault_pc_parts(static_cast<uintptr_t>(addr),
+                            detail.fault_module, sizeof(detail.fault_module),
+                            detail.fault_offset, sizeof(detail.fault_offset),
+                            nullptr, 0, nullptr, 0, true);
+  }
+#ifdef _WIN32
+  void* raw_frames[8]{};
+  const USHORT captured = RtlCaptureStackBackTrace(1, 6, raw_frames, nullptr);
+  for (USHORT i = 0; i < captured && detail.frame_count < 6u; ++i) {
+    char fmod[64]{};
+    char foff[24]{};
+    if (describe_fault_pc_parts(reinterpret_cast<uintptr_t>(raw_frames[i]),
+                                nullptr, 0, foff, sizeof(foff),
+                                nullptr, 0, fmod, sizeof(fmod), true)) {
+      snprintf(detail.frames[detail.frame_count++], sizeof(detail.frames[0]),
+               "%s+%s", fmod, foff);
+    }
+  }
+#endif
+  longan::launch_fault_detail_write(g_local_state, detail);
 }
 
 void checkpoint_phase(longan::launch_phase phase) {
@@ -1175,12 +1205,19 @@ static void report_orphaned_session() {
   tin.phase = ckpt.phase;
   tin.outcome = longan::launch_outcome::host_fault;
   tin.code = have_detail ? detail.code : ckpt.code;
-  if (have_detail && detail.addr) {
-    char abuf[24];
-    snprintf(abuf, sizeof(abuf), "0x%llx", static_cast<unsigned long long>(detail.addr));
-    tin.fault_addr = abuf;
-    tin.thread_id = detail.tid;
-    tin.fault_thread = "worker";
+  if (have_detail) {
+    if (detail.addr) {
+      char abuf[24];
+      snprintf(abuf, sizeof(abuf), "0x%llx", static_cast<unsigned long long>(detail.addr));
+      tin.fault_addr = abuf;
+      tin.thread_id = detail.tid;
+      tin.fault_thread = "worker";
+    }
+    if (detail.fault_module[0]) tin.fault_module = detail.fault_module;
+    if (detail.fault_offset[0]) tin.fault_offset = detail.fault_offset;
+    for (uint32_t i = 0; i < detail.frame_count && i < 6u; ++i) {
+      if (detail.frames[i][0]) tin.backtrace.emplace_back(detail.frames[i]);
+    }
   }
   longan::telemetry_record_launch(g_local_state, true, tin);
   longan::launch_checkpoint_write(
@@ -1189,7 +1226,8 @@ static void report_orphaned_session() {
 }
 
 void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t pc = 0,
-                        uint32_t tid = 0, const char* thread_role = "") {
+                        uint32_t tid = 0, const char* thread_role = "",
+                        const uint64_t* frames = nullptr, int frame_count = 0) {
   const auto phase = g_launch_phase.load();
   auto expected = longan::launch_outcome::running;
   if (phase != longan::launch_phase::none &&
@@ -1227,6 +1265,20 @@ void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t
       tin.fault_thread = thread_role;
       tin.exit_caller = g_exit_caller_pending;
       g_exit_caller_pending.clear();
+      if (frames && frame_count > 0) {
+        const int limit = frame_count < static_cast<int>(longan::k_telemetry_max_backtrace)
+                              ? frame_count
+                              : static_cast<int>(longan::k_telemetry_max_backtrace);
+        for (int i = 0; i < limit; ++i) {
+          char f_mod[160] = {};
+          char f_off[32] = {};
+          if (describe_fault_pc_parts(static_cast<uintptr_t>(frames[i]), nullptr, 0,
+                                      f_off, sizeof(f_off), nullptr, 0,
+                                      f_mod, sizeof(f_mod), true)) {
+            tin.backtrace.push_back(std::string(f_mod) + "+" + f_off);
+          }
+        }
+      }
       longan::telemetry_record_launch(g_local_state, true, tin);
     } else {
       longan::telemetry_purge_queue(g_local_state);
@@ -1315,7 +1367,20 @@ void host_exit_trap(int code) {
       g_exit_caller_pending = std::string(mod) + "+" + off;
     }
   }
-  checkpoint_outcome(longan::launch_outcome::guest_exit, static_cast<u32>(code), caller);
+  uint64_t exit_frames[8]{};
+  int exit_frame_count = 0;
+#ifdef _WIN32
+  if (code != 0) {
+    void* raw_frames[8]{};
+    const USHORT captured = RtlCaptureStackBackTrace(1, 8, raw_frames, nullptr);
+    for (USHORT i = 0; i < captured && exit_frame_count < 8; ++i) {
+      exit_frames[exit_frame_count++] = reinterpret_cast<uintptr_t>(raw_frames[i]);
+    }
+  }
+#endif
+  checkpoint_outcome(longan::launch_outcome::guest_exit, static_cast<u32>(code), caller,
+                     static_cast<uint32_t>(GetCurrentThreadId()), "guest",
+                     exit_frames, exit_frame_count);
   if (GetCurrentThreadId() == g_guest_tid) {
     g_exit_code = code;
     std::longjmp(g_exit_jmp, 1);
@@ -1622,7 +1687,8 @@ int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
                      fault.has_record
                          ? reinterpret_cast<uintptr_t>(fault.record.ExceptionAddress)
                          : 0,
-                     fault.tid, "guest");
+                     fault.tid, "guest",
+                     reinterpret_cast<const uint64_t*>(fault.frames), fault.frame_count);
   report_guest_fault(fault);
   return 1;
 }
@@ -1639,6 +1705,7 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   trt_syscall_trap_install();
   g_exit_code = 0;
   g_raise_code = 0;
+  trt_telemetry_reset_guest_dbg();
   g_guest_tid = GetCurrentThreadId();
   trt_boot_exit_trap = &host_exit_trap;
   trt_boot_raise_trap = nullptr;  // let caught C++ EH unwind via OS .pdata
@@ -2544,7 +2611,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       note_fault_frames(map_seh_code, g_launch_fault_frames,
                         g_launch_fault_frame_count);
       checkpoint_outcome(longan::launch_outcome::host_fault, map_seh_code, map_seh_addr,
-                         static_cast<uint32_t>(GetCurrentThreadId()), "worker");
+                         static_cast<uint32_t>(GetCurrentThreadId()), "worker",
+                         reinterpret_cast<const uint64_t*>(g_launch_fault_frames),
+                         g_launch_fault_frame_count);
       // A host SEH during mapping is a fault, not a PE-signature failure.
       // Report it as MAP_SEH with the real code so the user sees the
       // breakpoint/access violation instead of a bogus BAD_PE.
@@ -2639,7 +2708,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       note_fault_frames(run_seh_code, g_launch_fault_frames,
                         g_launch_fault_frame_count);
       checkpoint_outcome(longan::launch_outcome::host_fault, run_seh_code, run_seh_addr,
-                         static_cast<uint32_t>(GetCurrentThreadId()), "worker");
+                         static_cast<uint32_t>(GetCurrentThreadId()), "worker",
+                         reinterpret_cast<const uint64_t*>(g_launch_fault_frames),
+                         g_launch_fault_frame_count);
       longan::launch_fault_detail_write(
           g_local_state,
           {run_seh_code, static_cast<uint64_t>(run_seh_addr),

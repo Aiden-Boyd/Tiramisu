@@ -5278,6 +5278,40 @@ void trt_exit_diag_format(char* out, size_t cap, u32 code, u64 caller,
 // telemetry launch record (the trap runs inside trt_ExitProcess, so the
 // line is in tiramisu.log before the record is written). Silent for a
 // clean exit with no failed lookups; otherwise one cheap line.
+static std::mutex g_guest_dbg_mu;
+static char g_guest_dbg_last[168] = {};
+
+void trt_telemetry_note_guest_dbg(const char* msg) {
+  if (!msg || !msg[0]) return;
+  char clean[168];
+  size_t n = 0;
+  for (size_t i = 0; msg[i] && n + 1 < sizeof(clean); ++i) {
+    const unsigned char c = static_cast<unsigned char>(msg[i]);
+    if (c >= 0x20 && c < 0x7f) {
+      clean[n++] = static_cast<char>(c);
+    } else if (c == '\n' || c == '\r' || c == '\t') {
+      if (n > 0 && clean[n - 1] != ' ') clean[n++] = ' ';
+    }
+  }
+  while (n > 0 && clean[n - 1] == ' ') --n;
+  clean[n] = '\0';
+  if (n == 0) return;
+  std::lock_guard<std::mutex> lk(g_guest_dbg_mu);
+  memcpy(g_guest_dbg_last, clean, n + 1);
+}
+
+const char* trt_telemetry_last_guest_dbg(void) {
+  static thread_local char tls_buf[168];
+  std::lock_guard<std::mutex> lk(g_guest_dbg_mu);
+  memcpy(tls_buf, g_guest_dbg_last, sizeof(tls_buf));
+  return tls_buf;
+}
+
+void trt_telemetry_reset_guest_dbg(void) {
+  std::lock_guard<std::mutex> lk(g_guest_dbg_mu);
+  g_guest_dbg_last[0] = '\0';
+}
+
 static void log_exit_diag(u32 code, u64 caller) {
   char gpa_buf[8 * 128];
   const int gpa_n = trt_telemetry_failed_gpa_tail(gpa_buf, (int)sizeof(gpa_buf));
@@ -5286,6 +5320,20 @@ static void log_exit_diag(u32 code, u64 caller) {
   trt_exit_diag_format(line, sizeof(line), code, caller,
                        trt_telemetry_last_api(), gpa_buf);
   boot_log(line);
+  if (code != 0) {
+    const u32 last_err = err_ref_for_current_thread();
+    const char* dbg = trt_telemetry_last_guest_dbg();
+    char dline[256];
+    if (dbg && dbg[0]) {
+      snprintf(dline, sizeof(dline), "exit-diag: code=%u err=%u dbg=%.160s",
+               code, last_err, dbg);
+    } else {
+      snprintf(dline, sizeof(dline), "exit-diag: code=%u err=%u api=%.64s",
+               code, last_err,
+               trt_telemetry_last_api() ? trt_telemetry_last_api() : "(none)");
+    }
+    boot_log(dline);
+  }
 }
 
 void TRT_STDCALL trt_ExitProcess(u32 code) {
@@ -6664,31 +6712,49 @@ static bool mono_exception_describe(u64 exc, char* class_buf, size_t class_cap,
   u64 vtable = 0;
   if (!mono_read_qword_guarded(exc, &vtable) || !vtable) return false;
   u64 class_name = 0, message = 0;
-  if (!mono_read_qword_guarded(exc + 16, &class_name) || !class_name) return false;
-  (void)mono_read_qword_guarded(exc + 24, &message);  // message may be null
-  if (!mono_read_string_guarded(class_name, class_buf, class_cap)) return false;
-  if (!class_buf[0]) return false;
-  if (message) {
-    if (!mono_read_string_guarded(message, msg_buf, msg_cap)) msg_buf[0] = '\0';
-  } else {
-    msg_buf[0] = '\0';
+  (void)mono_read_qword_guarded(exc + 16, &class_name);
+  (void)mono_read_qword_guarded(exc + 24, &message);
+  class_buf[0] = '\0';
+  msg_buf[0] = '\0';
+  const bool got_cls =
+      class_name != 0 && mono_read_string_guarded(class_name, class_buf, class_cap) &&
+      class_buf[0] != '\0';
+  const bool got_msg =
+      message != 0 && mono_read_string_guarded(message, msg_buf, msg_cap) &&
+      msg_buf[0] != '\0';
+  if (!got_cls && !got_msg) return false;
+  if (!got_cls) {
+    snprintf(class_buf, class_cap, "Exception");
   }
   return true;
 }
 
-void trt_mono_log_unhandled(const u64* args, u32 count) {
+void trt_mono_log_unhandled_ex(u32 flags, const u64* args, u32 count) {
   char cls[128] = {};
   char msg[256] = {};
   char line[512];
+  const char* dbg = trt_telemetry_last_guest_dbg();
   if (args && count >= 1 && args[0] &&
       mono_exception_describe(args[0], cls, sizeof(cls), msg, sizeof(msg))) {
     snprintf(line, sizeof(line), "mono: unhandled exception %s: %s", cls, msg);
   } else {
+    const u32 last_err = err_ref_for_current_thread();
+    const char* api = trt_telemetry_last_api();
     snprintf(line, sizeof(line),
-             "mono: unhandled exception (object unreadable at 0x%llx)",
-             (unsigned long long)(args && count >= 1 ? args[0] : 0ull));
+             "mono: unhandled exception (object unreadable at 0x%llx) n=%u f=0x%x err=%u api=%.32s",
+             (unsigned long long)(args && count >= 1 ? args[0] : 0ull),
+             count, flags, last_err, (api && api[0]) ? api : "(none)");
   }
   boot_log(line);
+  if (dbg && dbg[0]) {
+    char dline[224];
+    snprintf(dline, sizeof(dline), "mono: unhandled dbg: %.160s", dbg);
+    boot_log(dline);
+  }
+}
+
+void trt_mono_log_unhandled(const u64* args, u32 count) {
+  trt_mono_log_unhandled_ex(0u, args, count);
 }
 
 #if !defined(_WIN32) && defined(__x86_64__)
@@ -7469,7 +7535,7 @@ extern "C" __attribute__((used)) void trt_raise_exception_sysv(
   // Sprint 3 item 46: the guest's last-chance filter gets its one look at the
   // record BEFORE the runtime terminates (SetUnhandledExceptionFilter
   // semantics: the filter runs, then the process dies either way).
-  if (code == 0xe0000001u) trt_mono_log_unhandled(args, count);
+  if (code == 0xe0000001u) trt_mono_log_unhandled_ex(flags, args, count);
   eh_run_unhandled_filter(ex, ctx);
   if (trt_boot_raise_trap) trt_boot_raise_trap(code);
   boot_log("kernel32: RaiseException unhandled -> terminating");
@@ -8516,7 +8582,7 @@ void TRT_STDCALL trt_RaiseException(u32 code, u32 flags, u32 count, u64* args) {
   // managed type + message (the record only carried the code before).
   // Unthrottled: an unhandled managed exception ends the game, so it is
   // rare by definition; the read is guarded and never changes behaviour.
-  if (code == 0xe0000001u) trt_mono_log_unhandled(args, count);
+  if (code == 0xe0000001u) trt_mono_log_unhandled_ex(flags, args, count);
   if (trt_boot_raise_trap) { trt_boot_raise_trap(code); }
   // .157 DIAGNOSTIC: decode the MSVC C++ exception type name so a throw
   // names itself instead of dying as an anonymous 0xe06d7363. The .156

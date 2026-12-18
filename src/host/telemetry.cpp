@@ -1214,6 +1214,21 @@ void telemetry_observe_log(const char* line) {
     telemetry_note_event(ev);
     return;
   }
+  if (sv.starts_with("mono: unhandled dbg: ")) {
+    std::string ev = "monodbg:";
+    const std::string_view rest = sv.substr(21);
+    ev += rest.substr(0, std::min<size_t>(rest.size(), 64));  // 72-char cap
+    telemetry_note_event(ev);
+    return;
+  }
+  if (sv.starts_with("exit-diag: ") &&
+      sv.find("code=0 ") == std::string_view::npos) {
+    std::string ev = "exit:";
+    const std::string_view rest = sv.substr(11);
+    ev += rest.substr(0, std::min<size_t>(rest.size(), 67));  // 72-char cap
+    telemetry_note_event(ev);
+    return;
+  }
 
   // ---- A. Unimplemented API census ----
   if (sv.find("(unimplemented)") != std::string_view::npos) {
@@ -1705,10 +1720,18 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
                                    : clamp_settings_snapshot(in.settings);
     r.phase = telemetry_phase_name(in.phase);
     r.outcome = telemetry_outcome_name(in.outcome);
-    if (!in.fault_module.empty()) {
+    const bool has_fault_code =
+        !in.fault_module.empty() ||
+        ((in.outcome == launch_outcome::guest_fault ||
+          in.outcome == launch_outcome::host_fault ||
+          in.outcome == launch_outcome::guest_exit) &&
+         in.code != 0);
+    if (has_fault_code) {
       char fcode[16];
       snprintf(fcode, sizeof(fcode), "0x%08x", static_cast<unsigned>(in.code));
       r.fault_code = fcode;
+    }
+    if (!in.fault_module.empty()) {
       r.fault_module = telemetry_leaf_name(in.fault_module);
       r.fault_offset = sanitize_api_name(in.fault_offset);
     }
@@ -1737,6 +1760,15 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
     r.exit_gpa = telemetry_session_exit_gpa();
     r.guard_hit = telemetry_session_guard_hit();
     r.loaded_modules = telemetry_session_loaded_modules();
+    if (!in.backtrace.empty()) {
+      r.include_backtrace = true;
+      r.backtrace.reserve(std::min(in.backtrace.size(), k_telemetry_max_backtrace));
+      for (const auto& raw_frame : in.backtrace) {
+        if (r.backtrace.size() >= k_telemetry_max_backtrace) break;
+        const std::string clean = sanitize_api_name(telemetry_leaf_name(raw_frame));
+        if (!clean.empty()) r.backtrace.push_back(clean);
+      }
+    }
     r.session_launches = telemetry_session_launches();
     r.ts = in.ts ? in.ts : static_cast<int64_t>(std::time(nullptr));
 

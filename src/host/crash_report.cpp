@@ -325,11 +325,27 @@ bool launch_fault_detail_write(const std::string& local_state,
     const std::string temporary = path + ".tmp";
     FILE* file = fopen(temporary.c_str(), "wb");
     if (!file) return false;
+    const uint32_t clamped_frames = detail.frame_count <= 6u ? detail.frame_count : 6u;
     const uint32_t fields[] = {
-        0x31444654u, detail.code,
+        0x32444654u, detail.code,
         static_cast<uint32_t>(detail.addr & 0xFFFFFFFFu),
-        static_cast<uint32_t>(detail.addr >> 32), detail.tid};
-    const bool written = fwrite(fields, sizeof(fields), 1, file) == 1;
+        static_cast<uint32_t>(detail.addr >> 32), detail.tid, clamped_frames};
+    char mod_buf[96]{};
+    char off_buf[24]{};
+    char frame_buf[6][96]{};
+    memcpy(mod_buf, detail.fault_module, sizeof(mod_buf));
+    mod_buf[sizeof(mod_buf) - 1] = '\0';
+    memcpy(off_buf, detail.fault_offset, sizeof(off_buf));
+    off_buf[sizeof(off_buf) - 1] = '\0';
+    for (uint32_t i = 0; i < clamped_frames; ++i) {
+      memcpy(frame_buf[i], detail.frames[i], sizeof(frame_buf[i]));
+      frame_buf[i][sizeof(frame_buf[i]) - 1] = '\0';
+    }
+    const bool written =
+        fwrite(fields, sizeof(fields), 1, file) == 1 &&
+        fwrite(mod_buf, sizeof(mod_buf), 1, file) == 1 &&
+        fwrite(off_buf, sizeof(off_buf), 1, file) == 1 &&
+        fwrite(frame_buf, sizeof(frame_buf), 1, file) == 1;
     const bool closed = fclose(file) == 0;
     if (written && closed) {
 #ifdef _WIN32
@@ -354,14 +370,45 @@ bool launch_fault_detail_read(const std::string& local_state,
     if (!file) return false;
     uint32_t fields[5]{};
     const bool read = fread(fields, sizeof(fields), 1, file) == 1;
-    const bool exact = fgetc(file) == EOF && !ferror(file);
+    if (!read) {
+      fclose(file);
+      return false;
+    }
+    *detail = {};
+    if (fields[0] == 0x31444654u) {
+      const bool exact = fgetc(file) == EOF && !ferror(file);
+      fclose(file);
+      if (!exact) return false;
+      detail->code = fields[1];
+      detail->addr = static_cast<uint64_t>(fields[2]) |
+                     (static_cast<uint64_t>(fields[3]) << 32);
+      detail->tid = fields[4];
+      return true;
+    }
+    if (fields[0] == 0x32444654u) {
+      uint32_t frame_count = 0;
+      const bool ok =
+          fread(&frame_count, sizeof(frame_count), 1, file) == 1 &&
+          fread(detail->fault_module, sizeof(detail->fault_module), 1, file) == 1 &&
+          fread(detail->fault_offset, sizeof(detail->fault_offset), 1, file) == 1 &&
+          fread(detail->frames, sizeof(detail->frames), 1, file) == 1;
+      const bool exact = fgetc(file) == EOF && !ferror(file);
+      fclose(file);
+      if (!ok || !exact || frame_count > 6u) return false;
+      detail->code = fields[1];
+      detail->addr = static_cast<uint64_t>(fields[2]) |
+                     (static_cast<uint64_t>(fields[3]) << 32);
+      detail->tid = fields[4];
+      detail->fault_module[sizeof(detail->fault_module) - 1] = '\0';
+      detail->fault_offset[sizeof(detail->fault_offset) - 1] = '\0';
+      detail->frame_count = frame_count;
+      for (uint32_t i = 0; i < frame_count; ++i) {
+        detail->frames[i][sizeof(detail->frames[i]) - 1] = '\0';
+      }
+      return true;
+    }
     fclose(file);
-    if (!read || !exact || fields[0] != 0x31444654u) return false;
-    detail->code = fields[1];
-    detail->addr = static_cast<uint64_t>(fields[2]) |
-                   (static_cast<uint64_t>(fields[3]) << 32);
-    detail->tid = fields[4];
-    return true;
+    return false;
   } catch (...) {
     return false;
   }

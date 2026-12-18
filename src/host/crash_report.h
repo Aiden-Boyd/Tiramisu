@@ -71,6 +71,10 @@ struct launch_fault_detail {
   uint32_t code = 0;
   uint64_t addr = 0;
   uint32_t tid = 0;
+  char fault_module[96] = {};
+  char fault_offset[24] = {};
+  uint32_t frame_count = 0;
+  char frames[6][96] = {};
 };
 bool launch_fault_detail_write(const std::string& local_state,
                                const launch_fault_detail& detail) noexcept;
