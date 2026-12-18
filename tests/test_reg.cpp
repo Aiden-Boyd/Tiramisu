@@ -460,7 +460,9 @@ int main(int argc, char** argv) {
       const void* uname = nullptr;
       memcpy(&uname, c + 72, 8);
       ok = ok && bsz == 7 && bptr && memcmp(bptr, blob, 7) == 0;
-      ok = ok && uname && ((const u16*)uname)[0] == 'P';
+      u16 uname0 = 0;  // the stored username may be unaligned
+      if (uname) memcpy(&uname0, uname, 2);
+      ok = ok && uname && uname0 == 'P';
       trt_CredFree(out);
     }
     CHECK(ok, "CredReadW returns the stored blob + username");

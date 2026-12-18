@@ -1811,13 +1811,27 @@ std::vector<bool> g_tls_used;
 std::vector<u32> g_tls_gen;
 thread_local std::vector<std::pair<u32, void*>> t_tls_vals;
 
+// Unaligned-safe UTF-16 code-unit load: guest strings are not guaranteed
+// to be 2-byte aligned.
+static inline u16 utf16_load_unaligned(const u8* p) {
+  u16 v;
+  __builtin_memcpy(&v, p, sizeof v);
+  return v;
+}
+
 std::string utf16_to_utf8(const u16* w) {
   std::string out;
   if (!w) return out;
-  while (*w) {
-    u32 cp = *w++;
-    if (cp >= 0xD800u && cp <= 0xDBFFu && *w >= 0xDC00u && *w <= 0xDFFFu) {
-      cp = 0x10000u + (((cp - 0xD800u) << 10) | (*w++ - 0xDC00u));
+  const u8* p = (const u8*)w;
+  while (utf16_load_unaligned(p)) {
+    u32 cp = utf16_load_unaligned(p);
+    p += 2;
+    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+      const u16 next = utf16_load_unaligned(p);
+      if (next >= 0xDC00u && next <= 0xDFFFu) {
+        cp = 0x10000u + (((cp - 0xD800u) << 10) | (next - 0xDC00u));
+        p += 2;
+      }
     }
     if (cp < 0x80u) {
       out.push_back((char)cp);

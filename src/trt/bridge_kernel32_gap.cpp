@@ -1971,11 +1971,14 @@ u32 TRT_STDCALL trt_GetPrivateProfileStringW(const u16* app, const u16* key,
   std::vector<u16> w = ini_s2w(value);
   const u32 n = (u32)w.size();
   if (n >= size) {  // truncated: Win32 returns size-1 here
-    memcpy(out, w.data(), (size_t)(size - 1) * sizeof(u16));
+    // n == 0 leaves w.data() null; memcpy(.., null, 0) is still UB.
+    if (size > 1) memcpy(out, w.data(), (size_t)(size - 1) * sizeof(u16));
     out[size - 1] = 0;
     return size - 1;
   }
-  memcpy(out, w.data(), (size_t)n * sizeof(u16));
+  // An empty value (missing key, empty default) leaves w.data() null, and
+  // memcpy(.., null, 0) is UB even though it copies nothing.
+  if (n) memcpy(out, w.data(), (size_t)n * sizeof(u16));
   out[n] = 0;
   return n;
 }

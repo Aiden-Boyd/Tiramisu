@@ -329,7 +329,8 @@ i32 di_apply_axis_props(dinput_device* d, int axis, i32 v) {
   i32 out = 32767 + (centred < 0 ? -scaled : scaled);
   // DIPROP_RANGE remap.
   i32 lo = d->range_min[axis], hi = d->range_max[axis];
-  if (hi > lo) out = lo + (out * (hi - lo)) / 65535;
+  // 64-bit intermediate: out * (hi - lo) overflows i32 for wide DIPROP_RANGE.
+  if (hi > lo) out = lo + (i32)(((long long)out * (hi - lo)) / 65535);
   if (out < lo) out = lo;
   if (out > hi) out = hi;
   return out;

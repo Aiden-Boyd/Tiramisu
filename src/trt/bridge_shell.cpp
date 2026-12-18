@@ -863,10 +863,14 @@ int pidl_to_path(const void* pidl, char* out, u32 cap) {
   memcpy(&cb, p, 2);
   if (cb < 3) return 1;
   if (p[2] == k_pidl_file) {
-    const u16* wide = (const u16*)(p + 3);
     const u32 max_chars = (cb - 3) / 2;
     u32 i = 0;
-    for (; i < max_chars && wide[i] && i + 1 < cap; ++i) out[i] = (char)wide[i];
+    for (; i < max_chars && i + 1 < cap; ++i) {
+      u16 ch = 0;  // unaligned: the string starts at odd offset 3
+      memcpy(&ch, p + 3 + 2 * i, 2);
+      if (!ch) break;
+      out[i] = (char)ch;
+    }
     out[i] = 0;
     return 0;
   }

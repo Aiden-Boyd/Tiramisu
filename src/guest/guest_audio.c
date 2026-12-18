@@ -68,7 +68,7 @@ u32 GSTD audio_boot(u64 a, u64 b, u64 c) {
 
   void* voice = 0;
   if (((i32 GSTD (*)(void*, void**, const void*, u32, float, void*,
-                     const void*, u32))vmethod(engine, 5))(
+                     const void*, const void*))vmethod(engine, 5))(
           engine, &voice, wave, 0, 1.0f, 0, 0, 0) == 0 &&
       voice)
     bits |= 0x8u;
@@ -85,7 +85,7 @@ u32 GSTD audio_boot(u64 a, u64 b, u64 c) {
   tf[0] = 8; tf[1] = 32;
   void* voice_f = 0;
   if (((i32 GSTD (*)(void*, void**, const void*, u32, float, void*,
-                     const void*, u32))vmethod(engine, 5))(
+                     const void*, const void*))vmethod(engine, 5))(
           engine, &voice_f, wave_f, 0, 1.0f, 0, 0, 0) == 0 && voice_f)
     bits |= 0x100u;
 
@@ -98,7 +98,7 @@ u32 GSTD audio_boot(u64 a, u64 b, u64 c) {
   t8[0] = 1; t8[1] = 8;
   void* voice_8 = 0;
   if (((i32 GSTD (*)(void*, void**, const void*, u32, float, void*,
-                     const void*, u32))vmethod(engine, 5))(
+                     const void*, const void*))vmethod(engine, 5))(
           engine, &voice_8, wave_8, 0, 1.0f, 0, 0, 0) == 0 && voice_8)
     bits |= 0x400u;
 
@@ -117,7 +117,7 @@ u32 GSTD audio_boot(u64 a, u64 b, u64 c) {
   ex[0] = 0x10;  // GUID tail
   void* voice_x = 0;
   if (((i32 GSTD (*)(void*, void**, const void*, u32, float, void*,
-                     const void*, u32))vmethod(engine, 5))(
+                     const void*, const void*))vmethod(engine, 5))(
           engine, &voice_x, wave_x, 0, 1.0f, 0, 0, 0) == 0 && voice_x)
     bits |= 0x1000u;
 
