@@ -153,6 +153,7 @@ const apiset_rule k_rules[] = {
     {"api-ms-win-downlevel-version", "version.dll"},
     {"api-ms-win-downlevel-shlwapi", "shlwapi.dll"},
     {"api-ms-win-downlevel-normaliz", "normaliz.dll"},
+    {"api-ms-win-rtcore-ntuser", "user32.dll"},
 
     // ---- security / service ----
     {"api-ms-win-security-basecrypt", "bcrypt.dll"},

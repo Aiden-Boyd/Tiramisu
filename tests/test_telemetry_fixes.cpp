@@ -13247,6 +13247,168 @@ static void test_sweep2_patterns() {
   }
 }
 
+
+// =========================================================================
+// Sweep #3 regression tests: msvcr70/71/80/90/100/110/120 CRT helpers,
+// msvcp80/100/120, uxtheme!SetThemeAppProperties, x3daudio1_0..1_3 + stdcall,
+// winmm!sndPlaySoundA/W, d3dx10_40..42 math, d3dx9 mesh/PRT, d3dxof,
+// mmdevapi!#17, and api-ms-win-rtcore-ntuser apiset forwarding.
+// =========================================================================
+static void test_sweep3_patterns(void) {
+  // 1. msvcr90.dll (gd_data), msvcr100.dll (Call of Juarez / Poker Night 2),
+  //    msvcr120.dll (POSTAL 2), msvcr80.dll (Worms Crazy Golf)
+  {
+    void* p_strtod = trt_resolve_export("msvcr100.dll", "strtod", 0);
+    check(p_strtod != nullptr, "msvcr100!strtod resolves");
+    if (p_strtod) {
+      using fn_t = double (TRT_GUEST_ABI*)(const char*, char**);
+      char* end = nullptr;
+      double v = reinterpret_cast<fn_t>(p_strtod)("3.25xyz", &end);
+      check(v > 3.24 && v < 3.26 && end && strcmp(end, "xyz") == 0,
+            "msvcr100!strtod parses double + endptr");
+    }
+    void* p_wtoi = trt_resolve_export("msvcr100.dll", "_wtoi", 0);
+    check(p_wtoi != nullptr, "msvcr100!_wtoi resolves");
+    if (p_wtoi) {
+      using fn_t = i32 (TRT_GUEST_ABI*)(const u16*);
+      const u16 w[] = {'-', '4', '2', 0};
+      check(reinterpret_cast<fn_t>(p_wtoi)(w) == -42, "msvcr100!_wtoi parses -42");
+    }
+    void* p_strupr = trt_resolve_export("msvcr100.dll", "_strupr", 0);
+    check(p_strupr != nullptr, "msvcr100!_strupr resolves");
+    if (p_strupr) {
+      using fn_t = char* (TRT_GUEST_ABI*)(char*);
+      char s[] = "hello123";
+      reinterpret_cast<fn_t>(p_strupr)(s);
+      check(strcmp(s, "HELLO123") == 0, "msvcr100!_strupr uppercases ASCII");
+    }
+    void* p_i64toa = trt_resolve_export("msvcr100.dll", "_i64toa", 0);
+    check(p_i64toa != nullptr, "msvcr100!_i64toa resolves");
+    if (p_i64toa) {
+      using fn_t = char* (TRT_GUEST_ABI*)(i64, char*, int);
+      char buf[32] = {};
+      reinterpret_cast<fn_t>(p_i64toa)(-123456789LL, buf, 10);
+      check(strcmp(buf, "-123456789") == 0, "msvcr100!_i64toa formats negative 64-bit int");
+    }
+    void* p_makepath = trt_resolve_export("msvcr100.dll", "_makepath_s", 0);
+    check(p_makepath != nullptr, "msvcr100!_makepath_s resolves");
+    if (p_makepath) {
+      using fn_t = i32 (TRT_GUEST_ABI*)(char*, u64, const char*, const char*, const char*, const char*);
+      char out[64] = {};
+      i32 rc = reinterpret_cast<fn_t>(p_makepath)(out, sizeof(out), "C", "\\games", "save", "dat");
+      check(rc == 0 && strcmp(out, "C:\\games\\save.dat") == 0, "msvcr100!_makepath_s builds path");
+    }
+    check(trt_resolve_export("msvcr90.dll", "strncmp", 0) != nullptr, "msvcr90!strncmp resolves");
+    check(trt_resolve_export("msvcr90.dll", "_encode_pointer", 0) != nullptr, "msvcr90!_encode_pointer resolves");
+    check(trt_resolve_export("msvcr90.dll", "_except_handler4_common", 0) != nullptr, "msvcr90!_except_handler4_common resolves");
+    check(trt_resolve_export("msvcr110.dll", "memcpy", 0) != nullptr, "msvcr110!memcpy resolves");
+    check(trt_resolve_export("msvcr120.dll", "_calloc_crt", 0) != nullptr, "msvcr120!_calloc_crt resolves");
+    check(trt_resolve_export("msvcr120.dll", "__crtUnhandledException", 0) != nullptr, "msvcr120!__crtUnhandledException resolves");
+    check(trt_resolve_export("msvcr120.dll", "_gmtime64_s", 0) != nullptr, "msvcr120!_gmtime64_s resolves");
+    check(trt_resolve_export("msvcr120.dll", "memcpy_s", 0) != nullptr, "msvcr120!memcpy_s resolves");
+    check(trt_resolve_export("msvcr80.dll", "_invalid_parameter_noinfo", 0) != nullptr, "msvcr80!_invalid_parameter_noinfo resolves");
+  }
+
+  // 2. msvcp80.dll (Worms Crazy Golf v0.2.54.0 + Splinter Cell Conviction), msvcp100.dll, msvcp120.dll
+  {
+    void* p_ctor = trt_resolve_export("msvcp80.dll", "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@PBD@Z", 0);
+    void* p_cstr = trt_resolve_export("msvcp80.dll", "?c_str@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBEPBDXZ", 0);
+    void* p_dtor = trt_resolve_export("msvcp80.dll", "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ", 0);
+    check(p_ctor && p_cstr && p_dtor, "msvcp80 basic_string<char> ctor/c_str/dtor resolve");
+    if (p_ctor && p_cstr && p_dtor) {
+      alignas(8) u8 str_obj[64] = {};
+      using ctor_t = void* (TRT_GUEST_ABI*)(void*, const char*);
+      using cstr_t = const char* (TRT_GUEST_ABI*)(const void*);
+      using dtor_t = void (TRT_GUEST_ABI*)(void*);
+      reinterpret_cast<ctor_t>(p_ctor)(str_obj, "worms_golf_test");
+      const char* s = reinterpret_cast<cstr_t>(p_cstr)(str_obj);
+      check(s && strcmp(s, "worms_golf_test") == 0, "msvcp80 basic_string round-trips SSO string");
+      reinterpret_cast<dtor_t>(p_dtor)(str_obj);
+    }
+    check(trt_resolve_export("msvcp80.dll", "?allocate@?$allocator@D@std@@QAEPADI@Z", 0) != nullptr,
+          "msvcp80 allocator::allocate resolves");
+    check(trt_resolve_export("msvcp100.dll", "?_Xout_of_range@std@@YAXPBD@Z", 0) != nullptr,
+          "msvcp100 PE32 _Xout_of_range resolves");
+    check(trt_resolve_export("msvcp100.dll", "?_Xlength_error@std@@YAXPBD@Z", 0) != nullptr,
+          "msvcp100 PE32 _Xlength_error resolves");
+    check(trt_resolve_export("msvcp120.dll", "?_Winerror_map@std@@YAPBDH@Z", 0) != nullptr,
+          "msvcp120 PE32 _Winerror_map resolves");
+    check(trt_resolve_export("msvcp120.dll", "?_Syserror_map@std@@YAPBDH@Z", 0) != nullptr,
+          "msvcp120 PE32 _Syserror_map resolves");
+    check(trt_resolve_export("msvcp120.dll", "??0_Lockit@std@@QAE@H@Z", 0) != nullptr,
+          "msvcp120 PE32 _Lockit ctor resolves");
+  }
+
+  // 3. uxtheme.dll SetThemeAppProperties / GetThemeAppProperties (FNAF 1/4/Fnac)
+  {
+    void* p_set = trt_resolve_export("uxtheme.dll", "SetThemeAppProperties", 0);
+    void* p_get = trt_resolve_export("uxtheme.dll", "GetThemeAppProperties", 0);
+    check(p_set && p_get, "uxtheme SetThemeAppProperties/GetThemeAppProperties resolve");
+    if (p_set && p_get) {
+      using set_t = void (TRT_GUEST_ABI*)(u32);
+      using get_t = u32 (TRT_GUEST_ABI*)(void);
+      reinterpret_cast<set_t>(p_set)(0x5u);
+      check(reinterpret_cast<get_t>(p_get)() == 0x5u, "uxtheme theme app properties round-trip");
+      reinterpret_cast<set_t>(p_set)(0x3u);
+    }
+  }
+
+  // 4. x3daudio1_2.dll + stdcall-decorated exports (Dark Sector)
+  {
+    check(trt_resolve_export("x3daudio1_2.dll", "X3DAudioInitialize", 0) != nullptr,
+          "x3daudio1_2!X3DAudioInitialize resolves");
+    check(trt_resolve_export("x3daudio1_2.dll", "_X3DAudioInitialize@12", 0) != nullptr,
+          "x3daudio1_2!_X3DAudioInitialize@12 resolves");
+    check(trt_resolve_export("x3daudio1_2.dll", "_X3DAudioCalculate@20", 0) != nullptr,
+          "x3daudio1_2!_X3DAudioCalculate@20 resolves");
+  }
+
+  // 5. winmm.dll sndPlaySoundA / sndPlaySoundW (Hotline Miami)
+  {
+    check(trt_resolve_export("winmm.dll", "sndPlaySoundA", 0) != nullptr, "winmm!sndPlaySoundA resolves");
+    check(trt_resolve_export("winmm.dll", "sndPlaySoundW", 0) != nullptr, "winmm!sndPlaySoundW resolves");
+  }
+
+  // 6. d3dx10_41.dll math + d3dx9_41.dll mesh/PRT + d3dxof.dll!DirectXFileCreate
+  {
+    check(trt_resolve_export("d3dx10_41.dll", "D3DXVec3Normalize", 0) != nullptr,
+          "d3dx10_41!D3DXVec3Normalize resolves");
+    check(trt_resolve_export("d3dx10_41.dll", "D3DXQuaternionSlerp", 0) != nullptr,
+          "d3dx10_41!D3DXQuaternionSlerp resolves");
+    check(trt_resolve_export("d3dx10_41.dll", "D3DXFloat16To32Array", 0) != nullptr,
+          "d3dx10_41!D3DXFloat16To32Array resolves");
+    void* p_opt = trt_resolve_export("d3dx10_41.dll", "D3DXCpuOptimizations", 0);
+    check(p_opt != nullptr, "d3dx10_41!D3DXCpuOptimizations resolves");
+    if (p_opt) {
+      using fn_t = int (TRT_GUEST_ABI*)(int);
+      check(reinterpret_cast<fn_t>(p_opt)(1) == 1 && reinterpret_cast<fn_t>(p_opt)(0) == 0,
+            "D3DXCpuOptimizations reflects enable flag");
+    }
+    check(trt_resolve_export("d3dx9_41.dll", "D3DXGeneratePMesh", 0) != nullptr,
+          "d3dx9_41!D3DXGeneratePMesh resolves");
+    check(trt_resolve_export("d3dx9_41.dll", "D3DXCreatePRTEngine", 0) != nullptr,
+          "d3dx9_41!D3DXCreatePRTEngine resolves");
+    void* p_dxof = trt_resolve_export("d3dxof.dll", "DirectXFileCreate", 0);
+    check(p_dxof != nullptr, "d3dxof!DirectXFileCreate resolves");
+    if (p_dxof) {
+      using fn_t = i32 (TRT_GUEST_ABI*)(void**);
+      void* out = reinterpret_cast<void*>(0x1234);
+      i32 hr = reinterpret_cast<fn_t>(p_dxof)(&out);
+      check(hr < 0 && out == nullptr, "d3dxof!DirectXFileCreate nulls out-ptr and returns failure HR");
+    }
+  }
+
+  // 7. mmdevapi.dll ActivateAudioInterfaceAsync / #17 & api-ms-win-rtcore-ntuser-window-l1-1-0.dll
+  {
+    check(trt_resolve_export("mmdevapi.dll", "ActivateAudioInterfaceAsync", 0) != nullptr,
+          "mmdevapi!ActivateAudioInterfaceAsync resolves");
+    check(trt_resolve_export("mmdevapi.dll", "#17", 0) != nullptr,
+          "mmdevapi!#17 resolves");
+    check(trt_resolve_export("api-ms-win-rtcore-ntuser-window-l1-1-0.dll", "GetWindowRect", 0) != nullptr,
+          "api-ms-win-rtcore-ntuser-window-l1-1-0 forwards to user32");
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -13568,6 +13730,7 @@ int main(int argc, char** argv) {
   test_halflife_pe32_guest_string_mem_and_paths();
   test_queued35_patterns();
   test_sweep2_patterns();
+  test_sweep3_patterns();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

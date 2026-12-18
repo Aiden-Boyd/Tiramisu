@@ -888,6 +888,9 @@ void* TRT_GUEST_ABI uxt_OpenThemeDataForDpi(void*, const u16*, u32) {
 i32 TRT_GUEST_ABI uxt_CloseThemeData(void*) { return S_OK_; }
 int TRT_GUEST_ABI uxt_IsThemeActive(void) { return 0; }
 int TRT_GUEST_ABI uxt_IsAppThemed(void) { return 0; }
+static std::atomic<u32> g_uxt_app_props{3u /* STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS */};
+void TRT_GUEST_ABI uxt_SetThemeAppProperties(u32 flags) { g_uxt_app_props.store(flags, std::memory_order_relaxed); }
+u32 TRT_GUEST_ABI uxt_GetThemeAppProperties(void) { return g_uxt_app_props.load(std::memory_order_relaxed); }
 i32 TRT_GUEST_ABI uxt_SetWindowTheme(void*, const u16*, const u16*) {
   return E_NOTIMPL_;
 }
@@ -4210,6 +4213,8 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"#132", (void*)&uxt_ShouldAppsUseDarkMode},
       {"#135", (void*)&uxt_SetPreferredAppMode},
       {"#136", (void*)&uxt_FlushMenuThemes},
+      {"SetThemeAppProperties", (void*)&uxt_SetThemeAppProperties},
+      {"GetThemeAppProperties", (void*)&uxt_GetThemeAppProperties},
   };
   trt_module_register("uxtheme.dll", TRT_ROUTE_BUILTIN, k_uxtheme,
                       (int)(sizeof(k_uxtheme) / sizeof(k_uxtheme[0])));

@@ -914,6 +914,12 @@ int trt_bridge_register_d3dx(void) {
   // d3dx10: the D3D10 generation (33..39 redist-era version spread + 43)
   trt_module_register("d3dx10_43.dll", TRT_ROUTE_BUILTIN, k_d3dx_fns,
                       (int)(sizeof(k_d3dx_fns) / sizeof(k_d3dx_fns[0])));
+  trt_module_register("d3dx10_42.dll", TRT_ROUTE_BUILTIN, k_d3dx_fns,
+                      (int)(sizeof(k_d3dx_fns) / sizeof(k_d3dx_fns[0])));
+  trt_module_register("d3dx10_41.dll", TRT_ROUTE_BUILTIN, k_d3dx_fns,
+                      (int)(sizeof(k_d3dx_fns) / sizeof(k_d3dx_fns[0])));
+  trt_module_register("d3dx10_40.dll", TRT_ROUTE_BUILTIN, k_d3dx_fns,
+                      (int)(sizeof(k_d3dx_fns) / sizeof(k_d3dx_fns[0])));
   trt_module_register("d3dx10_39.dll", TRT_ROUTE_BUILTIN, k_d3dx_fns,
                       (int)(sizeof(k_d3dx_fns) / sizeof(k_d3dx_fns[0])));
   trt_module_register("d3dx10_38.dll", TRT_ROUTE_BUILTIN, k_d3dx_fns,

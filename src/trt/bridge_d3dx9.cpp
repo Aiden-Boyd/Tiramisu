@@ -2276,6 +2276,55 @@ int TRT_GUEST_ABI dx_FillVolumeTexture(void* tex, dx_fill3d_fn fn,
 }
 
 
+static int TRT_GUEST_ABI dx_CpuOptimizations(int enable) {
+  return enable ? 1 : 0;
+}
+static i32 TRT_GUEST_ABI dx_GeneratePMesh(void* mesh, const u32* adj,
+    const void* attr_weights, const float* vert_weights, u32 min_val,
+    u32 options, void** out_pmesh) {
+  (void)mesh; (void)adj; (void)attr_weights; (void)vert_weights;
+  (void)min_val; (void)options;
+  if (out_pmesh) *out_pmesh = nullptr;
+  return (i32)0x80004001u;
+}
+static i32 TRT_GUEST_ABI dx_SaveMeshToXA(const char* filename, void* mesh,
+    const u32* adj, const void* mats, const void* fx, u32 num_mats, u32 fmt) {
+  (void)filename; (void)mesh; (void)adj; (void)mats; (void)fx;
+  (void)num_mats; (void)fmt;
+  return (i32)0x80004001u;
+}
+static i32 TRT_GUEST_ABI dx_ConcatenateMeshes(void** meshes, u32 num_meshes,
+    u32 options, const void* xforms, const void* tex_xforms, const void* decl,
+    void* dev, void** out_mesh) {
+  (void)meshes; (void)num_meshes; (void)options; (void)xforms;
+  (void)tex_xforms; (void)decl; (void)dev;
+  if (out_mesh) *out_mesh = nullptr;
+  return (i32)0x80004001u;
+}
+static i32 TRT_GUEST_ABI dx_CreatePRTEngine(void* mesh, const u32* adj,
+    int extract_uvs, void* blocker_mesh, void** out_engine) {
+  (void)mesh; (void)adj; (void)extract_uvs; (void)blocker_mesh;
+  if (out_engine) *out_engine = nullptr;
+  return (i32)0x80004001u;
+}
+static i32 TRT_GUEST_ABI dx_CreatePRTBuffer(u32 num_samples, u32 num_coeffs,
+    u32 num_channels, void** out_buf) {
+  (void)num_samples; (void)num_coeffs; (void)num_channels;
+  if (out_buf) *out_buf = nullptr;
+  return (i32)0x80004001u;
+}
+static i32 TRT_GUEST_ABI dx_CreateTextureGutterHelper(u32 width, u32 height,
+    void* mesh, float gutter_size, void** out_helper) {
+  (void)width; (void)height; (void)mesh; (void)gutter_size;
+  if (out_helper) *out_helper = nullptr;
+  return (i32)0x80004001u;
+}
+static i32 TRT_GUEST_ABI dx_DirectXFileCreate(void** out_dxfile) {
+  if (!out_dxfile) return (i32)0x88760353u; /* DXFILEERR_BADVALUE */
+  *out_dxfile = nullptr;
+  return (i32)0x80004002u; /* E_NOINTERFACE */
+}
+
 int trt_bridge_register_d3dx9(void) {
 // ---- D3DX9 full-port batch: math (bridge_d3dx9_full.cpp) + IO ----
 // ---- (bridge_d3dx9_io.cpp). Declarations use bridge pointer ----
@@ -2764,6 +2813,13 @@ int TRT_GUEST_ABI dx_CreateFontA_real(void* dev, int height, u32 width, u32 weig
       {"D3DXTessellateNPatches", (void*)&dx_TessellateNPatches},
       {"D3DXValidMesh", (void*)&dx_ValidMesh},
       {"D3DXWeldVertices", (void*)&dx_WeldVertices},
+      {"D3DXCpuOptimizations", (void*)&dx_CpuOptimizations},
+      {"D3DXGeneratePMesh", (void*)&dx_GeneratePMesh},
+      {"D3DXSaveMeshToXA", (void*)&dx_SaveMeshToXA},
+      {"D3DXConcatenateMeshes", (void*)&dx_ConcatenateMeshes},
+      {"D3DXCreatePRTEngine", (void*)&dx_CreatePRTEngine},
+      {"D3DXCreatePRTBuffer", (void*)&dx_CreatePRTBuffer},
+      {"D3DXCreateTextureGutterHelper", (void*)&dx_CreateTextureGutterHelper},
   };
   using version_check = int (TRT_GUEST_ABI*)(u32, u32);
   static const version_check versions[] = {
@@ -2780,6 +2836,42 @@ int TRT_GUEST_ABI dx_CreateFontA_real(void* dev, int height, u32 width, u32 weig
     const trt_named_fn version = {"D3DXCheckVersion", (void*)versions[i]};
     trt_module_register(dll, TRT_ROUTE_BUILTIN, &version, 1);
   }
+  // Share D3DX math & float16 helpers onto d3dx10_33..43 (Splinter Cell Conviction uses d3dx10_41).
+  static const trt_named_fn k_d3dx10_math_fns[] = {
+      {"D3DXCpuOptimizations", (void*)&dx_CpuOptimizations},
+      {"D3DXVec3Normalize", (void*)&dx_Vec3Normalize},
+      {"D3DXVec3TransformCoord", (void*)&dx_Vec3TransformCoord},
+      {"D3DXVec3TransformNormal", (void*)&dx_Vec3TransformNormal},
+      {"D3DXQuaternionMultiply", (void*)&dx_QuaternionMultiply},
+      {"D3DXQuaternionRotationAxis", (void*)&dx_QuaternionRotationAxis},
+      {"D3DXQuaternionRotationMatrix", (void*)&dx_QuatRotationMatrix},
+      {"D3DXQuaternionInverse", (void*)&dx_QuaternionInverse},
+      {"D3DXQuaternionRotationYawPitchRoll", (void*)&dx_QuaternionRotationYawPitchRoll},
+      {"D3DXQuaternionSlerp", (void*)&dx_QuatSlerp},
+      {"D3DXMatrixInverse", (void*)&dx_MatrixInverse},
+      {"D3DXMatrixRotationQuaternion", (void*)&dx_MatrixRotationQuaternion},
+      {"D3DXMatrixOrthoRH", (void*)&dx_MatrixOrthoRH},
+      {"D3DXMatrixOrthoLH", (void*)&dx_MatrixOrthoLH},
+      {"D3DXMatrixPerspectiveOffCenterRH", (void*)&dx_MatrixPerspectiveOffCenterRH},
+      {"D3DXMatrixPerspectiveRH", (void*)&dx_MatrixPerspectiveRH},
+      {"D3DXMatrixLookAtRH", (void*)&dx_MatrixLookAtRH},
+      {"D3DXMatrixLookAtLH", (void*)&dx_MatrixLookAtLH},
+      {"D3DXMatrixTranspose", (void*)&dx_MatrixTranspose},
+      {"D3DXMatrixMultiplyTranspose", (void*)&dx_MatrixMultiplyTranspose},
+      {"D3DXFloat16To32Array", (void*)&dx_Float16To32Array},
+      {"D3DXFloat32To16Array", (void*)&dx_Float32To16Array},
+  };
+  for (u32 ver = 33; ver <= 43; ++ver) {
+    char dll[24];
+    snprintf(dll, sizeof(dll), "d3dx10_%u.dll", ver);
+    trt_module_register(dll, TRT_ROUTE_BUILTIN, k_d3dx10_math_fns,
+                        sizeof(k_d3dx10_math_fns) / sizeof(k_d3dx10_math_fns[0]));
+  }
+  static const trt_named_fn k_d3dxof_fns[] = {
+      {"DirectXFileCreate", (void*)&dx_DirectXFileCreate},
+  };
+  trt_module_register("d3dxof.dll", TRT_ROUTE_BUILTIN, k_d3dxof_fns,
+                      sizeof(k_d3dxof_fns) / sizeof(k_d3dxof_fns[0]));
   return 0;
 }
 

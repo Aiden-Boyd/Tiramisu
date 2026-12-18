@@ -1245,9 +1245,12 @@ int trt_bridge_register_audio(void) {
   static const trt_named_fn k_x3d_fns[] = {
       {"X3DAudioInitialize", (void*)&trt_X3DAudioInitialize},
       {"X3DAudioCalculate", (void*)&trt_X3DAudioCalculate},
+      {"_X3DAudioInitialize@12", (void*)&trt_X3DAudioInitialize},
+      {"_X3DAudioCalculate@20", (void*)&trt_X3DAudioCalculate},
   };
   static const char* const k_x3d_dlls[] = {
       "x3daudio1_7.dll", "x3daudio1_6.dll", "x3daudio1_5.dll", "x3daudio1_4.dll",
+      "x3daudio1_3.dll", "x3daudio1_2.dll", "x3daudio1_1.dll", "x3daudio1_0.dll",
   };
   for (const char* name : k_x3d_dlls) {
     trt_module_register(name, TRT_ROUTE_BUILTIN, k_x3d_fns,

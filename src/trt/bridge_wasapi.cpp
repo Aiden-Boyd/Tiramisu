@@ -1618,6 +1618,17 @@ i32 TRT_GUEST_ABI trt_KsCreateTopologyNode(void*, void*, void*) {
   return k_status_not_implemented;
 }
 
+static i32 TRT_GUEST_ABI trt_ActivateAudioInterfaceAsync(
+    const u16* device_interface_path, const void* riid, void* activation_params,
+    void* completion_handler, void** activation_operation) {
+  (void)device_interface_path;
+  (void)riid;
+  (void)activation_params;
+  (void)completion_handler;
+  if (activation_operation) *activation_operation = nullptr;
+  return (i32)0x80004001u; /* E_NOTIMPL */
+}
+
 int trt_bridge_register_wasapi(void) {
   trt_ole_register_class(k_clsid_mmdevice_enumerator,
                          &trt_wasapi_create_enumerator, nullptr);
@@ -1646,6 +1657,12 @@ int trt_bridge_register_wasapi(void) {
   };
   trt_module_register("ksuser.dll", TRT_ROUTE_BUILTIN, k_ksuser_fns,
                       (int)(sizeof(k_ksuser_fns) / sizeof(k_ksuser_fns[0])));
+  static const trt_named_fn k_mmdevapi_fns[] = {
+      {"ActivateAudioInterfaceAsync", (void*)&trt_ActivateAudioInterfaceAsync},
+      {"#17", (void*)&trt_ActivateAudioInterfaceAsync},
+  };
+  trt_module_register("mmdevapi.dll", TRT_ROUTE_BUILTIN, k_mmdevapi_fns,
+                      (int)(sizeof(k_mmdevapi_fns) / sizeof(k_mmdevapi_fns[0])));
   return 0;
 }
 

@@ -1274,6 +1274,14 @@ u32 TRT_GUEST_ABI trt_PlaySoundA(const char* name, void* mod, u32 flags) {
   return playsound_impl(name, flags, false);
 }
 
+u32 TRT_GUEST_ABI trt_sndPlaySoundA(const char* name, u32 flags) {
+  return trt_PlaySoundA(name, nullptr, flags);
+}
+
+u32 TRT_GUEST_ABI trt_sndPlaySoundW(const u16* name, u32 flags) {
+  return trt_PlaySoundW(name, nullptr, flags);
+}
+
 // ---- waveIn: one REAL capture device ------------------------------------
 // waveInGetNumDevs()==0 was the most-imported winmm gap in the whole corpus
 // (7 PEs) and it makes engines disable voice capture entirely - a mic-driven
@@ -2312,6 +2320,8 @@ int trt_bridge_register_winmm(void) {
       {"GetProfileStringW", (void*)&trt_GetProfileStringW},
       {"PlaySoundW", (void*)&trt_PlaySoundW},
       {"PlaySoundA", (void*)&trt_PlaySoundA},
+      {"sndPlaySoundW", (void*)&trt_sndPlaySoundW},
+      {"sndPlaySoundA", (void*)&trt_sndPlaySoundA},
   };
   trt_module_register("winmm.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
