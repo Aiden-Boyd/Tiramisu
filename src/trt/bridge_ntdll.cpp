@@ -838,18 +838,22 @@ u32 TRT_GUEST_ABI nt_RaiseFailFastException(void* exrec, void* ctx,
 // Log + route onto the honest trt_ExitProcess / trt_TerminateProcess path.
 // If the .211 silent death is one of these, the log line names it.
 void TRT_GUEST_ABI nt_RtlExitUserProcess(u32 code) {
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   char line[128];
   snprintf(line, sizeof(line), "ntdll: RtlExitUserProcess(0x%08x) called", code);
   trt_core_log(line);
-  trt_ExitProcess(code);
+  trt_ExitProcess_with_caller(code, exit_caller);
 }
 u32 TRT_GUEST_ABI nt_NtTerminateProcess(void* proc, u32 code) {
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   char line[128];
   snprintf(line, sizeof(line), "ntdll: NtTerminateProcess(proc=%p code=0x%08x) called", proc, code);
   trt_core_log(line);
   // NT permits a null handle for termination of the calling process.
   if (!proc || proc == (void*)-1 || reinterpret_cast<uintptr_t>(proc) == 0xffffffffu) {
-    trt_TerminateProcess(reinterpret_cast<void*>(uintptr_t(-1)), code);
+    trt_TerminateProcess_with_caller(reinterpret_cast<void*>(uintptr_t(-1)), code, exit_caller);
     return 0;  // unreachable when the terminate path is honest
   }
   trt_core_log("ntdll: NtTerminateProcess foreign handle -> honest fail (no bridge kill)");

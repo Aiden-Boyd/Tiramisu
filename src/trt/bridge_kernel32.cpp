@@ -3746,13 +3746,25 @@ int TRT_STDCALL trt_DisableThreadLibraryCalls(void* handle) {
 }
 
 void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name) {
-  gap_trace_record("GetProcAddress");
   const uintptr_t name_value = reinterpret_cast<uintptr_t>(name);
+  const bool by_ordinal = name && name_value < 0x10000;
+  // UCRT common_exit() resolves AppPolicyGetProcessTerminationMethod and
+  // CorExitProcess right before ExitProcess(). Recording those probes in
+  // gap_trace clobbers last_api with "GetProcAddress" on every guest_exit.
+  const bool ucrt_exit_probe = name && !by_ordinal &&
+      (strcmp(name, "AppPolicyGetProcessTerminationMethod") == 0 ||
+       strcmp(name, "CorExitProcess") == 0);
+  if (!ucrt_exit_probe) gap_trace_record("GetProcAddress");
   if (!name) {
+    const char* mn = (handle && trt_images_is_synthetic(handle))
+        ? trt_images_synth_name(handle)
+        : (handle ? trt_images_name(handle) : nullptr);
+    char gpa_entry[160];
+    snprintf(gpa_entry, sizeof(gpa_entry), "%s!(null)", mn ? mn : "?");
+    trt_failed_gpa_record(gpa_entry);
     err_ref_for_current_thread() = 127;  // ERROR_PROC_NOT_FOUND
     return nullptr;
   }
-  const bool by_ordinal = name_value < 0x10000;
   const u16 ordinal = by_ordinal ? static_cast<u16>(name_value) : 0;
   // .213 DIAG: log when the game resolves an exit/terminate entry point
   // (dynamic exit path -- a static CRT or PEB-walked exit bypasses this,
@@ -3777,6 +3789,12 @@ void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name) {
   if (handle && trt_images_is_synthetic(handle)) {
     const char* mod = trt_images_synth_name(handle);
     if (!mod) {
+      char gpa_entry[160];
+      if (by_ordinal)
+        snprintf(gpa_entry, sizeof(gpa_entry), "synth!#%u", unsigned(ordinal));
+      else
+        snprintf(gpa_entry, sizeof(gpa_entry), "synth!%s", name);
+      trt_failed_gpa_record(gpa_entry);
       err_ref_for_current_thread() = 6;  // ERROR_INVALID_HANDLE
       return nullptr;
     }
@@ -4111,6 +4129,7 @@ int TRT_GUEST_ABI trt_CreateProcessW(const u16* app, u16* cmdline, void* proc_at
                                     void* thread_attr, int inherit,
                                     u32 flags, void* env, const u16* dir,
                                     const void* startup, void* info_out) {
+  gap_trace_record("CreateProcessW");
   (void)proc_attr; (void)thread_attr; (void)inherit; (void)dir; (void)startup;
   char utf8[512];
   if (cmdline)
@@ -5226,9 +5245,14 @@ void* find_first_file(const u16* name, void* found) {
 // harness the trap hook longjmps back to the harness so the run continues.
 // NAMED either way — "BOOT EXITED" is the harness's report.
 static std::atomic<u64> g_exit_caller_addr{0};
+static std::atomic<u32> g_exit_last_error{0};
 
 extern "C" u64 trt_telemetry_exit_caller(void) {
   return g_exit_caller_addr.load(std::memory_order_relaxed);
+}
+
+extern "C" u32 trt_telemetry_exit_last_error(void) {
+  return g_exit_last_error.load(std::memory_order_relaxed);
 }
 
 extern "C" const char* trt_telemetry_last_api(void) {
@@ -5288,10 +5312,9 @@ static void log_exit_diag(u32 code, u64 caller) {
   boot_log(line);
 }
 
-void TRT_STDCALL trt_ExitProcess(u32 code) {
-  const u64 exit_caller =
-      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+void trt_ExitProcess_with_caller(u32 code, u64 exit_caller) {
   g_exit_caller_addr.store(exit_caller, std::memory_order_relaxed);
+  g_exit_last_error.store(err_ref_for_current_thread(), std::memory_order_relaxed);
   log_exit_diag(code, exit_caller);
   char line[128];
   snprintf(line, sizeof(line), "kernel32: ExitProcess(%u) called", code);
@@ -5305,17 +5328,25 @@ void TRT_STDCALL trt_ExitProcess(u32 code) {
 #endif
 }
 
+void TRT_STDCALL trt_ExitProcess(u32 code) {
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+  trt_ExitProcess_with_caller(code, exit_caller);
+}
+
 // .213 DIAG: FatalExit is a real kernel32 export the game could resolve
 // (statically or via GetProcAddress). It was not bridged anywhere; treat it
 // as ExitProcess so the exit is logged instead of silent.
 void TRT_STDCALL trt_FatalExit(u32 code) {
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   char line[128];
   snprintf(line, sizeof(line), "kernel32: FatalExit(%u) called -- treated as ExitProcess", code);
   boot_log(line);
-  trt_ExitProcess(code);
+  trt_ExitProcess_with_caller(code, exit_caller);
 }
 
-int TRT_STDCALL trt_TerminateProcess(void* proc, u32 code) {
+int trt_TerminateProcess_with_caller(void* proc, u32 code, u64 exit_caller) {
   // Only the guest current-process handle has terminate rights. The zero
   // extension is the 32-bit encoding of the same pseudo handle.
   if (proc != trt_GetCurrentProcess() && reinterpret_cast<uintptr_t>(proc) != 0xffffffffu) {
@@ -5327,9 +5358,8 @@ int TRT_STDCALL trt_TerminateProcess(void* proc, u32 code) {
   // e127log: TerminateProcess self-exits (Pikuniku-style) never stored an
   // exit caller before, so the telemetry record's exit_caller was empty.
   // Capture it here, same as trt_ExitProcess, and emit the exit summary.
-  const u64 exit_caller =
-      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   g_exit_caller_addr.store(exit_caller, std::memory_order_relaxed);
+  g_exit_last_error.store(err_ref_for_current_thread(), std::memory_order_relaxed);
   log_exit_diag(code, exit_caller);
   char line[128];
   snprintf(line, sizeof(line), "kernel32: TerminateProcess(%u) called", code);
@@ -5341,6 +5371,12 @@ int TRT_STDCALL trt_TerminateProcess(void* proc, u32 code) {
   _exit((int)(code & 0xFF));
 #endif
   return 1;
+}
+
+int TRT_STDCALL trt_TerminateProcess(void* proc, u32 code) {
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+  return trt_TerminateProcess_with_caller(proc, code, exit_caller);
 }
 
 void* TRT_STDCALL trt_GetStartupInfoW(void* si) {
@@ -9633,8 +9669,12 @@ std::atomic<u64> g_gap_main_cv_waits{0};
 
 void gap_trace_begin_launch(void) {
   trt_thunk_begin_launch();
+  g_exit_caller_addr.store(0, std::memory_order_relaxed);
+  g_exit_last_error.store(0, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(g_gap_mu);
   g_gap_launch_start = g_gap_seq;
+  g_failed_gpa_head = 0;
+  g_failed_gpa_count = 0;
 }
 
 u32 gap_trace_launch_tail(trt_launch_api_entry* entries, u32 capacity, u64* calls) {
@@ -9704,6 +9744,50 @@ extern "C" int trt_telemetry_failed_gpa_tail(char* buf, int cap) {
   if (used) buf[used - 1] = '\0';
   else buf[0] = '\0';
   return n;
+}
+
+// e127log: dump up to the last 6 API names from the current launch in
+// chronological order, comma-separated, for non-zero guest_exit telemetry.
+extern "C" int trt_telemetry_api_tail(char* buf, int cap) {
+  if (!buf || cap <= 0) return 0;
+  trt_launch_api_entry rev[6]{};
+  u64 calls = 0;
+  const u32 got = gap_trace_launch_tail(rev, 6, &calls);
+  if (got == 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  // Select the newest suffix that fits in cap so tight telemetry event caps
+  // never chop off the APIs called immediately before ExitProcess().
+  const char* keep[6]{};
+  int keep_n = 0;
+  size_t total = 0;
+  for (u32 i = 0; i < got; ++i) {
+    const char* name = rev[i].name;
+    if (!name || !*name) continue;
+    const size_t len = strlen(name);
+    const size_t need = (keep_n > 0 ? 1u : 0u) + len;
+    if (total + need + 1 > (size_t)cap) {
+      if (keep_n == 0 && (size_t)cap > 1) {
+        const size_t copy_len = (size_t)cap - 1;
+        memcpy(buf, name, copy_len);
+        buf[copy_len] = '\0';
+        return 1;
+      }
+      break;
+    }
+    keep[keep_n++] = name;
+    total += need;
+  }
+  size_t used = 0;
+  for (int i = keep_n - 1; i >= 0; --i) {
+    const size_t len = strlen(keep[i]);
+    if (used > 0) buf[used++] = ',';
+    memcpy(buf + used, keep[i], len);
+    used += len;
+  }
+  buf[used] = '\0';
+  return keep_n;
 }
 
 extern "C" void trt_sync_census_log(void);  // .224 DIAG: bridge_thread.cpp
@@ -11418,11 +11502,32 @@ void TRT_STDCALL trt_DebugBreak(void) {
 
 void TRT_STDCALL trt_FatalAppExitA(u32 action, const char* msg) {
   (void)action;
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   char line[320];
   snprintf(line, sizeof(line), "kernel32: FatalAppExitA: %s",
            msg ? msg : "(null)");
   trt_core_log(line);
-  trt_ExitProcess(1);
+  trt_ExitProcess_with_caller(1, exit_caller);
+}
+
+void TRT_STDCALL trt_FatalAppExitW(u32 action, const u16* msg) {
+  (void)action;
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+  char u8msg[256] = {};
+  if (msg && msg[0]) {
+    if (trt_utf16_to_utf8(msg, u8msg, sizeof(u8msg)) != 0) {
+      size_t i = 0;
+      for (; msg[i] && i + 1 < sizeof(u8msg); ++i) u8msg[i] = (char)(msg[i] & 0x7Fu);
+      u8msg[i] = '\0';
+    }
+  }
+  char line[320];
+  snprintf(line, sizeof(line), "kernel32: FatalAppExitW: %s",
+           u8msg[0] ? u8msg : "(null)");
+  trt_core_log(line);
+  trt_ExitProcess_with_caller(1, exit_caller);
 }
 
 int TRT_STDCALL trt_EnumSystemLocalesA(void* cb, u32 flags) {
@@ -11916,6 +12021,7 @@ static const trt_named_fn k_kernel32_fns[] = {
   {"DisableThreadLibraryCalls", (void*)&trt_DisableThreadLibraryCalls},
   {"DebugBreak", (void*)&trt_DebugBreak},
   {"FatalAppExitA", (void*)&trt_FatalAppExitA},
+  {"FatalAppExitW", (void*)&trt_FatalAppExitW},
   {"EnumSystemLocalesA", (void*)&trt_EnumSystemLocalesA},
   {"EnumSystemLocalesW", (void*)&trt_EnumSystemLocalesW},
   {"EnumSystemLocalesEx", (void*)&trt_EnumSystemLocalesEx},

@@ -2759,6 +2759,7 @@ static void log_dialog_template(const void* tmpl, const char* api) {
 
 int TRT_STDCALL trt_MessageBoxW(void* parent, const u16* text, const u16* cap,
                                 u32 type) {
+  gap_trace_record("MessageBoxW");
   (void)parent; (void)type;
   char t[128] = {}, c[64] = {};
   size_t i = 0;
@@ -2772,6 +2773,7 @@ int TRT_STDCALL trt_MessageBoxW(void* parent, const u16* text, const u16* cap,
 }
 int TRT_STDCALL trt_MessageBoxA(void* parent, const char* text, const char* cap,
                                 u32 type) {
+  gap_trace_record("MessageBoxA");
   char line[256];
   snprintf(line, sizeof(line), "user32: MessageBoxA [%s] %s -> ID_OK "
            "(no modal UI on console)", cap ? cap : "", text ? text : "");
@@ -2792,6 +2794,7 @@ int TRT_STDCALL trt_MessageBoxExA(void* hWnd, const char* lpText,
   return trt_MessageBoxA(hWnd, lpText, lpCaption, uType);
 }
 int TRT_STDCALL trt_MessageBoxIndirectW(const void* lpmbp) {
+  gap_trace_record("MessageBoxIndirectW");
   if (!lpmbp) return 1;
   const u8* b = (const u8*)lpmbp;
   const u32 cb = rd32le(b);
@@ -2822,6 +2825,7 @@ int TRT_STDCALL trt_MessageBoxIndirectW(const void* lpmbp) {
   return 1;
 }
 int TRT_STDCALL trt_MessageBoxIndirectA(const void* lpmbp) {
+  gap_trace_record("MessageBoxIndirectA");
   if (!lpmbp) return 1;
   const u8* b = (const u8*)lpmbp;
   const u32 cb = rd32le(b);

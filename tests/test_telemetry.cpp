@@ -1053,6 +1053,88 @@ int main() {
               std::string::npos, "PE32 status and guest EIP reach launch JSON");
   }
 
+  // 8. Exit-127 diagnostics: MessageBoxW/A, FatalAppExitA/W, guest-dbg
+  //    flush on non-zero guest_exit (and silent on code=0), path
+  //    redaction, and pre-exit API tail.
+  {
+    longan::telemetry_begin_session("UnityE127", "BALDI.exe");
+    longan::telemetry_observe_log(
+        "user32: MessageBoxW [Error] Failed to load C:\\Users\\ben\\BALDI_Data\\boot.config -> ID_OK (no modal UI on console)");
+    longan::telemetry_observe_log("guest-dbg: UnityPlayer early abort in C:\\Games\\Baldi\\UnityPlayer.dll");
+    // On clean exit (code=0), guest-dbg should NOT be flushed into last_events.
+    longan::telemetry_purge_queue(local_state);
+    longan::telemetry_launch_input clean_li;
+    clean_li.game = "UnityE127";
+    clean_li.exe = "BALDI.exe";
+    clean_li.outcome = longan::launch_outcome::guest_exit;
+    clean_li.code = 0;
+    CHECK(longan::telemetry_record_launch(local_state, true, clean_li), "clean exit launch queued");
+    const auto clean_files = longan::telemetry_queue_files(local_state);
+    const std::string clean_json = slurp(clean_files.back());
+    CHECK(clean_json.find("msgbox:[Error] Failed to load boot.config") != std::string::npos,
+          "MessageBoxW captured as priority msgbox: event with path redacted");
+    CHECK(clean_json.find("Users") == std::string::npos,
+          "MessageBoxW path directory stripped for privacy");
+    CHECK(clean_json.find("dbg:") == std::string::npos,
+          "guest-dbg is not flushed into last_events on clean code=0 exit");
+
+    // On exit-127, guest-dbg IS flushed and survives >20 ordinary events.
+    for (int i = 0; i < 25; ++i)
+      longan::telemetry_note_event("api:noise" + std::to_string(i));
+    longan::telemetry_purge_queue(local_state);
+    longan::telemetry_launch_input e127_li;
+    e127_li.game = "UnityE127";
+    e127_li.exe = "BALDI.exe";
+    e127_li.outcome = longan::launch_outcome::guest_exit;
+    e127_li.code = 127;
+    CHECK(longan::telemetry_record_launch(local_state, true, e127_li), "exit-127 launch queued");
+    const auto e127_files = longan::telemetry_queue_files(local_state);
+    const std::string e127_json = slurp(e127_files.back());
+    CHECK(e127_json.find("msgbox:[Error] Failed to load boot.config") != std::string::npos,
+          "msgbox: priority event survives noise burst on exit-127");
+    CHECK(e127_json.find("dbg:UnityPlayer early abort in UnityPlayer.dll") != std::string::npos,
+          "guest-dbg flushed as dbg: priority event on exit-127 with path redacted");
+    CHECK(e127_json.find("Games") == std::string::npos,
+          "guest-dbg path directory stripped for privacy");
+
+    // FatalAppExitW log line also maps to msgbox:fatal:.
+    longan::telemetry_begin_session("FatalGame", "fatal.exe");
+    longan::telemetry_observe_log("kernel32: FatalAppExitW: fatal player init");
+    const auto fev = longan::telemetry_session_last_events();
+    CHECK(fev.size() == 1 && fev[0] == "msgbox:fatal:fatal player init",
+          "FatalAppExitW captured as msgbox:fatal: priority event");
+
+    // MessageBoxIndirectW log line maps to msgbox: with style stripped & path redacted.
+    longan::telemetry_begin_session("IndirectGame", "ind.exe");
+    longan::telemetry_observe_log(
+        "user32: MessageBoxIndirectW [Unity] Missing D:\\Games\\Hollow\\data.unity3d (style=0x00000010) -> ID_OK (no modal UI on console)");
+    const auto iev = longan::telemetry_session_last_events();
+    CHECK(iev.size() == 1 && iev[0] == "msgbox:[Unity] Missing data.unity3d",
+          "MessageBoxIndirectW captured with style stripped and path redacted");
+
+    // All 5 exit-127 diagnostic families survive 10-slot last_events cap together,
+    // with exit:frame1 preserved over exit:frame2.
+    longan::telemetry_begin_session("AllFamilies", "BALDI.exe");
+    longan::telemetry_observe_log("user32: MessageBoxW [Err] init failed -> ID_OK");
+    longan::telemetry_note_event("exit:frame2:UnityPlayer.dll+0x2222");
+    longan::telemetry_note_event("exit:frame1:UnityPlayer.dll+0x1111");
+    longan::telemetry_note_event("dbg:player init aborted");
+    longan::telemetry_note_event("exit:err=127");
+    longan::telemetry_note_event("exit:apis:CreateWindowExW,MessageBoxW");
+    for (int i = 0; i < 25; ++i)
+      longan::telemetry_note_event("api:noise" + std::to_string(i));
+    const auto all_ev = longan::telemetry_session_last_events(10);
+    auto has_ev = [&](const char* sub) {
+      for (const auto& s : all_ev) if (s.find(sub) != std::string::npos) return true;
+      return false;
+    };
+    CHECK(has_ev("msgbox:[Err] init failed"), "5-family survival: msgbox: kept");
+    CHECK(has_ev("exit:frame1:UnityPlayer.dll+0x1111"), "5-family survival: exit:frame1 kept");
+    CHECK(has_ev("dbg:player init aborted"), "5-family survival: dbg: kept");
+    CHECK(has_ev("exit:err=127"), "5-family survival: exit:err= kept");
+    CHECK(has_ev("exit:apis:CreateWindowExW,MessageBoxW"), "5-family survival: exit:apis: kept");
+  }
+
   system((std::string("rm -rf ") + root_tmpl).c_str());
   printf("%s: %d checks, %d failed\n",
          g_failures ? "RESULT: FAIL" : "RESULT: ALL PASS", g_checks, g_failures);

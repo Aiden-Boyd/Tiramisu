@@ -516,6 +516,11 @@ void gap_trace_record(const char* name);
 // (newline-separated) for the exit-time diagnostic and telemetry.
 void trt_failed_gpa_record(const char* entry);
 extern "C" int trt_telemetry_failed_gpa_tail(char* buf, int cap);
+extern "C" const char* trt_telemetry_last_api(void);
+extern "C" int trt_telemetry_api_tail(char* buf, int cap);
+extern "C" u32 trt_telemetry_exit_last_error(void);
+void trt_ExitProcess_with_caller(u32 code, u64 exit_caller);
+int trt_TerminateProcess_with_caller(void* proc, u32 code, u64 exit_caller);
 // e127log: pure/testable helpers, unit-tested from test_telemetry_fixes.cpp.
 size_t trt_mono_sanitize_utf16(const u16* chars, size_t len, char* buf, size_t cap);
 void trt_exit_diag_format(char* out, size_t cap, u32 code, u64 caller,

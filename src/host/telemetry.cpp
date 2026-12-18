@@ -52,6 +52,8 @@ extern "C" const char* trt_telemetry_last_api(void);
 extern "C" void x86_copy_last_import_global(char* out, size_t cap);
 extern "C" int trt_telemetry_loaded_modules(char* buf, int cap);
 extern "C" int trt_telemetry_failed_gpa_tail(char* buf, int cap);  // e127log
+extern "C" int trt_telemetry_api_tail(char* buf, int cap);
+extern "C" uint32_t trt_telemetry_exit_last_error(void);
 
 namespace longan {
 namespace {
@@ -99,9 +101,49 @@ unsigned diagnostic_kind(const std::string& e) {
   if (e.rfind("mono:", 0) == 0) return 1;
   if (e.rfind("mapfail:", 0) == 0) return 2;
   if (e.rfind("fault:", 0) == 0) return 4;
+  if (e.rfind("msgbox:", 0) == 0) return 8;
+  if (e.rfind("exit:frame", 0) == 0) return 64;
+  if (e.rfind("exit:err=", 0) == 0) return 128;
+  if (e.rfind("exit:", 0) == 0) return 16;
+  if (e.rfind("dbg:", 0) == 0) return 32;
   return 0;
 }
 bool is_priority_event(const std::string& e) { return diagnostic_kind(e) != 0; }
+std::vector<std::string> g_session_last_dbg;
+
+// Strip drive/directory paths from free-form guest messages (MessageBox /
+// OutputDebugString) before they enter anonymous telemetry.
+std::string sanitize_guest_diag_text(std::string_view raw, size_t max_len) {
+  std::string out;
+  out.reserve(std::min(raw.size(), max_len));
+  size_t i = 0;
+  while (i < raw.size() && out.size() < max_len) {
+    if (i + 2 < raw.size() && ((raw[i] >= 'A' && raw[i] <= 'Z') || (raw[i] >= 'a' && raw[i] <= 'z')) &&
+        raw[i + 1] == ':' && (raw[i + 2] == '\\' || raw[i + 2] == '/')) {
+      size_t j = i + 3;
+      while (j < raw.size() && raw[j] != ' ' && raw[j] != '"' && raw[j] != '\'' &&
+             raw[j] != '\r' && raw[j] != '\n' && raw[j] != ')' && raw[j] != ']') {
+        ++j;
+      }
+      const std::string leaf = telemetry_leaf_name(std::string(raw.substr(i, j - i)));
+      for (char ch : leaf) {
+        if (out.size() >= max_len) break;
+        if (static_cast<unsigned char>(ch) >= 0x20 && static_cast<unsigned char>(ch) < 0x7F)
+          out.push_back(ch);
+      }
+      i = j;
+      continue;
+    }
+    const unsigned char c = static_cast<unsigned char>(raw[i++]);
+    if (c == '\r' || c == '\n' || c == '\t') {
+      if (!out.empty() && out.back() != ' ') out.push_back(' ');
+    } else if (c >= 0x20 && c < 0x7F) {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
 std::vector<std::pair<uint32_t, uint32_t>> g_session_exc;
 uint64_t g_session_peak_mem_mb = 0;
 std::string g_session_guard_hit;
@@ -831,6 +873,7 @@ void telemetry_begin_session(const std::string& game, const std::string& exe) {
   g_session_progress.clear();
   g_session_progress_seen.clear();
   g_session_events.clear();
+  g_session_last_dbg.clear();
   g_session_exc.clear();
   g_session_peak_mem_mb = 0;
   g_session_guard_hit.clear();
@@ -1212,6 +1255,39 @@ void telemetry_observe_log(const char* line) {
     const std::string_view rest = sv.substr(26);
     ev += rest.substr(0, std::min<size_t>(rest.size(), 67));  // 72-char cap
     telemetry_note_event(ev);
+    return;
+  }
+
+  // ---- D2. Guest error dialogs & debug output -> last_events ----
+  // UnityPlayer and other engines display fatal startup errors via
+  // MessageBoxW/A or FatalAppExitA/W right before exit(127).
+  if (sv.starts_with("user32: MessageBoxW [") || sv.starts_with("user32: MessageBoxA [") ||
+      sv.starts_with("user32: MessageBoxIndirectW [") || sv.starts_with("user32: MessageBoxIndirectA [")) {
+    const size_t body_start = sv.find('[');
+    size_t body_end = sv.find(" (style=0x");
+    if (body_end == std::string_view::npos) body_end = sv.find(" -> ID_OK");
+    if (body_end == std::string_view::npos) body_end = sv.size();
+    if (body_start != std::string_view::npos && body_end > body_start) {
+      const std::string clean = sanitize_guest_diag_text(
+          sv.substr(body_start, body_end - body_start), 65);
+      if (!clean.empty()) telemetry_note_event("msgbox:" + clean);
+    }
+    return;
+  }
+  if (sv.starts_with("kernel32: FatalAppExitA: ") || sv.starts_with("kernel32: FatalAppExitW: ")) {
+    const std::string clean = sanitize_guest_diag_text(sv.substr(25), 59);
+    if (!clean.empty()) telemetry_note_event("msgbox:fatal:" + clean);
+    return;
+  }
+  if (sv.starts_with("guest-dbg: ")) {
+    const std::string clean = sanitize_guest_diag_text(sv.substr(11), 68);
+    if (!clean.empty()) {
+      std::lock_guard<std::mutex> lk(g_session_mu);
+      if (g_session_last_dbg.empty() || g_session_last_dbg.back() != clean) {
+        g_session_last_dbg.push_back(clean);
+        if (g_session_last_dbg.size() > 2) g_session_last_dbg.erase(g_session_last_dbg.begin());
+      }
+    }
     return;
   }
 
@@ -1727,6 +1803,27 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
     r.missing_imports = telemetry_session_missing_imports(k_telemetry_max_missing_imports);
     r.failed_loads = telemetry_session_failed_loads(k_telemetry_max_failed_loads);
     r.gfx_errors = telemetry_session_gfx_errors(k_telemetry_max_gfx_errors);
+    if (in.outcome == launch_outcome::guest_exit && in.code != 0) {
+      std::vector<std::string> dbg_tail;
+      {
+        std::lock_guard<std::mutex> lk(g_session_mu);
+        dbg_tail = g_session_last_dbg;
+      }
+      for (const auto& d : dbg_tail) {
+        telemetry_note_event("dbg:" + d);
+      }
+      const uint32_t exit_err = trt_telemetry_exit_last_error();
+      if (exit_err != 0) {
+        telemetry_note_event("exit:err=" + std::to_string(exit_err));
+      }
+      // 72-char priority-event cap minus strlen("exit:apis:") == 62 chars (+ NUL).
+      char api_buf[63] = {};
+      if (trt_telemetry_api_tail(api_buf, static_cast<int>(sizeof(api_buf))) > 0 && api_buf[0]) {
+        std::string ev = "exit:apis:";
+        ev += api_buf;
+        telemetry_note_event(ev);
+      }
+    }
     r.progress = telemetry_session_progress();
     r.last_events = telemetry_session_last_events();
     r.exc_seen = telemetry_session_exc_seen();
