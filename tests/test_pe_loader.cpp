@@ -405,6 +405,96 @@ int main(int argc, char** argv) {
           "unterminated import DLL name failure is named in log");
   }
 
+  // regression (Gang Beasts / UnityPlayer): missing UnityPlayer.dll!UnityMain
+  // or UnityMain2 must NEVER be synthesized into a silent return-0 stub; it must
+  // fail cleanly with TRT_ERR_IMPORT while a resolved UnityPlayer export binds normally.
+  {
+    auto build_unity_stub_exe = [](const char* mod, const char* sym) {
+      std::vector<u8> pe(0x3000, 0);
+      pe[0] = 'M'; pe[1] = 'Z';
+      const u32 pe_off = 0x80u;
+      memcpy(pe.data() + 0x3c, &pe_off, 4);
+      memcpy(pe.data() + 0x80, "PE\0\0", 4);
+      const u16 mach64 = 0x8664u, nsec = 1, opt_sz = 240u, ch = 0x0022u;
+      memcpy(pe.data() + 0x84, &mach64, 2);
+      memcpy(pe.data() + 0x86, &nsec, 2);
+      memcpy(pe.data() + 0x94, &opt_sz, 2);
+      memcpy(pe.data() + 0x96, &ch, 2);
+      const u16 magic64 = 0x020bu;
+      memcpy(pe.data() + 0x98, &magic64, 2);
+      const u32 sec_align = 0x1000u, file_align = 0x200u, sz_img = 0x3000u, sz_hdr = 0x400u;
+      const u64 img_base = 0x140000000ULL;
+      const u32 entry_rva = 0x1000u, n_rva = 16u;
+      const u16 dll_ch = 0x0040u;
+      memcpy(pe.data() + 0x98 + 16, &entry_rva, 4);
+      memcpy(pe.data() + 0x98 + 24, &img_base, 8);
+      memcpy(pe.data() + 0x98 + 32, &sec_align, 4);
+      memcpy(pe.data() + 0x98 + 36, &file_align, 4);
+      memcpy(pe.data() + 0x98 + 56, &sz_img, 4);
+      memcpy(pe.data() + 0x98 + 60, &sz_hdr, 4);
+      memcpy(pe.data() + 0x98 + 70, &dll_ch, 2);
+      memcpy(pe.data() + 0x98 + 108, &n_rva, 4);
+      const u32 imp_va = 0x2000u, imp_sz = 40u;
+      memcpy(pe.data() + 0x98 + 112 + 8, &imp_va, 4);
+      memcpy(pe.data() + 0x98 + 112 + 12, &imp_sz, 4);
+      const size_t sh_off = 0x98 + 240;
+      memcpy(pe.data() + sh_off, ".rdata\0", 8);
+      const u32 vsize = 0x2000u, vaddr = 0x1000u, rsize = 0x2000u, roff = 0x400u, sch = 0xC0000040u;
+      memcpy(pe.data() + sh_off + 8, &vsize, 4);
+      memcpy(pe.data() + sh_off + 12, &vaddr, 4);
+      memcpy(pe.data() + sh_off + 16, &rsize, 4);
+      memcpy(pe.data() + sh_off + 20, &roff, 4);
+      memcpy(pe.data() + sh_off + 36, &sch, 4);
+      // Section data at file offset 0x400 -> RVA 0x1000; RVA 0x2000 -> file offset 0x1400
+      const u32 desc_f = 0x1400u;
+      const u32 oft_rva = 0x2040u, iat_rva = 0x2060u, name_rva = 0x2080u, hint_rva = 0x20C0u;
+      memcpy(pe.data() + desc_f + 0, &oft_rva, 4);
+      memcpy(pe.data() + desc_f + 12, &name_rva, 4);
+      memcpy(pe.data() + desc_f + 16, &iat_rva, 4);
+      const u64 thunk = hint_rva;
+      memcpy(pe.data() + 0x1440u, &thunk, 8);
+      memcpy(pe.data() + 0x1460u, &thunk, 8);
+      memcpy(pe.data() + 0x1480u, mod, strlen(mod) + 1);
+      memcpy(pe.data() + 0x14C2u, sym, strlen(sym) + 1);
+      return pe;
+    };
+
+    trt_backend be = {&linux_alloc, &linux_protect, &linux_release, &capture_log, nullptr};
+    trt_resolver missing_rs = {nullptr, [](void*, const char*, const char*, u16) -> void* { return nullptr; }};
+
+    for (const char* sym : {"UnityMain", "UnityMain2"}) {
+      auto pe = build_unity_stub_exe("UnityPlayer.dll", sym);
+      trt_image* img = nullptr;
+      g_cap_log[0] = 0;
+      const int rc = trt_map_pe(&be, &missing_rs, pe.data(), pe.size(), &img);
+      char msg[128];
+      snprintf(msg, sizeof(msg), "missing UnityPlayer.dll!%s fails with TRT_ERR_IMPORT (not synthesized)", sym);
+      CHECK(rc == TRT_ERR_IMPORT && img == nullptr, msg);
+      char want[128];
+      snprintf(want, sizeof(want), "UnityPlayer.dll!%s", sym);
+      CHECK(strstr(g_cap_log, want) != nullptr, "missing UnityPlayer import is named in FAIL log");
+    }
+
+    // When UnityPlayer.dll!UnityMain resolves, mapping succeeds and binds the real target.
+    static int dummy_unity_main = 0;
+    trt_resolver ok_rs = {nullptr, [](void*, const char* m, const char* s, u16) -> void* {
+      if (m && s && strcmp(m, "UnityPlayer.dll") == 0 && strcmp(s, "UnityMain") == 0)
+        return (void*)&dummy_unity_main;
+      return nullptr;
+    }};
+    auto pe_ok = build_unity_stub_exe("UnityPlayer.dll", "UnityMain");
+    trt_image* img_ok = nullptr;
+    g_cap_log[0] = 0;
+    const int rc_ok = trt_map_pe(&be, &ok_rs, pe_ok.data(), pe_ok.size(), &img_ok);
+    CHECK(rc_ok == TRT_OK && img_ok != nullptr, "resolved UnityPlayer.dll!UnityMain maps cleanly");
+    if (img_ok) {
+      void* bound = nullptr;
+      memcpy(&bound, img_ok->base + 0x2060u, 8);
+      CHECK(bound == (void*)&dummy_unity_main, "resolved UnityPlayer.dll!UnityMain IAT slot bound");
+      trt_unmap(&be, img_ok);
+    }
+  }
+
   free(file3);
   free(file2);
   free(file);

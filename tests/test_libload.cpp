@@ -10,6 +10,7 @@
 //   4. LoadLibraryW + GetProcAddress work at runtime
 #include "../src/trt/trt.h"
 #include "../src/trt/images.h"
+#include "../src/trt/dynamic_api.h"
 
 #include <string>
 #include <stdio.h>
@@ -363,6 +364,59 @@ int main(int argc, char** argv) {
     CHECK(trt_GetModuleHandleW(nullptr) == main_handle &&
               trt_GetModuleHandleW((const u16*)u"Z:\\bin\\guest_libload.exe") == main_handle,
           "the main executable is discoverable by null or its mounted path");
+  }
+
+  // Case-insensitive sibling DLL discovery + dynamic_api reset + invalid PE failure log
+  {
+    char tmp_dir[] = "/tmp/trt_unity_case_XXXXXX";
+    char* created = mkdtemp(tmp_dir);
+    CHECK(created != nullptr, "created temp dir for UnityPlayer case-insensitive lookup test");
+    if (created) {
+      char dll_path[512];
+      snprintf(dll_path, sizeof(dll_path), "%s/unityplayer.dll", created);
+      FILE* f = fopen(dll_path, "wb");
+      if (f) {
+        const char bogus[] = "NOT_A_VALID_PE_IMAGE_FOR_ARCH_CHECK";
+        fwrite(bogus, 1, sizeof(bogus), f);
+        fclose(f);
+      }
+      trt_runtime_init(&be, created);
+      trt_runtime_set_depot("", TRT_PE_MACHINE_X64);
+      char found[1024] = {};
+      CHECK(trt_runtime_find_dll("UnityPlayer.dll", found, sizeof(found)) == 0,
+            "trt_runtime_find_dll finds lowercase unityplayer.dll for UnityPlayer.dll query");
+      trt_image* bad_dll = trt_load_pe(found, "UnityPlayer.dll", 0);
+      CHECK(bad_dll == nullptr, "invalid UnityPlayer.dll fails to map");
+
+      // Verify trt_images_reset clears dynamic_api synthesized symbol cache
+      void* synth = trt_dynamic_synthesize_api("fake_test_mod.dll", "FakeTestSym", 0);
+      CHECK(synth != nullptr && trt_dynamic_is_synthesized("fake_test_mod.dll", "FakeTestSym") == 1,
+            "dynamic_api tracks synthesized symbol before reset");
+      trt_images_reset();
+      CHECK(trt_dynamic_is_synthesized("fake_test_mod.dll", "FakeTestSym") == 0,
+            "trt_images_reset clears dynamic_api synthesized symbol cache");
+
+      // Every synthesis caller goes through trt_dynamic_synthesize_api, so the
+      // engine entry points must be refused there, not only in the PE64 import binder.
+      CHECK(trt_dynamic_synthesize_api("UnityPlayer.dll", "UnityMain", 0) == nullptr,
+            "synthesize refuses UnityPlayer.dll!UnityMain");
+      CHECK(trt_dynamic_synthesize_api("unityplayer.dll", "UnityMain2", 0) == nullptr,
+            "synthesize refuses unityplayer.dll!UnityMain2 (case-insensitive module)");
+      CHECK(trt_dynamic_synthesize_api("UnityPlayer.dll", "UnityMain", 0) == nullptr &&
+            trt_dynamic_is_synthesized("UnityPlayer.dll", "UnityMain") == 0,
+            "refused UnityMain is not recorded as synthesized");
+      CHECK(trt_dynamic_is_engine_entrypoint("bin/UnityPlayer.dll", "UnityMain") == 1,
+            "engine entry point matches a path-qualified UnityPlayer module");
+      CHECK(trt_dynamic_is_engine_entrypoint("UnityPlayer.dll", "UnitySetGraphicsDevice") == 0,
+            "other UnityPlayer exports are not engine entry points");
+      CHECK(trt_dynamic_synthesize_api("UnityPlayer.dll", "UnitySetGraphicsDevice", 0) != nullptr,
+            "non-entrypoint UnityPlayer export still synthesizes");
+      CHECK(trt_dynamic_synthesize_api("other.dll", "UnityMain", 0) != nullptr,
+            "UnityMain from a non-Unity module still synthesizes");
+
+      unlink(dll_path);
+      rmdir(created);
+    }
   }
 
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
