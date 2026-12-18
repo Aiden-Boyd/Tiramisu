@@ -408,22 +408,76 @@ int TRT_GUEST_ABI dev8_SetPixelShaderConstant(void*, u32, const void*, u32) {
 }
 
 // ---- state marshalling ----
+struct d8_xf_slot {
+  u32 kind;
+  float m[16];
+  bool used;
+};
+d8_xf_slot g_d8_xfs[32] = {};
+u32 g_d8_vp[6] = {0, 0, 1280, 720, 0, 0x3F800000u};
+u32 g_d8_rs[256] = {};
+u32 g_d8_tss[8][33] = {};
+float g_d8_material[17] = {};
+constexpr u32 k_d8_max_lights = 16;
+u32 g_d8_lights[k_d8_max_lights][26] = {};
+int g_d8_light_enabled[k_d8_max_lights] = {};
+float g_d8_clip_planes[6][4] = {};
+u32 g_d8_clip_status[2] = {};
+u32 g_d8_cur_palette = 0;
+u16 g_d8_gamma_ramp[3 * 256] = {};
+bool g_d8_gamma_set = false;
+
 int TRT_GUEST_ABI dev8_SetTransform(void*, u32 kind, const void* m) {
-  if (hooks().set_transform && m)
+  if (!m) return D3DERR_INVALIDCALL_;
+  for (auto& slot : g_d8_xfs) {
+    if (slot.used && slot.kind == kind) {
+      memcpy(slot.m, m, sizeof(slot.m));
+      break;
+    }
+    if (!slot.used) {
+      slot.used = true;
+      slot.kind = kind;
+      memcpy(slot.m, m, sizeof(slot.m));
+      break;
+    }
+  }
+  if (hooks().set_transform)
     hooks().set_transform(kind, (const float*)m, hooks().user);
   return D3D_OK_;
 }
+int TRT_GUEST_ABI dev8_GetTransform(void*, u32 kind, void* m_out) {
+  if (!m_out) return D3DERR_INVALIDCALL_;
+  for (const auto& slot : g_d8_xfs) {
+    if (slot.used && slot.kind == kind) {
+      memcpy(m_out, slot.m, sizeof(slot.m));
+      return D3D_OK_;
+    }
+  }
+  static constexpr float k_ident[16] = {1, 0, 0, 0, 0, 1, 0, 0,
+                                        0, 0, 1, 0, 0, 0, 0, 1};
+  memcpy(m_out, k_ident, sizeof(k_ident));
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI dev8_SetViewport(void*, const void* vp) {
-  if (hooks().set_viewport && vp)
+  if (!vp) return D3DERR_INVALIDCALL_;
+  memcpy(g_d8_vp, vp, sizeof(g_d8_vp));
+  if (hooks().set_viewport)
     hooks().set_viewport((const d3d9_viewport*)vp, hooks().user);
   return D3D_OK_;
 }
+int TRT_GUEST_ABI dev8_GetViewport(void*, void* vp_out) {
+  if (!vp_out) return D3DERR_INVALIDCALL_;
+  memcpy(vp_out, g_d8_vp, sizeof(g_d8_vp));
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI dev8_SetRenderState(void*, u32 state, u32 value) {
+  if (state < 256u) g_d8_rs[state] = value;
   if (hooks().set_rs) hooks().set_rs(state, value, hooks().user);
   return D3D_OK_;
 }
-int TRT_GUEST_ABI dev8_GetRenderState(void*, u32, u32* out) {
-  if (out) *out = 0;
+int TRT_GUEST_ABI dev8_GetRenderState(void*, u32 state, u32* out) {
+  if (!out) return D3DERR_INVALIDCALL_;
+  *out = (state < 256u) ? g_d8_rs[state] : 0u;
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev8_SetTexture(void*, u32 stage, void* tex) {
@@ -431,8 +485,15 @@ int TRT_GUEST_ABI dev8_SetTexture(void*, u32 stage, void* tex) {
   if (hooks().set_texture) hooks().set_texture(stage, hnd, hooks().user);
   return D3D_OK_;
 }
+int TRT_GUEST_ABI dev8_GetTextureStageState(void*, u32 stage, u32 state,
+                                            u32* out) {
+  if (!out) return D3DERR_INVALIDCALL_;
+  *out = (stage < 8u && state < 33u) ? g_d8_tss[stage][state] : 0u;
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI dev8_SetTextureStageState(void*, u32 stage, u32 state,
                                             u32 value) {
+  if (stage < 8u && state < 33u) g_d8_tss[stage][state] = value;
   if (hooks().set_sampler) hooks().set_sampler(stage, state, value, hooks().user);
   return D3D_OK_;
 }
@@ -665,26 +726,16 @@ DEV8_STUB_FN(29, "UpdateTexture")
 DEV8_STUB_FN(30, "GetFrontBuffer")
 DEV8_STUB_FN(32, "GetRenderTarget")
 DEV8_STUB_FN(33, "GetDepthStencilSurface")
-DEV8_STUB_FN(38, "GetTransform")
 DEV8_STUB_FN(39, "MultiplyTransform")
-DEV8_STUB_FN(41, "GetViewport")
-DEV8_STUB_FN(43, "GetMaterial")
-DEV8_STUB_FN(45, "GetLight")
-DEV8_STUB_FN(47, "GetLightEnable")
-DEV8_STUB_FN(49, "GetClipPlane")
-DEV8_STUB_FN(51, "GetRenderStateRO")
 DEV8_STUB_FN(52, "BeginStateBlock")
 DEV8_STUB_FN(53, "EndStateBlock")
 DEV8_STUB_FN(54, "ApplyStateBlock")
 DEV8_STUB_FN(55, "CaptureStateBlock")
 DEV8_STUB_FN(56, "DeleteStateBlock")
 DEV8_STUB_FN(57, "CreateStateBlock")
-DEV8_STUB_FN(59, "GetClipStatus")
 DEV8_STUB_FN(60, "GetTexture")
-DEV8_STUB_FN(62, "GetTextureStageState")
 DEV8_STUB_FN(65, "GetInfo")
 DEV8_STUB_FN(67, "GetPaletteEntries")
-DEV8_STUB_FN(69, "GetCurrentTexturePalette")
 DEV8_STUB_FN(74, "ProcessVertices")
 DEV8_STUB_FN(77, "GetVertexShaderRO")
 DEV8_STUB_FN(78, "DeleteVertexShaderRO")
@@ -700,18 +751,87 @@ DEV8_STUB_FN(93, "GetPixelShaderFunction")
 DEV8_STUB_FN(94, "DrawRectPatch")
 DEV8_STUB_FN(95, "DrawTriPatch")
 DEV8_STUB_FN(96, "DeletePatch")
-int TRT_GUEST_ABI dev8_SetGammaRamp(void*, u32, const void*) { return D3D_OK_; }
-int TRT_GUEST_ABI dev8_SetMaterial(void*, const void*) { return D3D_OK_; }
-int TRT_GUEST_ABI dev8_SetLight(void*, u32, const void*) { return D3D_OK_; }
-int TRT_GUEST_ABI dev8_LightEnable(void*, u32, int) { return D3D_OK_; }
-int TRT_GUEST_ABI dev8_SetClipPlane(void*, u32, const float*) { return D3D_OK_; }
-int TRT_GUEST_ABI dev8_SetClipStatus(void*, const void*) { return D3D_OK_; }
-int TRT_GUEST_ABI dev8_ValidateDevice(void*, u32*) { return D3D_OK_; }
+void TRT_GUEST_ABI dev8_SetGammaRamp(void*, u32, const void* ramp) {
+  if (!ramp) return;
+  memcpy(g_d8_gamma_ramp, ramp, sizeof(g_d8_gamma_ramp));
+  g_d8_gamma_set = true;
+}
+int TRT_GUEST_ABI dev8_SetMaterial(void*, const void* mat) {
+  if (!mat) return D3DERR_INVALIDCALL_;
+  memcpy(g_d8_material, mat, sizeof(g_d8_material));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_GetMaterial(void*, void* mat) {
+  if (!mat) return D3DERR_INVALIDCALL_;
+  memcpy(mat, g_d8_material, sizeof(g_d8_material));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_SetLight(void*, u32 idx, const void* light) {
+  if (!light) return D3DERR_INVALIDCALL_;
+  if (idx < k_d8_max_lights) memcpy(g_d8_lights[idx], light, sizeof(g_d8_lights[0]));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_GetLight(void*, u32 idx, void* light) {
+  if (!light || idx >= k_d8_max_lights) return D3DERR_INVALIDCALL_;
+  memcpy(light, g_d8_lights[idx], sizeof(g_d8_lights[0]));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_LightEnable(void*, u32 idx, int enable) {
+  if (idx < k_d8_max_lights) g_d8_light_enabled[idx] = enable ? 1 : 0;
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_GetLightEnable(void*, u32 idx, int* enable_out) {
+  if (!enable_out || idx >= k_d8_max_lights) return D3DERR_INVALIDCALL_;
+  *enable_out = g_d8_light_enabled[idx];
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_SetClipPlane(void*, u32 idx, const float* plane) {
+  if (!plane || idx >= 6u) return D3DERR_INVALIDCALL_;
+  memcpy(g_d8_clip_planes[idx], plane, sizeof(g_d8_clip_planes[0]));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_GetClipPlane(void*, u32 idx, float* plane) {
+  if (!plane || idx >= 6u) return D3DERR_INVALIDCALL_;
+  memcpy(plane, g_d8_clip_planes[idx], sizeof(g_d8_clip_planes[0]));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_SetClipStatus(void*, const void* st) {
+  if (!st) return D3DERR_INVALIDCALL_;
+  memcpy(g_d8_clip_status, st, sizeof(g_d8_clip_status));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_GetClipStatus(void*, void* st) {
+  if (!st) return D3DERR_INVALIDCALL_;
+  memcpy(st, g_d8_clip_status, sizeof(g_d8_clip_status));
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_ValidateDevice(void*, u32* num_passes) {
+  if (num_passes) *num_passes = 1u;
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI dev8_SetPaletteEntries(void*, u32, const void*) {
   return D3D_OK_;
 }
-int TRT_GUEST_ABI dev8_SetCurrentTexturePalette(void*, u32) { return D3D_OK_; }
-void TRT_GUEST_ABI dev8_GetGammaRamp(void*, void*) {}
+int TRT_GUEST_ABI dev8_SetCurrentTexturePalette(void*, u32 pal) {
+  g_d8_cur_palette = pal;
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI dev8_GetCurrentTexturePalette(void*, u32* pal_out) {
+  if (!pal_out) return D3DERR_INVALIDCALL_;
+  *pal_out = g_d8_cur_palette;
+  return D3D_OK_;
+}
+void TRT_GUEST_ABI dev8_GetGammaRamp(void*, void* ramp) {
+  if (!ramp) return;
+  if (!g_d8_gamma_set) {
+    u16* dst = (u16*)ramp;
+    for (u32 c = 0; c < 3u; ++c) {
+      for (u32 i = 0; i < 256u; ++i) dst[c * 256u + i] = (u16)(i * 257u);
+    }
+    return;
+  }
+  memcpy(ramp, g_d8_gamma_ramp, sizeof(g_d8_gamma_ramp));
+}
 int TRT_GUEST_ABI res8_GetDesc(void* self, void* out) {
   // D3DVERTEXBUFFER_DESC/INDEXBUFFER_DESC head: { FORMAT fmt; RTYPE type;
   // DWORD usage; POOL pool; UINT size } — VB and IB share the layout.
@@ -786,18 +906,18 @@ const void* g_dev8_vtbl[97] = {
     (const void*)&dev8_EndScene,                      // 35
     (const void*)&dev8_Clear,                         // 36
     (const void*)&dev8_SetTransform,                  // 37
-    (const void*)&dev8_stub_38,                       // 38
+    (const void*)&dev8_GetTransform,                  // 38
     (const void*)&dev8_stub_39,                       // 39
     (const void*)&dev8_SetViewport,                   // 40
-    (const void*)&dev8_stub_41,                       // 41
+    (const void*)&dev8_GetViewport,                   // 41
     (const void*)&dev8_SetMaterial,                   // 42
-    (const void*)&dev8_stub_43,                       // 43
+    (const void*)&dev8_GetMaterial,                   // 43
     (const void*)&dev8_SetLight,                      // 44
-    (const void*)&dev8_stub_45,                       // 45
+    (const void*)&dev8_GetLight,                      // 45
     (const void*)&dev8_LightEnable,                   // 46
-    (const void*)&dev8_stub_47,                       // 47
+    (const void*)&dev8_GetLightEnable,                // 47
     (const void*)&dev8_SetClipPlane,                  // 48
-    (const void*)&dev8_stub_49,                       // 49
+    (const void*)&dev8_GetClipPlane,                  // 49
     (const void*)&dev8_SetRenderState,                // 50
     (const void*)&dev8_GetRenderState,                // 51
     (const void*)&dev8_stub_52,                       // 52
@@ -807,17 +927,17 @@ const void* g_dev8_vtbl[97] = {
     (const void*)&dev8_stub_56,                       // 56
     (const void*)&dev8_stub_57,                       // 57
     (const void*)&dev8_SetClipStatus,                 // 58
-    (const void*)&dev8_stub_59,                       // 59
+    (const void*)&dev8_GetClipStatus,                 // 59
     (const void*)&dev8_stub_60,                       // 60
     (const void*)&dev8_SetTexture,                    // 61
-    (const void*)&dev8_stub_62,                       // 62
+    (const void*)&dev8_GetTextureStageState,          // 62
     (const void*)&dev8_SetTextureStageState,          // 63
     (const void*)&dev8_ValidateDevice,                // 64
     (const void*)&dev8_stub_65,                       // 65
     (const void*)&dev8_SetPaletteEntries,             // 66
     (const void*)&dev8_stub_67,                       // 67
     (const void*)&dev8_SetCurrentTexturePalette,      // 68
-    (const void*)&dev8_stub_69,                       // 69
+    (const void*)&dev8_GetCurrentTexturePalette,      // 69
     (const void*)&dev8_DrawPrimitive,                 // 70
     (const void*)&dev8_DrawIndexedPrimitive,          // 71
     (const void*)&dev8_DrawPrimitiveUP,               // 72

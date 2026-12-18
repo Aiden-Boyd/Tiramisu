@@ -249,6 +249,111 @@ int main(int argc, char** argv) {
   CHECK(g_vp_w == 1280.0f && g_vp_h == 720.0f,
         "hook: viewport = present params 1280x720");
 
+  // Stateful D3D8 device getters/setters: Transform, Viewport, Material,
+  // Light, LightEnable, ClipPlane, RenderState, ClipStatus, TSS, Palette, ValidateDevice.
+  {
+    typedef void*(TRT_GUEST_ABI * d3d8_create_fn)(u32);
+    auto create8 = (d3d8_create_fn)trt_resolve_module(nullptr, "d3d8.dll",
+                                                      "Direct3DCreate8", 0);
+    void* d3d = create8 ? create8(220) : nullptr;
+    void* dev = nullptr;
+    if (d3d) {
+      void** vt = *(void***)d3d;
+      typedef int(TRT_GUEST_ABI * create_dev_fn)(void*, u32, u32, void*, u32,
+                                                 void*, void**);
+      u32 pp[16] = {1280, 720, 21, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+      ((create_dev_fn)vt[15])(d3d, 0, 1, nullptr, 0x40, pp, &dev);
+    }
+    CHECK(dev != nullptr, "D3D8 stateful test: device created");
+    if (dev) {
+      void** dvt = *(void***)dev;
+      // Transform (slots 37/38)
+      typedef int(TRT_GUEST_ABI * set_xf_fn)(void*, u32, const void*);
+      typedef int(TRT_GUEST_ABI * get_xf_fn)(void*, u32, void*);
+      float m_in[16] = {2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, 5, 6, 7, 1};
+      float m_out[16] = {};
+      CHECK(((set_xf_fn)dvt[37])(dev, 256, m_in) == 0 &&
+                ((get_xf_fn)dvt[38])(dev, 256, m_out) == 0 &&
+                m_out[0] == 2.0f && m_out[14] == 7.0f,
+            "D3D8 SetTransform/GetTransform round-trips");
+
+      // Viewport (slots 40/41)
+      typedef int(TRT_GUEST_ABI * set_vp_fn)(void*, const void*);
+      typedef int(TRT_GUEST_ABI * get_vp_fn)(void*, void*);
+      u32 vp_in[6] = {10, 20, 640, 480, 0, 0x3F800000u}, vp_out[6] = {};
+      CHECK(((set_vp_fn)dvt[40])(dev, vp_in) == 0 &&
+                ((get_vp_fn)dvt[41])(dev, vp_out) == 0 &&
+                vp_out[0] == 10 && vp_out[2] == 640 && vp_out[3] == 480,
+            "D3D8 SetViewport/GetViewport round-trips");
+
+      // Material (42/43), Light (44/45), LightEnable (46/47), ClipPlane (48/49)
+      typedef int(TRT_GUEST_ABI * set_mat_fn)(void*, const void*);
+      typedef int(TRT_GUEST_ABI * get_mat_fn)(void*, void*);
+      float mat_in[17] = {0.8f}; mat_in[16] = 16.0f;
+      float mat_out[17] = {};
+      CHECK(((set_mat_fn)dvt[42])(dev, mat_in) == 0 &&
+                ((get_mat_fn)dvt[43])(dev, mat_out) == 0 &&
+                mat_out[0] == 0.8f && mat_out[16] == 16.0f,
+            "D3D8 SetMaterial/GetMaterial round-trips");
+
+      typedef int(TRT_GUEST_ABI * set_light_fn)(void*, u32, const void*);
+      typedef int(TRT_GUEST_ABI * get_light_fn)(void*, u32, void*);
+      typedef int(TRT_GUEST_ABI * set_le_fn)(void*, u32, int);
+      typedef int(TRT_GUEST_ABI * get_le_fn)(void*, u32, int*);
+      u32 l_in[26] = {1}; l_in[10] = 0x55667788u;
+      u32 l_out[26] = {};
+      int en = 0;
+      CHECK(((set_light_fn)dvt[44])(dev, 0, l_in) == 0 &&
+                ((get_light_fn)dvt[45])(dev, 0, l_out) == 0 &&
+                l_out[0] == 1 && l_out[10] == 0x55667788u &&
+                ((set_le_fn)dvt[46])(dev, 0, 1) == 0 &&
+                ((get_le_fn)dvt[47])(dev, 0, &en) == 0 && en == 1,
+            "D3D8 SetLight/GetLight/LightEnable/GetLightEnable round-trips");
+
+      typedef int(TRT_GUEST_ABI * set_cp_fn)(void*, u32, const float*);
+      typedef int(TRT_GUEST_ABI * get_cp_fn)(void*, u32, float*);
+      float cp_in[4] = {0, 1, 0, -2}, cp_out[4] = {};
+      CHECK(((set_cp_fn)dvt[48])(dev, 0, cp_in) == 0 &&
+                ((get_cp_fn)dvt[49])(dev, 0, cp_out) == 0 && cp_out[3] == -2.0f,
+            "D3D8 SetClipPlane/GetClipPlane round-trips");
+
+      // RenderState (50/51), ClipStatus (58/59), TSS (62/63), ValidateDevice (64), Palette (68/69)
+      typedef int(TRT_GUEST_ABI * set_rs_fn)(void*, u32, u32);
+      typedef int(TRT_GUEST_ABI * get_rs_fn)(void*, u32, u32*);
+      u32 rs_val = 0;
+      CHECK(((set_rs_fn)dvt[50])(dev, 22 /*CULLMODE*/, 3) == 0 &&
+                ((get_rs_fn)dvt[51])(dev, 22, &rs_val) == 0 && rs_val == 3,
+            "D3D8 SetRenderState/GetRenderState round-trips");
+
+      typedef int(TRT_GUEST_ABI * set_cs_fn)(void*, const void*);
+      typedef int(TRT_GUEST_ABI * get_cs_fn)(void*, void*);
+      u32 cs_in[2] = {0xAAu, 0x55u}, cs_out[2] = {};
+      CHECK(((set_cs_fn)dvt[58])(dev, cs_in) == 0 &&
+                ((get_cs_fn)dvt[59])(dev, cs_out) == 0 &&
+                cs_out[0] == 0xAAu && cs_out[1] == 0x55u,
+            "D3D8 SetClipStatus/GetClipStatus round-trips");
+
+      typedef int(TRT_GUEST_ABI * set_tss_fn)(void*, u32, u32, u32);
+      typedef int(TRT_GUEST_ABI * get_tss_fn)(void*, u32, u32, u32*);
+      u32 tss_val = 0;
+      CHECK(((set_tss_fn)dvt[63])(dev, 0, 1, 4) == 0 &&
+                ((get_tss_fn)dvt[62])(dev, 0, 1, &tss_val) == 0 && tss_val == 4,
+            "D3D8 SetTextureStageState/GetTextureStageState round-trips");
+
+      typedef int(TRT_GUEST_ABI * val_fn)(void*, u32*);
+      u32 passes = 0;
+      CHECK(((val_fn)dvt[64])(dev, &passes) == 0 && passes == 1u,
+            "D3D8 ValidateDevice writes *pNumPasses = 1");
+
+      typedef int(TRT_GUEST_ABI * set_pal_fn)(void*, u32);
+      typedef int(TRT_GUEST_ABI * get_pal_fn)(void*, u32*);
+      u32 pal = 0;
+      CHECK(((set_pal_fn)dvt[68])(dev, 9) == 0 &&
+                ((get_pal_fn)dvt[69])(dev, &pal) == 0 && pal == 9u,
+            "D3D8 SetCurrentTexturePalette/GetCurrentTexturePalette round-trips");
+    }
+  }
+
   free(file);
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);

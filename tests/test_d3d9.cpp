@@ -385,6 +385,108 @@ int main(int argc, char** argv) {
     trt_d3d9_mojo_free(pd);
   }
 
+  // Stateful device getters/setters: Material, Light, LightEnable, ClipPlane,
+  // ClipStatus, TSS, SamplerState, Palette, GammaRamp, ValidateDevice.
+  {
+    typedef void*(TRT_GUEST_ABI * d3d9_create_fn)(u32);
+    auto create9 = (d3d9_create_fn)trt_resolve_module(nullptr, "d3d9.dll",
+                                                      "Direct3DCreate9", 0);
+    void* d3d = create9 ? create9(32) : nullptr;
+    void* dev = nullptr;
+    if (d3d) {
+      void** vt = *(void***)d3d;
+      typedef int(TRT_GUEST_ABI * create_dev_fn)(void*, u32, u32, void*, u32,
+                                                 void*, void**);
+      u32 pp[16] = {800, 600, 21, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+      ((create_dev_fn)vt[16])(d3d, 0, 1, nullptr, 0x40, pp, &dev);
+    }
+    CHECK(dev != nullptr, "D3D9 stateful test: device created");
+    if (dev) {
+      void** dvt = *(void***)dev;
+      // GammaRamp (slots 21/22): identity default, then round-trip
+      typedef void(TRT_GUEST_ABI * set_gamma_fn)(void*, u32, u32, const void*);
+      typedef void(TRT_GUEST_ABI * get_gamma_fn)(void*, u32, void*);
+      u16 ramp_in[3 * 256] = {}, ramp_out[3 * 256] = {};
+      ((get_gamma_fn)dvt[22])(dev, 0, ramp_out);
+      CHECK(ramp_out[0] == 0 && ramp_out[255] == 65535 && ramp_out[512 + 128] == 128 * 257,
+            "D3D9 GetGammaRamp returns identity ramp by default");
+      ramp_in[10] = 0x1234;
+      ramp_in[767] = 0xBEEF;
+      ((set_gamma_fn)dvt[21])(dev, 0, 0, ramp_in);
+      ((get_gamma_fn)dvt[22])(dev, 0, ramp_out);
+      CHECK(ramp_out[10] == 0x1234 && ramp_out[767] == 0xBEEF,
+            "D3D9 SetGammaRamp/GetGammaRamp round-trips");
+
+      // Material (slots 49/50)
+      typedef int(TRT_GUEST_ABI * set_mat_fn)(void*, const void*);
+      typedef int(TRT_GUEST_ABI * get_mat_fn)(void*, void*);
+      float mat_in[17] = {0.5f, 0.25f, 0.75f, 1.0f};
+      mat_in[16] = 32.0f;
+      float mat_out[17] = {};
+      CHECK(((set_mat_fn)dvt[49])(dev, mat_in) == 0 &&
+                ((get_mat_fn)dvt[50])(dev, mat_out) == 0 &&
+                mat_out[0] == 0.5f && mat_out[16] == 32.0f,
+            "D3D9 SetMaterial/GetMaterial round-trips");
+      CHECK(((get_mat_fn)dvt[50])(dev, nullptr) != 0,
+            "D3D9 GetMaterial rejects null pointer");
+
+      // Light & LightEnable (slots 51/52/53/54)
+      typedef int(TRT_GUEST_ABI * set_light_fn)(void*, u32, const void*);
+      typedef int(TRT_GUEST_ABI * get_light_fn)(void*, u32, void*);
+      typedef int(TRT_GUEST_ABI * set_le_fn)(void*, u32, int);
+      typedef int(TRT_GUEST_ABI * get_le_fn)(void*, u32, int*);
+      u32 light_in[26] = {};
+      light_in[0] = 3;  // D3DLIGHT_DIRECTIONAL
+      light_in[25] = 0x11223344u;
+      u32 light_out[26] = {};
+      int enabled = -1;
+      CHECK(((set_light_fn)dvt[51])(dev, 2, light_in) == 0 &&
+                ((get_light_fn)dvt[52])(dev, 2, light_out) == 0 &&
+                light_out[0] == 3 && light_out[25] == 0x11223344u,
+            "D3D9 SetLight/GetLight round-trips");
+      CHECK(((set_le_fn)dvt[53])(dev, 2, 1) == 0 &&
+                ((get_le_fn)dvt[54])(dev, 2, &enabled) == 0 && enabled == 1,
+            "D3D9 LightEnable/GetLightEnable round-trips");
+
+      // ClipPlane (slots 55/56) & ClipStatus (slots 62/63)
+      typedef int(TRT_GUEST_ABI * set_cp_fn)(void*, u32, const float*);
+      typedef int(TRT_GUEST_ABI * get_cp_fn)(void*, u32, float*);
+      float cp_in[4] = {1.0f, 0.0f, -1.0f, 4.0f}, cp_out[4] = {};
+      CHECK(((set_cp_fn)dvt[55])(dev, 1, cp_in) == 0 &&
+                ((get_cp_fn)dvt[56])(dev, 1, cp_out) == 0 &&
+                cp_out[0] == 1.0f && cp_out[3] == 4.0f,
+            "D3D9 SetClipPlane/GetClipPlane round-trips");
+      typedef int(TRT_GUEST_ABI * set_cs_fn)(void*, const void*);
+      typedef int(TRT_GUEST_ABI * get_cs_fn)(void*, void*);
+      u32 cs_in[2] = {0x0Fu, 0xF0u}, cs_out[2] = {};
+      CHECK(((set_cs_fn)dvt[62])(dev, cs_in) == 0 &&
+                ((get_cs_fn)dvt[63])(dev, cs_out) == 0 &&
+                cs_out[0] == 0x0Fu && cs_out[1] == 0xF0u,
+            "D3D9 SetClipStatus/GetClipStatus round-trips");
+
+      // TextureStageState (66/67), SamplerState (68/69), ValidateDevice (70), Palette (73/74)
+      typedef int(TRT_GUEST_ABI * set_st_fn)(void*, u32, u32, u32);
+      typedef int(TRT_GUEST_ABI * get_st_fn)(void*, u32, u32, u32*);
+      u32 val = 0;
+      CHECK(((set_st_fn)dvt[67])(dev, 1, 4, 7) == 0 &&
+                ((get_st_fn)dvt[66])(dev, 1, 4, &val) == 0 && val == 7,
+            "D3D9 SetTextureStageState/GetTextureStageState round-trips");
+      CHECK(((set_st_fn)dvt[69])(dev, 2, 5, 2) == 0 &&
+                ((get_st_fn)dvt[68])(dev, 2, 5, &val) == 0 && val == 2,
+            "D3D9 SetSamplerState/GetSamplerState round-trips");
+      typedef int(TRT_GUEST_ABI * val_fn)(void*, u32*);
+      u32 passes = 0;
+      CHECK(((val_fn)dvt[70])(dev, &passes) == 0 && passes == 1u,
+            "D3D9 ValidateDevice writes *pNumPasses = 1");
+      typedef int(TRT_GUEST_ABI * set_pal_fn)(void*, u32);
+      typedef int(TRT_GUEST_ABI * get_pal_fn)(void*, u32*);
+      u32 pal = 0;
+      CHECK(((set_pal_fn)dvt[73])(dev, 5) == 0 &&
+                ((get_pal_fn)dvt[74])(dev, &pal) == 0 && pal == 5u,
+            "D3D9 SetCurrentTexturePalette/GetCurrentTexturePalette round-trips");
+    }
+  }
+
   free(file);
   if (failures == 0) {
     printf("RESULT: ALL PASS\n");
