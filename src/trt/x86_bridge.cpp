@@ -38,6 +38,16 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 // MSVC has no POSIX strcasecmp/strncasecmp; map to the _stricmp family.
 #if defined(_WIN32) && !defined(strcasecmp)
 #define strcasecmp _stricmp
@@ -68,6 +78,9 @@ static int mod_eq(const char* a, const char* b);
 static int sym_eq(const char* a, const char* b);
 static bool x86_kernel_module(const char* module);
 static bool x86_ansi_crt(const char* module);
+static void x86_raise_guest_or_halt(x86_context* ctx, uint32_t code, uint32_t flags,
+                                    uint32_t nparams, const uint32_t* params,
+                                    const char* why);
 static bool x86_nt_span(x86_context* ctx, u32 address, u32 count);
 static bool x86_process_text(x86_context* ctx, u32 va, bool wide, bool environment);
 extern "C" int trt_toolhelp_module32_x86(u32 snapshot, void* entry, bool wide, bool first);
@@ -125,6 +138,70 @@ static const x86_sync_name_spec* lookup_sync_name_spec(const char* module,
 #  define TRT_BRIDGE_ABI __attribute__((ms_abi))
 #else
 #  define TRT_BRIDGE_ABI
+#endif
+
+typedef uint64_t (TRT_BRIDGE_ABI *x86_generic_bridge_fn)(...);
+
+#if defined(_WIN32)
+static int x86_bridge_seh_filter(EXCEPTION_POINTERS* ep, uint32_t* code_out,
+                                 uint32_t* op_out, uint64_t* addr_out) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+        case EXCEPTION_IN_PAGE_ERROR:
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        case EXCEPTION_INT_OVERFLOW:
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_DATATYPE_MISALIGNMENT:
+            if (code_out) *code_out = (uint32_t)code;
+            if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) &&
+                ep->ExceptionRecord->NumberParameters >= 2) {
+                if (op_out) *op_out = (uint32_t)ep->ExceptionRecord->ExceptionInformation[0];
+                if (addr_out) *addr_out = (uint64_t)ep->ExceptionRecord->ExceptionInformation[1];
+            } else {
+                if (op_out) *op_out = 0;
+                if (addr_out) *addr_out = (uint64_t)(uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+            }
+            return EXCEPTION_EXECUTE_HANDLER;
+        default:
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
+}
+
+static bool x86_invoke_bridge_seh(x86_generic_bridge_fn gfn, int ncall,
+                                  const uint64_t* a, uint64_t* r_out,
+                                  uint32_t* code_out, uint32_t* op_out,
+                                  uint64_t* addr_out) {
+    __try {
+        uint64_t r = 0;
+        switch (ncall) {
+            case 0: r = gfn(); break;
+            case 1: r = gfn(a[0]); break;
+            case 2: r = gfn(a[0], a[1]); break;
+            case 3: r = gfn(a[0], a[1], a[2]); break;
+            case 4: r = gfn(a[0], a[1], a[2], a[3]); break;
+            case 5: r = gfn(a[0], a[1], a[2], a[3], a[4]); break;
+            case 6: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+            case 7: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6]); break;
+            case 8: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]); break;
+            case 9: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]); break;
+            case 10: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]); break;
+            case 11: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]); break;
+            case 12: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]); break;
+            case 13: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12]); break;
+            case 14: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); break;
+            case 15: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]); break;
+            case 16: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]); break;
+            default: break;
+        }
+        *r_out = r;
+        return true;
+    } __except (x86_bridge_seh_filter(GetExceptionInformation(), code_out, op_out, addr_out)) {
+        return false;
+    }
+}
 #endif
 
 // Call an already-resolved 64-bit bridge function with 32-bit arguments.
@@ -616,9 +693,42 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         }
     }
 
-    typedef uint64_t (TRT_BRIDGE_ABI *generic_fn)(...);
-    generic_fn gfn = (generic_fn)fn;
+    if (ncall < 0 || ncall > 16) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "x86_bridge: too many args (%d) for %s!%s", ncall, module, symbol);
+        if (ctx->log) ctx->log(buf);
+        return 0;
+    }
+    x86_generic_bridge_fn gfn = (x86_generic_bridge_fn)fn;
     uint64_t r = 0;
+#if defined(_WIN32)
+    uint32_t seh_code = 0, seh_op = 0;
+    uint64_t seh_addr = 0;
+    if (!x86_invoke_bridge_seh(gfn, ncall, a, &r, &seh_code, &seh_op, &seh_addr)) {
+        uint32_t guest_va = 0;
+        const uintptr_t base = (uintptr_t)ctx->mem.base;
+        if (base && seh_addr >= base && seh_addr < base + (1ull << 32)) {
+            guest_va = (uint32_t)(seh_addr - base);
+        } else if (seh_addr < (1ull << 32)) {
+            guest_va = (uint32_t)seh_addr;
+        }
+        if (ctx->log) {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "x86_bridge: contained SEH 0x%08x in %s!%s (op=%u guest_va=0x%08x eip=0x%08x)",
+                     seh_code, module ? module : "?", symbol ? symbol : "?",
+                     seh_op, guest_va, ctx->regs.eip);
+            ctx->log(buf);
+        }
+        if (seh_code == 0xC0000005u || seh_code == 0xC0000006u) {
+            const uint32_t params[2] = {seh_op, guest_va};
+            x86_raise_guest_or_halt(ctx, seh_code, 0, 2, params, symbol ? symbol : "bridge");
+        } else {
+            x86_raise_guest_or_halt(ctx, seh_code, 0, 0, nullptr, symbol ? symbol : "bridge");
+        }
+        return 0;
+    }
+#else
     switch (ncall) {
         case 0: r = gfn(); break;
         case 1: r = gfn(a[0]); break;
@@ -637,13 +747,9 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         case 14: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); break;
         case 15: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]); break;
         case 16: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]); break;
-        default: {
-            char buf[256];
-            snprintf(buf, sizeof(buf), "x86_bridge: too many args (%d) for %s!%s", ncall, module, symbol);
-            if (ctx->log) ctx->log(buf);
-            return 0;
-        }
+        default: break;
     }
+#endif
 
     if (mod_eq(module, "msvcrt")) {
         // Win32 returns a 64-bit offset in EDX:EAX and a pointer in EAX.
@@ -699,8 +805,12 @@ uint32_t x86_call_bridge(x86_context* ctx, const char* module, const char* symbo
     uint32_t result = 0;
     if (nargs == 1 && x86_gl_get_proc(ctx, module, symbol, args[0], &result)) return result;
     if (x86_msvcp_clock(module, symbol)) return x86_msvcp_clock_result(ctx, symbol);
-    if (nargs == 2 && x86_guest_string_copy(ctx, module, symbol, args, &result))
-        return result;
+    if (nargs >= 1 && nargs <= 16 && args) {
+        uint32_t local_str[16]{};
+        memcpy(local_str, args, (size_t)nargs * sizeof(uint32_t));
+        if (x86_guest_string_copy(ctx, module, symbol, local_str, &result))
+            return result;
+    }
     if (nargs == 10 && x86_create_process(ctx, module, symbol, args, &result))
         return result;
     if (int words=trt_legacy_slots(module,symbol); words>=0) {
@@ -1156,8 +1266,40 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         if (launcher_arity >= 0 && x86_kernel_module(module)) return launcher_arity;
         if (sym_eq(symbol, "_gmtime64_s") && !mod_eq(module, "msvcrt") &&
             strncasecmp(module, "msvcr", 5) == 0) return 2;
-        if ((sym_eq(symbol, "strcpy") || sym_eq(symbol, "strcat")) && x86_ansi_crt(module)) return 2;
-        if (sym_eq(symbol, "lstrcpyA") && x86_kernel_module(module)) return 2;
+        if (x86_ansi_crt(module) || (module && strncasecmp(module, "vcruntime", 9) == 0)) {
+            if (sym_eq(symbol, "strlen") || sym_eq(symbol, "wcslen") ||
+                sym_eq(symbol, "_strdup") || sym_eq(symbol, "strdup")) return 1;
+            if (sym_eq(symbol, "strcpy") || sym_eq(symbol, "strcat") ||
+                sym_eq(symbol, "strcmp") || sym_eq(symbol, "_stricmp") ||
+                sym_eq(symbol, "stricmp") || sym_eq(symbol, "strchr") ||
+                sym_eq(symbol, "strrchr") || sym_eq(symbol, "strstr") ||
+                sym_eq(symbol, "strpbrk") || sym_eq(symbol, "wcscpy") ||
+                sym_eq(symbol, "wcscat") || sym_eq(symbol, "wcscmp") ||
+                sym_eq(symbol, "_wcsicmp") || sym_eq(symbol, "wcsicmp") ||
+                sym_eq(symbol, "wcschr") || sym_eq(symbol, "wcsrchr") ||
+                sym_eq(symbol, "wcsstr")) return 2;
+            if (sym_eq(symbol, "strncpy") || sym_eq(symbol, "strncat") ||
+                sym_eq(symbol, "strncmp") || sym_eq(symbol, "_strnicmp") ||
+                sym_eq(symbol, "strnicmp") || sym_eq(symbol, "memcpy") ||
+                sym_eq(symbol, "memmove") || sym_eq(symbol, "memset") ||
+                sym_eq(symbol, "memchr") || sym_eq(symbol, "memcmp") ||
+                sym_eq(symbol, "wcsncpy") || sym_eq(symbol, "wcsncmp") ||
+                sym_eq(symbol, "_wcsnicmp") || sym_eq(symbol, "wcsnicmp")) return 3;
+        }
+        if (x86_kernel_module(module)) {
+            if (sym_eq(symbol, "lstrlenA") || sym_eq(symbol, "lstrlenW") ||
+                sym_eq(symbol, "IsBadCodePtr")) return 1;
+            if (sym_eq(symbol, "lstrcpyA") || sym_eq(symbol, "lstrcpyW") ||
+                sym_eq(symbol, "lstrcatA") || sym_eq(symbol, "lstrcatW") ||
+                sym_eq(symbol, "lstrcmpA") || sym_eq(symbol, "lstrcmpW") ||
+                sym_eq(symbol, "lstrcmpiA") || sym_eq(symbol, "lstrcmpiW") ||
+                sym_eq(symbol, "IsBadReadPtr") || sym_eq(symbol, "IsBadWritePtr") ||
+                sym_eq(symbol, "IsBadStringPtrA") || sym_eq(symbol, "IsBadStringPtrW")) return 2;
+            if (sym_eq(symbol, "lstrcpynA") || sym_eq(symbol, "lstrcpynW") ||
+                sym_eq(symbol, "GetLongPathNameA") || sym_eq(symbol, "GetLongPathNameW") ||
+                sym_eq(symbol, "GetShortPathNameA") || sym_eq(symbol, "GetShortPathNameW")) return 3;
+            if (sym_eq(symbol, "WriteConsoleOutputAttribute")) return 5;
+        }
         if (x86_toolhelp_module_export(module, symbol)) return 2;
         const char* at = strrchr(symbol, '@');
         if (at && at > symbol && at[1] >= '0' && at[1] <= '9') {
@@ -3431,6 +3573,17 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "RtlZeroMemory")) P(0x1);
         if (sym_eq(symbol, "RtlFillMemory")) P(0x1);
         if (sym_eq(symbol, "lstrlenA") || sym_eq(symbol, "lstrlenW")) P(0x1);
+        if (sym_eq(symbol, "lstrcpyA") || sym_eq(symbol, "lstrcpyW") ||
+            sym_eq(symbol, "lstrcatA") || sym_eq(symbol, "lstrcatW") ||
+            sym_eq(symbol, "lstrcpynA") || sym_eq(symbol, "lstrcpynW") ||
+            sym_eq(symbol, "GetLongPathNameA") || sym_eq(symbol, "GetLongPathNameW") ||
+            sym_eq(symbol, "GetShortPathNameA") || sym_eq(symbol, "GetShortPathNameW")) P(0x3);
+        if (sym_eq(symbol, "GetPrivateProfileStringA") ||
+            sym_eq(symbol, "GetPrivateProfileStringW")) P(0x2F);
+        if (sym_eq(symbol, "WritePrivateProfileStringA") ||
+            sym_eq(symbol, "WritePrivateProfileStringW")) P(0xF);
+        if (sym_eq(symbol, "GetPrivateProfileIntA") ||
+            sym_eq(symbol, "GetPrivateProfileIntW")) P(0xB);
         if (sym_eq(symbol, "WaitForMultipleObjects")) P(0x1);
     }
     if (mod_eq(module, "user32")) {
@@ -5262,38 +5415,577 @@ static bool x86_ansi_string_end(x86_context* ctx, u32 start, u64* end) {
     return false;
 }
 
+static bool x86_wide_string_end(x86_context* ctx, u32 start, u64* end) {
+    constexpr u64 arena_end = 1ull << 32;
+    *end = start;
+    if (!ctx->mem.base || !start) return false;
+    for (; *end + 2 <= arena_end; *end += 2) {
+        const u32 addr0 = (u32)*end;
+        const u32 addr1 = (u32)(*end + 1);
+        if (!x86_page_mapped(ctx, addr0 >> X86_PAGE_SHIFT) ||
+            !x86_page_mapped(ctx, addr1 >> X86_PAGE_SHIFT)) {
+            return false;
+        }
+        const u16 ch = (u16)ctx->mem.base[addr0] | ((u16)ctx->mem.base[addr1] << 8);
+        if (ch == 0) return true;
+    }
+    return false;
+}
+
+static bool x86_range_mapped(x86_context* ctx, u64 start, u64 count, u64* bad_addr = nullptr) {
+    if (count == 0) return true;
+    constexpr u64 arena_end = 1ull << 32;
+    if (!ctx->mem.base || !start || start + count > arena_end) {
+        if (bad_addr) *bad_addr = start ? arena_end : 0;
+        return false;
+    }
+    for (u64 page = start; page < start + count; page = (page | (X86_PAGE_SIZE - 1)) + 1) {
+        if (!x86_page_mapped(ctx, (u32)page >> X86_PAGE_SHIFT)) {
+            if (bad_addr) *bad_addr = page;
+            return false;
+        }
+    }
+    return true;
+}
+
+static void x86_note_code_range(x86_context* ctx, u64 start, u64 count) {
+    if (count == 0) return;
+    for (u64 page = start; page < start + count; page = (page | (X86_PAGE_SIZE - 1)) + 1)
+        x86_note_code_write(ctx, (u32)page);
+}
+
+// Keep PE32 string, path, and memory routines inside validated guest memory so
+// invalid/unmapped guest pointers never host-fault inside native strlen/memcpy
+// and pointer-returning functions always return 32-bit guest VAs rather than
+// truncated 64-bit host pointers (Half-Life hl.exe / GoldSrc host_fault).
 static bool x86_guest_string_copy(x86_context* ctx, const char* module, const char* symbol,
                                  const uint32_t* args, uint32_t* out) {
     if (!symbol) return false;
-    const bool append = sym_eq(symbol, "strcat");
-    const bool win32_copy = sym_eq(symbol, "lstrcpyA") && x86_kernel_module(module);
-    const bool crt_copy = (append || sym_eq(symbol, "strcpy")) && x86_ansi_crt(module);
-    if (!win32_copy && !crt_copy) return false;
+    constexpr u64 arena_end = 1ull << 32;
+
+    if (x86_kernel_module(module)) {
+        if (sym_eq(symbol, "lstrlenA")) {
+            u64 end = 0;
+            *out = (args[0] && x86_ansi_string_end(ctx, args[0], &end)) ? (u32)(end - args[0]) : 0;
+            return true;
+        }
+        if (sym_eq(symbol, "lstrlenW")) {
+            u64 end = 0;
+            *out = (args[0] && x86_wide_string_end(ctx, args[0], &end)) ? (u32)((end - args[0]) / 2) : 0;
+            return true;
+        }
+        if (sym_eq(symbol, "lstrcpyA") || sym_eq(symbol, "lstrcatA")) {
+            const bool append = sym_eq(symbol, "lstrcatA");
+            u64 dest = args[0];
+            if (append && !x86_ansi_string_end(ctx, args[0], &dest)) { *out = 0; return true; }
+            u64 source_end = 0;
+            if (!x86_ansi_string_end(ctx, args[1], &source_end)) { *out = 0; return true; }
+            const u64 count = source_end - args[1] + 1;
+            if (!x86_range_mapped(ctx, dest, count)) { *out = 0; return true; }
+            memmove(ctx->mem.base + dest, ctx->mem.base + args[1], (size_t)count);
+            x86_note_code_range(ctx, dest, count);
+            *out = args[0];
+            return true;
+        }
+        if (sym_eq(symbol, "lstrcpyW") || sym_eq(symbol, "lstrcatW")) {
+            const bool append = sym_eq(symbol, "lstrcatW");
+            u64 dest = args[0];
+            if (append && !x86_wide_string_end(ctx, args[0], &dest)) { *out = 0; return true; }
+            u64 source_end = 0;
+            if (!x86_wide_string_end(ctx, args[1], &source_end)) { *out = 0; return true; }
+            const u64 count = source_end - args[1] + 2;
+            if (!x86_range_mapped(ctx, dest, count)) { *out = 0; return true; }
+            memmove(ctx->mem.base + dest, ctx->mem.base + args[1], (size_t)count);
+            x86_note_code_range(ctx, dest, count);
+            *out = args[0];
+            return true;
+        }
+        if (sym_eq(symbol, "lstrcpynA")) {
+            const u32 dst = args[0], src = args[1];
+            const int cch = (int)args[2];
+            if (!dst || !src) { *out = 0; return true; }
+            if (cch <= 0) { *out = dst; return true; }
+            const u64 max_copy = (u64)(cch - 1);
+            u64 copy_len = 0;
+            for (; copy_len < max_copy; ++copy_len) {
+                const u64 at = (u64)src + copy_len;
+                if (at >= arena_end || !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT)) {
+                    *out = 0; return true;
+                }
+                if (ctx->mem.base[at] == 0) break;
+            }
+            if (!x86_range_mapped(ctx, dst, copy_len + 1)) { *out = 0; return true; }
+            if (copy_len) memmove(ctx->mem.base + dst, ctx->mem.base + src, (size_t)copy_len);
+            ctx->mem.base[(u64)dst + copy_len] = 0;
+            x86_note_code_range(ctx, dst, copy_len + 1);
+            *out = dst;
+            return true;
+        }
+        if (sym_eq(symbol, "lstrcpynW")) {
+            const u32 dst = args[0], src = args[1];
+            const int cch = (int)args[2];
+            if (!dst || !src) { *out = 0; return true; }
+            if (cch <= 0) { *out = dst; return true; }
+            const u64 max_chars = (u64)(cch - 1);
+            u64 copy_chars = 0;
+            for (; copy_chars < max_chars; ++copy_chars) {
+                const u64 at = (u64)src + copy_chars * 2;
+                if (at + 2 > arena_end ||
+                    !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT) ||
+                    !x86_page_mapped(ctx, (u32)(at + 1) >> X86_PAGE_SHIFT)) {
+                    *out = 0; return true;
+                }
+                if (ctx->mem.base[at] == 0 && ctx->mem.base[at + 1] == 0) break;
+            }
+            const u64 bytes = copy_chars * 2;
+            if (!x86_range_mapped(ctx, dst, bytes + 2)) { *out = 0; return true; }
+            if (bytes) memmove(ctx->mem.base + dst, ctx->mem.base + src, (size_t)bytes);
+            ctx->mem.base[(u64)dst + bytes] = 0;
+            ctx->mem.base[(u64)dst + bytes + 1] = 0;
+            x86_note_code_range(ctx, dst, bytes + 2);
+            *out = dst;
+            return true;
+        }
+        if (sym_eq(symbol, "GetLongPathNameA") || sym_eq(symbol, "GetShortPathNameA")) {
+            u64 src_end = 0;
+            if (!args[0] || !x86_ansi_string_end(ctx, args[0], &src_end)) {
+                ctx->last_error = 87;
+                *out = 0;
+                return true;
+            }
+            const u32 n = (u32)(src_end - args[0]);
+            if (!args[1] || args[2] <= n) {
+                *out = n + 1;
+                return true;
+            }
+            if (!x86_range_mapped(ctx, args[1], (u64)n + 1)) {
+                ctx->last_error = 87;
+                *out = 0;
+                return true;
+            }
+            memmove(ctx->mem.base + args[1], ctx->mem.base + args[0], (size_t)n + 1);
+            x86_note_code_range(ctx, args[1], (u64)n + 1);
+            *out = n;
+            return true;
+        }
+        if (sym_eq(symbol, "GetLongPathNameW") || sym_eq(symbol, "GetShortPathNameW")) {
+            u64 src_end = 0;
+            if (!args[0] || !x86_wide_string_end(ctx, args[0], &src_end)) {
+                ctx->last_error = 87;
+                *out = 0;
+                return true;
+            }
+            const u32 n = (u32)((src_end - args[0]) / 2);
+            if (!args[1] || args[2] <= n) {
+                *out = n + 1;
+                return true;
+            }
+            const u64 bytes = ((u64)n + 1) * 2;
+            if (!x86_range_mapped(ctx, args[1], bytes)) {
+                ctx->last_error = 87;
+                *out = 0;
+                return true;
+            }
+            memmove(ctx->mem.base + args[1], ctx->mem.base + args[0], (size_t)bytes);
+            x86_note_code_range(ctx, args[1], bytes);
+            *out = n;
+            return true;
+        }
+        if (sym_eq(symbol, "IsBadReadPtr") || sym_eq(symbol, "IsBadWritePtr")) {
+            if (args[1] == 0) { *out = 0; return true; }
+            *out = x86_range_mapped(ctx, args[0], args[1]) ? 0u : 1u;
+            return true;
+        }
+        if (sym_eq(symbol, "IsBadCodePtr")) {
+            *out = (args[0] && x86_range_mapped(ctx, args[0], 1)) ? 0u : 1u;
+            return true;
+        }
+        if (sym_eq(symbol, "IsBadStringPtrA")) {
+            const u32 s = args[0], maxc = args[1];
+            if (maxc == 0) { *out = 0; return true; }
+            if (!ctx->mem.base || !s) { *out = 1; return true; }
+            for (u64 i = 0; i < maxc; ++i) {
+                const u64 at = (u64)s + i;
+                if (at >= arena_end || !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT)) {
+                    *out = 1; return true;
+                }
+                if (ctx->mem.base[at] == 0) break;
+            }
+            *out = 0;
+            return true;
+        }
+        if (sym_eq(symbol, "IsBadStringPtrW")) {
+            const u32 s = args[0], maxc = args[1];
+            if (maxc == 0) { *out = 0; return true; }
+            if (!ctx->mem.base || !s) { *out = 1; return true; }
+            for (u64 i = 0; i < maxc; ++i) {
+                const u64 at = (u64)s + i * 2;
+                if (at + 2 > arena_end ||
+                    !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT) ||
+                    !x86_page_mapped(ctx, (u32)(at + 1) >> X86_PAGE_SHIFT)) {
+                    *out = 1; return true;
+                }
+                if (ctx->mem.base[at] == 0 && ctx->mem.base[at + 1] == 0) break;
+            }
+            *out = 0;
+            return true;
+        }
+        if (sym_eq(symbol, "lstrcmpA") || sym_eq(symbol, "lstrcmpiA")) {
+            const bool ci = sym_eq(symbol, "lstrcmpiA");
+            u64 e0 = 0, e1 = 0;
+            if (!x86_ansi_string_end(ctx, args[0], &e0) || !x86_ansi_string_end(ctx, args[1], &e1)) {
+                *out = 0; return true;
+            }
+            const u8* p0 = ctx->mem.base + args[0];
+            const u8* p1 = ctx->mem.base + args[1];
+            auto fold = [&](u8 c) -> u8 { return (ci && c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; };
+            for (size_t i = 0;; ++i) {
+                const u8 c0 = fold(p0[i]), c1 = fold(p1[i]);
+                if (c0 != c1) { *out = (u32)(c0 < c1 ? -1 : 1); return true; }
+                if (c0 == 0) { *out = 0; return true; }
+            }
+        }
+        if (sym_eq(symbol, "lstrcmpW") || sym_eq(symbol, "lstrcmpiW")) {
+            const bool ci = sym_eq(symbol, "lstrcmpiW");
+            u64 e0 = 0, e1 = 0;
+            if (!x86_wide_string_end(ctx, args[0], &e0) || !x86_wide_string_end(ctx, args[1], &e1)) {
+                *out = 0; return true;
+            }
+            auto fold = [&](u16 c) -> u16 { return (ci && c >= 'A' && c <= 'Z') ? (u16)(c + 32) : c; };
+            for (u64 i = 0;; ++i) {
+                const u64 a0 = (u64)args[0] + i * 2, a1 = (u64)args[1] + i * 2;
+                const u16 c0 = fold((u16)ctx->mem.base[a0] | ((u16)ctx->mem.base[a0 + 1] << 8));
+                const u16 c1 = fold((u16)ctx->mem.base[a1] | ((u16)ctx->mem.base[a1 + 1] << 8));
+                if (c0 != c1) { *out = (u32)(c0 < c1 ? -1 : 1); return true; }
+                if (c0 == 0) { *out = 0; return true; }
+            }
+        }
+        return false;
+    }
+
+    const bool is_crt = x86_ansi_crt(module) || (module && strncasecmp(module, "vcruntime", 9) == 0);
+    if (!is_crt) return false;
 
     const auto fail = [&](u32 operation, u64 address) {
         *out = 0;
-        if (!win32_copy) {
-            const u32 params[] = {operation, (u32)address};
-            x86_raise_guest_or_halt(ctx, 0xC0000005u, 0, 2, params, symbol);
-        }
+        const u32 params[] = {operation, (u32)address};
+        x86_raise_guest_or_halt(ctx, 0xC0000005u, 0, 2, params, symbol);
         return true;
     };
 
-    u64 dest = args[0];
-    if (append && !x86_ansi_string_end(ctx, args[0], &dest)) return fail(0, dest);
-    u64 source_end;
-    if (!x86_ansi_string_end(ctx, args[1], &source_end)) return fail(0, source_end);
-    const u64 count = source_end - args[1] + 1;
-    constexpr u64 arena_end = 1ull << 32;
-    if (!dest || dest + count > arena_end) return fail(1, dest ? arena_end : 0);
-    for (u64 page = dest; page < dest + count; page = (page | (X86_PAGE_SIZE - 1)) + 1) {
-        if (!x86_page_mapped(ctx, (u32)page >> X86_PAGE_SHIFT)) return fail(1, page);
+    if (sym_eq(symbol, "strcpy") || sym_eq(symbol, "strcat")) {
+        const bool append = sym_eq(symbol, "strcat");
+        u64 dest = args[0];
+        if (append && !x86_ansi_string_end(ctx, args[0], &dest)) return fail(0, dest);
+        u64 source_end = 0;
+        if (!x86_ansi_string_end(ctx, args[1], &source_end)) return fail(0, source_end);
+        const u64 count = source_end - args[1] + 1;
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, dest, count, &bad)) return fail(1, bad);
+        memmove(ctx->mem.base + dest, ctx->mem.base + args[1], (size_t)count);
+        x86_note_code_range(ctx, dest, count);
+        *out = args[0];
+        return true;
     }
-    memmove(ctx->mem.base + dest, ctx->mem.base + args[1], (size_t)count);
-    for (u64 page = dest; page < dest + count; page = (page | (X86_PAGE_SIZE - 1)) + 1)
-        x86_note_code_write(ctx, (u32)page);
-    *out = args[0];
-    return true;
+
+    // Preserve x86_legacy_extra errno semantics for msvcr100/msvcr120 symbols.
+    if (trt_legacy_slots(module, symbol) >= 0) return false;
+
+    if (sym_eq(symbol, "strlen")) {
+        u64 end = 0;
+        if (!x86_ansi_string_end(ctx, args[0], &end)) return fail(0, end);
+        *out = (u32)(end - args[0]);
+        return true;
+    }
+    if (sym_eq(symbol, "wcslen")) {
+        u64 end = 0;
+        if (!x86_wide_string_end(ctx, args[0], &end)) return fail(0, end);
+        *out = (u32)((end - args[0]) / 2);
+        return true;
+    }
+    if (sym_eq(symbol, "strncpy")) {
+        const u32 dst = args[0], src = args[1], n = args[2];
+        if (n == 0) { *out = dst; return true; }
+        u64 copy_len = 0;
+        for (; copy_len < n; ++copy_len) {
+            const u64 at = (u64)src + copy_len;
+            if (!ctx->mem.base || !src || at >= arena_end ||
+                !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT)) {
+                return fail(0, src ? at : 0);
+            }
+            if (ctx->mem.base[at] == 0) break;
+        }
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, dst, n, &bad)) return fail(1, bad);
+        if (copy_len) memmove(ctx->mem.base + dst, ctx->mem.base + src, (size_t)copy_len);
+        if (copy_len < n) memset(ctx->mem.base + dst + copy_len, 0, (size_t)(n - copy_len));
+        x86_note_code_range(ctx, dst, n);
+        *out = dst;
+        return true;
+    }
+    if (sym_eq(symbol, "strncat")) {
+        const u32 dst = args[0], src = args[1], n = args[2];
+        u64 dest_end = 0;
+        if (!x86_ansi_string_end(ctx, dst, &dest_end)) return fail(0, dest_end);
+        u64 copy_len = 0;
+        for (; copy_len < n; ++copy_len) {
+            const u64 at = (u64)src + copy_len;
+            if (!ctx->mem.base || !src || at >= arena_end ||
+                !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT)) {
+                return fail(0, src ? at : 0);
+            }
+            if (ctx->mem.base[at] == 0) break;
+        }
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, dest_end, copy_len + 1, &bad)) return fail(1, bad);
+        if (copy_len) memmove(ctx->mem.base + dest_end, ctx->mem.base + src, (size_t)copy_len);
+        ctx->mem.base[dest_end + copy_len] = 0;
+        x86_note_code_range(ctx, dest_end, copy_len + 1);
+        *out = dst;
+        return true;
+    }
+    if (sym_eq(symbol, "strchr") || sym_eq(symbol, "strrchr")) {
+        u64 end = 0;
+        if (!x86_ansi_string_end(ctx, args[0], &end)) return fail(0, end);
+        const u8 needle = (u8)args[1];
+        const u8* base = ctx->mem.base + args[0];
+        const size_t len = (size_t)(end - args[0]) + 1;
+        if (sym_eq(symbol, "strchr")) {
+            const auto* hit = static_cast<const u8*>(memchr(base, needle, len));
+            *out = hit ? args[0] + (u32)(hit - base) : 0;
+        } else {
+            u32 found = 0;
+            for (size_t i = 0; i < len; ++i)
+                if (base[i] == needle) found = args[0] + (u32)i;
+            *out = found;
+        }
+        return true;
+    }
+    if (sym_eq(symbol, "strstr")) {
+        u64 hend = 0, nend = 0;
+        if (!x86_ansi_string_end(ctx, args[0], &hend)) return fail(0, hend);
+        if (!x86_ansi_string_end(ctx, args[1], &nend)) return fail(0, nend);
+        const char* hay = reinterpret_cast<const char*>(ctx->mem.base + args[0]);
+        const char* ndl = reinterpret_cast<const char*>(ctx->mem.base + args[1]);
+        const char* hit = strstr(hay, ndl);
+        *out = hit ? args[0] + (u32)(hit - hay) : 0;
+        return true;
+    }
+    if (sym_eq(symbol, "strpbrk")) {
+        u64 send = 0, aend = 0;
+        if (!x86_ansi_string_end(ctx, args[0], &send)) return fail(0, send);
+        if (!x86_ansi_string_end(ctx, args[1], &aend)) return fail(0, aend);
+        const char* s = reinterpret_cast<const char*>(ctx->mem.base + args[0]);
+        const char* accept = reinterpret_cast<const char*>(ctx->mem.base + args[1]);
+        const char* hit = strpbrk(s, accept);
+        *out = hit ? args[0] + (u32)(hit - s) : 0;
+        return true;
+    }
+    if (sym_eq(symbol, "_strdup") || sym_eq(symbol, "strdup")) {
+        if (!args[0]) { *out = 0; return true; }
+        u64 end = 0;
+        if (!x86_ansi_string_end(ctx, args[0], &end)) return fail(0, end);
+        const u64 count = end - args[0] + 1;
+        if (count > UINT32_MAX) { *out = 0; return true; }
+        const u32 va = x86_guest_alloc(ctx, (u32)count, 1);
+        if (va) memcpy(ctx->mem.base + va, ctx->mem.base + args[0], (size_t)count);
+        *out = va;
+        return true;
+    }
+    if (sym_eq(symbol, "memcpy") || sym_eq(symbol, "memmove")) {
+        const u32 dst = args[0], src = args[1], n = args[2];
+        if (n == 0) { *out = dst; return true; }
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, src, n, &bad)) return fail(0, bad);
+        if (!x86_range_mapped(ctx, dst, n, &bad)) return fail(1, bad);
+        memmove(ctx->mem.base + dst, ctx->mem.base + src, n);
+        x86_note_code_range(ctx, dst, n);
+        *out = dst;
+        return true;
+    }
+    if (sym_eq(symbol, "memset")) {
+        const u32 dst = args[0], c = args[1], n = args[2];
+        if (n == 0) { *out = dst; return true; }
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, dst, n, &bad)) return fail(1, bad);
+        memset(ctx->mem.base + dst, (int)(c & 0xFFu), n);
+        x86_note_code_range(ctx, dst, n);
+        *out = dst;
+        return true;
+    }
+    if (sym_eq(symbol, "memchr")) {
+        const u32 s = args[0], c = args[1] & 0xFFu, n = args[2];
+        if (n == 0) { *out = 0; return true; }
+        if (!ctx->mem.base || !s) return fail(0, 0);
+        u64 at = s, rem = n;
+        while (rem > 0) {
+            if (at >= arena_end) return fail(0, arena_end);
+            const u32 addr = (u32)at;
+            if (!x86_page_mapped(ctx, addr >> X86_PAGE_SHIFT)) return fail(0, at);
+            const size_t chunk = (size_t)std::min<u64>(rem, X86_PAGE_SIZE - (addr & (X86_PAGE_SIZE - 1)));
+            const u8* page = ctx->mem.base + addr;
+            const auto* hit = static_cast<const u8*>(memchr(page, (int)c, chunk));
+            if (hit) {
+                *out = addr + (u32)(hit - page);
+                return true;
+            }
+            at += chunk;
+            rem -= chunk;
+        }
+        *out = 0;
+        return true;
+    }
+    if (sym_eq(symbol, "memcmp")) {
+        const u32 a = args[0], b = args[1], n = args[2];
+        if (n == 0) { *out = 0; return true; }
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, a, n, &bad)) return fail(0, bad);
+        if (!x86_range_mapped(ctx, b, n, &bad)) return fail(0, bad);
+        *out = (u32)memcmp(ctx->mem.base + a, ctx->mem.base + b, n);
+        return true;
+    }
+    if (sym_eq(symbol, "wcscpy") || sym_eq(symbol, "wcscat")) {
+        const bool append = sym_eq(symbol, "wcscat");
+        u64 dest = args[0];
+        if (append && !x86_wide_string_end(ctx, args[0], &dest)) return fail(0, dest);
+        u64 src_end = 0;
+        if (!x86_wide_string_end(ctx, args[1], &src_end)) return fail(0, src_end);
+        const u64 count = src_end - args[1] + 2;
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, dest, count, &bad)) return fail(1, bad);
+        memmove(ctx->mem.base + dest, ctx->mem.base + args[1], (size_t)count);
+        x86_note_code_range(ctx, dest, count);
+        *out = args[0];
+        return true;
+    }
+    if (sym_eq(symbol, "wcsncpy")) {
+        const u32 dst = args[0], src = args[1], n = args[2];
+        if (n == 0) { *out = dst; return true; }
+        const u64 total_bytes = (u64)n * 2;
+        u64 copy_chars = 0;
+        for (; copy_chars < n; ++copy_chars) {
+            const u64 at = (u64)src + copy_chars * 2;
+            if (!ctx->mem.base || !src || at + 2 > arena_end ||
+                !x86_page_mapped(ctx, (u32)at >> X86_PAGE_SHIFT) ||
+                !x86_page_mapped(ctx, (u32)(at + 1) >> X86_PAGE_SHIFT)) {
+                return fail(0, src ? at : 0);
+            }
+            if (ctx->mem.base[at] == 0 && ctx->mem.base[at + 1] == 0) break;
+        }
+        u64 bad = 0;
+        if (!x86_range_mapped(ctx, dst, total_bytes, &bad)) return fail(1, bad);
+        const u64 copy_bytes = copy_chars * 2;
+        if (copy_bytes) memmove(ctx->mem.base + dst, ctx->mem.base + src, (size_t)copy_bytes);
+        if (copy_bytes < total_bytes)
+            memset(ctx->mem.base + dst + copy_bytes, 0, (size_t)(total_bytes - copy_bytes));
+        x86_note_code_range(ctx, dst, total_bytes);
+        *out = dst;
+        return true;
+    }
+    if (sym_eq(symbol, "wcschr") || sym_eq(symbol, "wcsrchr")) {
+        u64 end = 0;
+        if (!x86_wide_string_end(ctx, args[0], &end)) return fail(0, end);
+        const u16 needle = (u16)(args[1] & 0xFFFFu);
+        const u64 count = (end - args[0]) / 2 + 1;
+        u32 found = 0;
+        for (u64 i = 0; i < count; ++i) {
+            const u64 at = (u64)args[0] + i * 2;
+            const u16 ch = (u16)ctx->mem.base[at] | ((u16)ctx->mem.base[at + 1] << 8);
+            if (ch == needle) {
+                found = (u32)at;
+                if (sym_eq(symbol, "wcschr")) break;
+            }
+        }
+        *out = found;
+        return true;
+    }
+    if (sym_eq(symbol, "wcsstr")) {
+        u64 hend = 0, nend = 0;
+        if (!x86_wide_string_end(ctx, args[0], &hend)) return fail(0, hend);
+        if (!x86_wide_string_end(ctx, args[1], &nend)) return fail(0, nend);
+        const u64 hlen = (hend - args[0]) / 2;
+        const u64 nlen = (nend - args[1]) / 2;
+        if (nlen == 0) { *out = args[0]; return true; }
+        if (nlen > hlen) { *out = 0; return true; }
+        for (u64 i = 0; i + nlen <= hlen; ++i) {
+            if (memcmp(ctx->mem.base + args[0] + i * 2, ctx->mem.base + args[1], (size_t)(nlen * 2)) == 0) {
+                *out = args[0] + (u32)(i * 2);
+                return true;
+            }
+        }
+        *out = 0;
+        return true;
+    }
+    if (sym_eq(symbol, "strcmp") || sym_eq(symbol, "_stricmp") || sym_eq(symbol, "stricmp")) {
+        const bool ci = !sym_eq(symbol, "strcmp");
+        u64 e0 = 0, e1 = 0;
+        if (!x86_ansi_string_end(ctx, args[0], &e0)) return fail(0, e0);
+        if (!x86_ansi_string_end(ctx, args[1], &e1)) return fail(0, e1);
+        const u8* p0 = ctx->mem.base + args[0];
+        const u8* p1 = ctx->mem.base + args[1];
+        auto fold = [&](u8 c) -> u8 { return (ci && c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; };
+        for (size_t i = 0;; ++i) {
+            const u8 c0 = fold(p0[i]), c1 = fold(p1[i]);
+            if (c0 != c1) { *out = (u32)((int)c0 - (int)c1); return true; }
+            if (c0 == 0) { *out = 0; return true; }
+        }
+    }
+    if (sym_eq(symbol, "strncmp") || sym_eq(symbol, "_strnicmp") || sym_eq(symbol, "strnicmp")) {
+        const bool ci = !sym_eq(symbol, "strncmp");
+        const u32 s0 = args[0], s1 = args[1], n = args[2];
+        if (n == 0) { *out = 0; return true; }
+        auto fold = [&](u8 c) -> u8 { return (ci && c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; };
+        for (u64 i = 0; i < n; ++i) {
+            const u64 a0 = (u64)s0 + i, a1 = (u64)s1 + i;
+            if (!ctx->mem.base || !s0 || a0 >= arena_end || !x86_page_mapped(ctx, (u32)a0 >> X86_PAGE_SHIFT))
+                return fail(0, s0 ? a0 : 0);
+            if (!s1 || a1 >= arena_end || !x86_page_mapped(ctx, (u32)a1 >> X86_PAGE_SHIFT))
+                return fail(0, s1 ? a1 : 0);
+            const u8 c0 = fold(ctx->mem.base[a0]), c1 = fold(ctx->mem.base[a1]);
+            if (c0 != c1) { *out = (u32)((int)c0 - (int)c1); return true; }
+            if (c0 == 0) { *out = 0; return true; }
+        }
+        *out = 0;
+        return true;
+    }
+    if (sym_eq(symbol, "wcscmp") || sym_eq(symbol, "_wcsicmp") || sym_eq(symbol, "wcsicmp")) {
+        const bool ci = !sym_eq(symbol, "wcscmp");
+        u64 e0 = 0, e1 = 0;
+        if (!x86_wide_string_end(ctx, args[0], &e0)) return fail(0, e0);
+        if (!x86_wide_string_end(ctx, args[1], &e1)) return fail(0, e1);
+        auto fold = [&](u16 c) -> u16 { return (ci && c >= 'A' && c <= 'Z') ? (u16)(c + 32) : c; };
+        for (u64 i = 0;; ++i) {
+            const u64 a0 = (u64)args[0] + i * 2, a1 = (u64)args[1] + i * 2;
+            const u16 c0 = fold((u16)ctx->mem.base[a0] | ((u16)ctx->mem.base[a0 + 1] << 8));
+            const u16 c1 = fold((u16)ctx->mem.base[a1] | ((u16)ctx->mem.base[a1 + 1] << 8));
+            if (c0 != c1) { *out = (u32)((int)c0 - (int)c1); return true; }
+            if (c0 == 0) { *out = 0; return true; }
+        }
+    }
+    if (sym_eq(symbol, "wcsncmp") || sym_eq(symbol, "_wcsnicmp") || sym_eq(symbol, "wcsnicmp")) {
+        const bool ci = !sym_eq(symbol, "wcsncmp");
+        const u32 s0 = args[0], s1 = args[1], n = args[2];
+        if (n == 0) { *out = 0; return true; }
+        auto fold = [&](u16 c) -> u16 { return (ci && c >= 'A' && c <= 'Z') ? (u16)(c + 32) : c; };
+        for (u64 i = 0; i < n; ++i) {
+            const u64 a0 = (u64)s0 + i * 2, a1 = (u64)s1 + i * 2;
+            if (!ctx->mem.base || !s0 || a0 + 2 > arena_end ||
+                !x86_page_mapped(ctx, (u32)a0 >> X86_PAGE_SHIFT) ||
+                !x86_page_mapped(ctx, (u32)(a0 + 1) >> X86_PAGE_SHIFT))
+                return fail(0, s0 ? a0 : 0);
+            if (!s1 || a1 + 2 > arena_end ||
+                !x86_page_mapped(ctx, (u32)a1 >> X86_PAGE_SHIFT) ||
+                !x86_page_mapped(ctx, (u32)(a1 + 1) >> X86_PAGE_SHIFT))
+                return fail(0, s1 ? a1 : 0);
+            const u16 c0 = fold((u16)ctx->mem.base[a0] | ((u16)ctx->mem.base[a0 + 1] << 8));
+            const u16 c1 = fold((u16)ctx->mem.base[a1] | ((u16)ctx->mem.base[a1 + 1] << 8));
+            if (c0 != c1) { *out = (u32)((int)c0 - (int)c1); return true; }
+            if (c0 == 0) { *out = 0; return true; }
+        }
+        *out = 0;
+        return true;
+    }
+    return false;
 }
 
 #include "x86_vc10_exception.inc"
