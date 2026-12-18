@@ -40,6 +40,7 @@
 #include "thunk.h"
 
 #include <atomic>
+#include <mutex>
 
 extern "C" void trt_crt_forget_all(void);  // .251 FIX: bridge_msvcrt.cpp
 extern "C" void trt_va_forget_all(void);  // .252 FIX: bridge_kernel32.cpp
@@ -64,6 +65,45 @@ std::atomic<u64> g_va_refusals{0};
 std::atomic<bool> g_soft80{false};
 std::atomic<bool> g_soft90{false};
 std::atomic<u64> g_dynamic_budget{0};
+
+using pressure_cb_t = u64 (*)(int level_pct, u64 committed, u64 budget);
+constexpr size_t k_max_pressure_cbs = 8;
+std::mutex g_pressure_mu;
+pressure_cb_t g_pressure_cbs[k_max_pressure_cbs] = {};
+std::atomic<u64> g_pressure_triggers{0};
+std::atomic<u64> g_pressure_reclaimed{0};
+thread_local bool tl_in_pressure_cb = false;
+
+u64 run_pressure_callbacks(int level_pct, u64 committed, u64 budget) {
+  if (tl_in_pressure_cb) return 0;
+  pressure_cb_t local[k_max_pressure_cbs] = {};
+  size_t count = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_pressure_mu);
+    for (size_t i = 0; i < k_max_pressure_cbs; ++i) {
+      if (g_pressure_cbs[i]) local[count++] = g_pressure_cbs[i];
+    }
+  }
+  if (count == 0) return 0;
+  struct guard_t {
+    guard_t() { tl_in_pressure_cb = true; }
+    ~guard_t() { tl_in_pressure_cb = false; }
+  } guard;
+  g_pressure_triggers.fetch_add(1);
+  u64 reclaimed = 0;
+  for (size_t i = 0; i < count; ++i) {
+    reclaimed += local[i](level_pct, committed, budget);
+  }
+  if (reclaimed > 0) {
+    g_pressure_reclaimed.fetch_add(reclaimed);
+    char line[192];
+    snprintf(line, sizeof(line),
+             "[trt] mem: pressure (%d%%) reclaimed %llu KB via eviction callbacks",
+             level_pct, (unsigned long long)(reclaimed / 1024ULL));
+    trt_core_log(line);
+  }
+  return reclaimed;
+}
 
 u64 budget_bytes_once() {
   // read once per process (function-local static: thread-safe init) — the
@@ -155,8 +195,16 @@ int charge_common(const char* what, u64 bytes) {
   const u64 budget = get_active_budget_bytes();
   u64 before = g_committed.load();
   u64 after;
+  bool tried_reclaim = false;
   do {
     if (before > budget || bytes > budget - before) {
+      if (!tried_reclaim) {
+        tried_reclaim = true;
+        if (run_pressure_callbacks(100, before, budget) > 0) {
+          before = g_committed.load();
+          continue;
+        }
+      }
       log_refusal(what, bytes);
       trt_SetLastError(1455);  // ERROR_COMMITMENT_LIMIT
       return -1;
@@ -167,8 +215,10 @@ int charge_common(const char* what, u64 bytes) {
   while (after > p && !g_peak.compare_exchange_weak(p, after)) {}
   if (after >= (budget / 10) * 9 && !g_soft90.exchange(true)) {
     log_soft_level(after, "90%");
+    run_pressure_callbacks(90, after, budget);
   } else if (after >= (budget / 10) * 8 && !g_soft80.exchange(true)) {
     log_soft_level(after, "80%");
+    run_pressure_callbacks(80, after, budget);
   }
   return 0;
 }
@@ -308,6 +358,40 @@ u64 trt_mem_budget_va_bytes(void) { return budget_va_bytes_once(); }
 u64 trt_mem_budget_reserved(void) { return g_va_reserved.load(); }
 u64 trt_mem_budget_va_peak(void) { return g_va_peak.load(); }
 u64 trt_mem_budget_va_refusals(void) { return g_va_refusals.load(); }
+
+int trt_mem_budget_register_pressure_cb(u64 (*cb)(int level_pct, u64 committed,
+                                                  u64 budget)) {
+  if (!cb) return -1;
+  std::lock_guard<std::mutex> lk(g_pressure_mu);
+  for (size_t i = 0; i < k_max_pressure_cbs; ++i) {
+    if (g_pressure_cbs[i] == cb) return 0;  // already registered
+  }
+  for (size_t i = 0; i < k_max_pressure_cbs; ++i) {
+    if (!g_pressure_cbs[i]) {
+      g_pressure_cbs[i] = cb;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+void trt_mem_budget_unregister_pressure_cb(u64 (*cb)(int level_pct,
+                                                     u64 committed,
+                                                     u64 budget)) {
+  if (!cb) return;
+  std::lock_guard<std::mutex> lk(g_pressure_mu);
+  for (size_t i = 0; i < k_max_pressure_cbs; ++i) {
+    if (g_pressure_cbs[i] == cb) g_pressure_cbs[i] = nullptr;
+  }
+}
+
+u64 trt_mem_budget_pressure_triggers(void) {
+  return g_pressure_triggers.load();
+}
+
+u64 trt_mem_budget_pressure_reclaimed(void) {
+  return g_pressure_reclaimed.load();
+}
 
 // Force-kill recovery only: zero both ledgers after the host terminated a
 // hung guest thread. The orphaned host memory (VA regions, heap slabs,

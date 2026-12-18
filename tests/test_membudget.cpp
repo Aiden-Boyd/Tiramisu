@@ -47,6 +47,13 @@ int trt_mem_budget_charge_file_view(u64 bytes);
 void trt_mem_budget_discharge_file_view(u64 bytes);
 u64 trt_mem_budget_file_mapped(void);
 void trt_mem_budget_report(char* line, unsigned cap);
+int trt_mem_budget_register_pressure_cb(u64 (*cb)(int level_pct, u64 committed,
+                                                  u64 budget));
+void trt_mem_budget_unregister_pressure_cb(u64 (*cb)(int level_pct,
+                                                     u64 committed,
+                                                     u64 budget));
+u64 trt_mem_budget_pressure_triggers(void);
+u64 trt_mem_budget_pressure_reclaimed(void);
 
 // kernel32 surfaces under test
 void* TRT_STDCALL trt_VirtualAlloc(void* addr, u64 bytes, u32 type, u32 prot);
@@ -486,6 +493,96 @@ int main(int argc, char** argv) {
   }
   trt_va_enable_deferred_data(0);
   trt_set_vmem_hooks(nullptr, nullptr, nullptr);
+
+  // --- pressure eviction callbacks (80% / 90% / 100% hard-refusal retry) ---
+  {
+    static int g_cb_last_level = 0;
+    static int g_cb_calls = 0;
+    static u64 g_cb_hold_bytes = 0;
+    static bool g_cb_free_on_100 = false;
+    static bool g_cb_try_reenter = false;
+    auto test_cb = [](int level_pct, u64 /*committed*/, u64 /*budget*/) -> u64 {
+      g_cb_last_level = level_pct;
+      ++g_cb_calls;
+      if (g_cb_try_reenter) {
+        // Reentrant charge must not recursively invoke pressure callbacks
+        (void)trt_mem_budget_charge_commit(1024);
+        trt_mem_budget_discharge_commit(1024);
+      }
+      if (level_pct >= 100 && g_cb_free_on_100 && g_cb_hold_bytes > 0) {
+        const u64 freed = g_cb_hold_bytes;
+        g_cb_hold_bytes = 0;
+        trt_mem_budget_discharge_commit(freed);
+        return freed;
+      }
+      return 0;
+    };
+
+    const u64 base_committed = trt_mem_budget_committed();
+    const u64 base_mapped = trt_mem_budget_mapped();
+    trt_mem_budget_set_mb(100);
+    const u64 triggers_before = trt_mem_budget_pressure_triggers();
+    const u64 reclaimed_before = trt_mem_budget_pressure_reclaimed();
+    CHECK(trt_mem_budget_register_pressure_cb(test_cb) == 0,
+          "pressure callback registers cleanly");
+
+    // 80% threshold triggers callback
+    g_cb_calls = 0;
+    g_cb_last_level = 0;
+    const u64 c82 = (82ULL * MB > base_committed) ? (82ULL * MB - base_committed) : 0;
+    CHECK(trt_mem_budget_charge_commit(c82) == 0,
+          "charge to 82% of 100 MB budget succeeds");
+    CHECK(g_cb_calls == 1 && g_cb_last_level == 80,
+          "80% soft threshold fires pressure callback at level 80");
+
+    // 90% threshold triggers callback
+    g_cb_try_reenter = true;
+    CHECK(trt_mem_budget_charge_commit(10ULL * MB) == 0,
+          "charge to 92% of 100 MB budget succeeds");
+    g_cb_try_reenter = false;
+    CHECK(g_cb_calls == 2 && g_cb_last_level == 90,
+          "90% soft threshold fires pressure callback at level 90 without recursion");
+
+    // 100% hard-refusal retry: callback frees 20 MB so a 15 MB charge succeeds
+    g_cb_hold_bytes = 20ULL * MB;
+    g_cb_free_on_100 = true;
+    CHECK(trt_mem_budget_charge_commit(15ULL * MB) == 0,
+          "over-budget charge retries and succeeds after pressure callback frees 20 MB");
+    CHECK(g_cb_hold_bytes == 0 &&
+              trt_mem_budget_pressure_reclaimed() >= reclaimed_before + 20ULL * MB &&
+              trt_mem_budget_pressure_triggers() >= triggers_before + 3,
+          "pressure telemetry counts triggers and reclaimed bytes");
+
+    // Discharge remaining committed bytes cleanly (c82 + 10 - 20 + 15 = c82 + 5 MB)
+    trt_mem_budget_discharge_commit(c82 + 5ULL * MB);
+    CHECK(trt_mem_budget_committed() == base_committed,
+          "ledger returns cleanly to baseline after pressure eviction tests");
+
+    // Clean LRU mapped view eviction under 80% pressure from VirtualAlloc/commit.
+    // Anon mapping backing buffer is 16 MB + two 8 MB clean views = 32 MB committed.
+    g_cb_free_on_100 = false;
+    u64 mf_ev = trt_CreateFileMappingW((u64)-1, nullptr, 0x04, 0,
+                                       (u32)(16ULL * MB), nullptr);
+    void* mv1 = trt_MapViewOfFile(mf_ev, 0x04 /*READ*/, 0, 0, 8ULL * MB);
+    void* mv2 = trt_MapViewOfFile(mf_ev, 0x04 /*READ*/, 0, 0, 8ULL * MB);
+    CHECK(mv1 != nullptr && mv2 != nullptr &&
+              trt_mem_budget_mapped() == base_mapped + 16ULL * MB,
+          "two 8 MB clean views map into the 100 MB budget");
+    // Crossing 80% via commit triggers bridge_mem's registered pressure callback,
+    // which evicts the older clean LRU view (mv1) while keeping mv2.
+    const u64 cur_c = trt_mem_budget_committed();
+    const u64 push85 = (85ULL * MB > cur_c) ? (85ULL * MB - cur_c) : 0;
+    CHECK(trt_mem_budget_charge_commit(push85) == 0,
+          "commit crosses 80% with two clean views live");
+    CHECK(trt_mem_budget_mapped() == base_mapped + 8ULL * MB,
+          "80% pressure automatically evicts oldest clean LRU view (16 MB -> 8 MB)");
+    trt_mem_budget_discharge_commit(push85);
+    CHECK(trt_UnmapViewOfFile(mv2) == 1 &&
+              trt_mem_budget_mapped() == base_mapped,
+          "remaining view unmaps cleanly with zero mapped-ledger drift");
+
+    trt_mem_budget_unregister_pressure_cb(test_cb);
+  }
 
   printf("RESULT: %s (%d failures)\n", failures ? "FAILURES" : "ALL PASS",
          failures);

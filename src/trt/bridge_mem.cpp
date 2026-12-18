@@ -45,6 +45,10 @@ extern "C" void trt_mem_budget_discharge_va(u64 bytes);
 // cache, so the mapping charges VA only — never commit.
 extern "C" int trt_mem_budget_charge_file_view(u64 bytes);
 extern "C" void trt_mem_budget_discharge_file_view(u64 bytes);
+extern "C" int trt_mem_budget_register_pressure_cb(u64 (*cb)(int level_pct,
+                                                             u64 committed,
+                                                             u64 budget));
+static u64 mem_pressure_evict_cb(int level_pct, u64 committed, u64 budget);
 // host descriptor + size behind a guest file handle (bridge_kernel32.cpp)
 extern "C" int trt_file_host_fd(void* handle, u64* size_out);
 extern "C" const char* trt_file_vpath(void* h);
@@ -621,6 +625,8 @@ void* TRT_STDCALL trt_MapViewOfFileEx(u64 h, u32 access, u32 off_high,
   // can be evicted the map fails honestly — never silent, never a crash.
   const unsigned ceiling = view_ceiling();
   log_ceiling_once();
+  static const bool s_pressure_reg = (trt_mem_budget_register_pressure_cb(&mem_pressure_evict_cb), true);
+  (void)s_pressure_reg;
   if (g_views.size() + 1 > (size_t)ceiling &&
       !evict_lru_for_map_locked(ceiling)) {
     char line[192];
@@ -966,6 +972,43 @@ u64 TRT_STDCALL trt_VirtualQueryEx(void* proc, const void* addr, void* mbi_out,
   return trt_VirtualQuery(addr, mbi_out, len);
 }
 
+// Pressure eviction callback registered with bridge_membudget.cpp.
+// Uses try_to_lock so a charge made while MapViewOfFile already holds g_mem_mu
+// never deadlocks (and never evicts sibling views mid-MapViewOfFile).
+static u64 mem_pressure_evict_cb(int level_pct, u64 committed, u64 budget) {
+  (void)committed;
+  std::unique_lock<std::mutex> lk(g_mem_mu, std::try_to_lock);
+  if (!lk.owns_lock()) return 0;
+
+  size_t clean_count = 0;
+  for (const mapped_view& v : g_views) {
+    if (!v.flush_on_unmap && !v.file_backed) ++clean_count;
+  }
+  const size_t min_keep = (level_pct < 90) ? 1 : 0;
+  if (clean_count <= min_keep) return 0;
+
+  const u64 target = (level_pct >= 100) ? ~0ULL
+                   : (level_pct >= 90)  ? (budget / 5)
+                                        : (budget / 10);
+  u64 reclaimed = 0;
+  while (clean_count > min_keep && reclaimed < target) {
+    size_t best = SIZE_MAX;
+    u64 best_stamp = ~0ull;
+    for (size_t i = 0; i < g_views.size(); ++i) {
+      if (g_views[i].flush_on_unmap || g_views[i].file_backed) continue;
+      if (g_views[i].stamp < best_stamp) {
+        best_stamp = g_views[i].stamp;
+        best = i;
+      }
+    }
+    if (best == SIZE_MAX) break;
+    const mapped_view mv = evict_view_locked(best);
+    reclaimed += (u64)mv.bytes;
+    --clean_count;
+  }
+  return reclaimed;
+}
+
 int trt_bridge_register_memory(void) {
   static const trt_named_fn k_fns[] = {
       {"CreateFileMappingW", (void*)&trt_CreateFileMappingW},
@@ -989,6 +1032,7 @@ int trt_bridge_register_memory(void) {
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
   trt_module_register("kernelbase.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_mem_budget_register_pressure_cb(&mem_pressure_evict_cb);
   return 0;
 }
 
