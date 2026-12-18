@@ -3899,6 +3899,105 @@ u16* TRT_GUEST_ABI icu_u_memchr(const u16* s, u16 c, i32 n) {
 }
 }  // extern "C"
 
+// ---- atlthunk.dll (Brawlhalla) ----
+// Honest fail-visible stub: returning NULL from AtlThunk_AllocateData causes
+// ATL to fall back to its standard VirtualAlloc thunk path.
+void* TRT_STDCALL sysx_AtlThunk_AllocateData(void) { return nullptr; }
+void TRT_STDCALL sysx_AtlThunk_InitData(void* /*thunk*/, void* /*proc*/, u64 /*ctx*/) {}
+void* TRT_STDCALL sysx_AtlThunk_DataToCode(void* /*thunk*/) { return nullptr; }
+void TRT_STDCALL sysx_AtlThunk_FreeData(void* /*thunk*/) {}
+
+// ---- urlmon.dll (VacuumTube) ----
+i32 TRT_STDCALL sysx_CoInternetCreateSecurityManager(void* /*sp*/, void** out, u32 /*res*/) {
+  if (out) *out = nullptr;
+  return (i32)0x80004001u;  // E_NOTIMPL
+}
+
+// ---- sfc.dll (UploadedGame) ----
+int TRT_STDCALL sysx_SRSetRestorePointW(const void* /*spec*/, void* status) {
+  if (status) {
+    // RESTOREPOINTINFO / STATEMGRSTATUS: first DWORD is nStatus
+    *(u32*)status = 1058u;  // ERROR_SERVICE_DISABLED
+  }
+  trt_SetLastError(1058u);
+  return 0;
+}
+int TRT_STDCALL sysx_SRSetRestorePointA(const void* spec, void* status) {
+  return sysx_SRSetRestorePointW(spec, status);
+}
+
+// ---- wevtapi.dll (VacuumTube) ----
+void* TRT_STDCALL sysx_EvtQuery(void* /*sess*/, const u16* /*path*/, const u16* /*query*/, u32 /*flags*/) {
+  trt_SetLastError(50u);  // ERROR_NOT_SUPPORTED
+  return nullptr;
+}
+int TRT_STDCALL sysx_EvtNext(void* /*result*/, u32 /*size*/, void** /*events*/, u32 /*timeout*/, u32 /*flags*/, u32* returned) {
+  if (returned) *returned = 0;
+  trt_SetLastError(259u);  // ERROR_NO_MORE_ITEMS
+  return 0;
+}
+void* TRT_STDCALL sysx_EvtCreateRenderContext(u32 /*count*/, const u16** /*paths*/, u32 /*flags*/) {
+  trt_SetLastError(50u);
+  return nullptr;
+}
+int TRT_STDCALL sysx_EvtRender(void* /*ctx*/, void* /*frag*/, u32 /*flags*/, u32 /*buf_sz*/, void* /*buf*/, u32* used, u32* prop_cnt) {
+  if (used) *used = 0;
+  if (prop_cnt) *prop_cnt = 0;
+  trt_SetLastError(50u);
+  return 0;
+}
+int TRT_STDCALL sysx_EvtClose(void* /*handle*/) {
+  return 1;
+}
+
+// ---- winusb.dll (VacuumTube) ----
+int TRT_STDCALL sysx_WinUsb_Initialize(void* /*dev*/, void** out) {
+  if (out) *out = nullptr;
+  trt_SetLastError(1167u);  // ERROR_DEVICE_NOT_CONNECTED
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_Free(void* /*iface*/) { return 1; }
+int TRT_STDCALL sysx_WinUsb_GetAssociatedInterface(void* /*iface*/, u8 /*idx*/, void** out) {
+  if (out) *out = nullptr;
+  trt_SetLastError(259u);  // ERROR_NO_MORE_ITEMS
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_SetCurrentAlternateSetting(void* /*iface*/, u8 /*alt*/) {
+  trt_SetLastError(1167u);
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_ReadPipe(void* /*iface*/, u8 /*pipe*/, u8* /*buf*/, u32 /*len*/, u32* xferred, void* /*ov*/) {
+  if (xferred) *xferred = 0;
+  trt_SetLastError(1167u);
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_WritePipe(void* /*iface*/, u8 /*pipe*/, const u8* /*buf*/, u32 /*len*/, u32* xferred, void* /*ov*/) {
+  if (xferred) *xferred = 0;
+  trt_SetLastError(1167u);
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_ControlTransfer(void* /*iface*/, u64 /*setup*/, u8* /*buf*/, u32 /*len*/, u32* xferred, void* /*ov*/) {
+  if (xferred) *xferred = 0;
+  trt_SetLastError(1167u);
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_ResetPipe(void* /*iface*/, u8 /*pipe*/) {
+  trt_SetLastError(1167u);
+  return 0;
+}
+int TRT_STDCALL sysx_WinUsb_GetOverlappedResult(void* /*iface*/, void* /*ov*/, u32* xferred, int /*wait*/) {
+  if (xferred) *xferred = 0;
+  trt_SetLastError(1167u);
+  return 0;
+}
+
+// ---- windowscodecs.dll (Drunken Wrestlers 2) ----
+i32 TRT_STDCALL sysx_WICConvertBitmapSource(const void* /*dst_fmt*/, void* /*src*/, void** dst) {
+  if (dst) *dst = nullptr;
+  return (i32)0x80004001u;  // E_NOTIMPL
+}
+
+
 extern "C" int trt_bridge_register_sys_extras(void) {
   static const trt_named_fn k_pwr[] = {
       {"PowerCreateRequest", (void*)&pwr_PowerCreateRequest},
@@ -4684,5 +4783,51 @@ extern "C" int trt_bridge_register_sys_extras(void) {
                       (int)(sizeof(k_icuuc) / sizeof(k_icuuc[0])));
   trt_module_register("libcef.dll", TRT_ROUTE_BUILTIN, k_libcef,
                       (int)(sizeof(k_libcef) / sizeof(k_libcef[0])));
+  static const trt_named_fn k_atlthunk[] = {
+      {"AtlThunk_AllocateData", (void*)&sysx_AtlThunk_AllocateData},
+      {"AtlThunk_InitData", (void*)&sysx_AtlThunk_InitData},
+      {"AtlThunk_DataToCode", (void*)&sysx_AtlThunk_DataToCode},
+      {"AtlThunk_FreeData", (void*)&sysx_AtlThunk_FreeData},
+  };
+  trt_module_register("atlthunk.dll", TRT_ROUTE_BUILTIN, k_atlthunk,
+                      (int)(sizeof(k_atlthunk) / sizeof(k_atlthunk[0])));
+  static const trt_named_fn k_urlmon[] = {
+      {"CoInternetCreateSecurityManager", (void*)&sysx_CoInternetCreateSecurityManager},
+  };
+  trt_module_register("urlmon.dll", TRT_ROUTE_BUILTIN, k_urlmon,
+                      (int)(sizeof(k_urlmon) / sizeof(k_urlmon[0])));
+  static const trt_named_fn k_sfc[] = {
+      {"SRSetRestorePointW", (void*)&sysx_SRSetRestorePointW},
+      {"SRSetRestorePointA", (void*)&sysx_SRSetRestorePointA},
+  };
+  trt_module_register("sfc.dll", TRT_ROUTE_BUILTIN, k_sfc,
+                      (int)(sizeof(k_sfc) / sizeof(k_sfc[0])));
+  static const trt_named_fn k_wevtapi[] = {
+      {"EvtQuery", (void*)&sysx_EvtQuery},
+      {"EvtNext", (void*)&sysx_EvtNext},
+      {"EvtCreateRenderContext", (void*)&sysx_EvtCreateRenderContext},
+      {"EvtRender", (void*)&sysx_EvtRender},
+      {"EvtClose", (void*)&sysx_EvtClose},
+  };
+  trt_module_register("wevtapi.dll", TRT_ROUTE_BUILTIN, k_wevtapi,
+                      (int)(sizeof(k_wevtapi) / sizeof(k_wevtapi[0])));
+  static const trt_named_fn k_winusb[] = {
+      {"WinUsb_Initialize", (void*)&sysx_WinUsb_Initialize},
+      {"WinUsb_Free", (void*)&sysx_WinUsb_Free},
+      {"WinUsb_GetAssociatedInterface", (void*)&sysx_WinUsb_GetAssociatedInterface},
+      {"WinUsb_SetCurrentAlternateSetting", (void*)&sysx_WinUsb_SetCurrentAlternateSetting},
+      {"WinUsb_ReadPipe", (void*)&sysx_WinUsb_ReadPipe},
+      {"WinUsb_WritePipe", (void*)&sysx_WinUsb_WritePipe},
+      {"WinUsb_ControlTransfer", (void*)&sysx_WinUsb_ControlTransfer},
+      {"WinUsb_ResetPipe", (void*)&sysx_WinUsb_ResetPipe},
+      {"WinUsb_GetOverlappedResult", (void*)&sysx_WinUsb_GetOverlappedResult},
+  };
+  trt_module_register("winusb.dll", TRT_ROUTE_BUILTIN, k_winusb,
+                      (int)(sizeof(k_winusb) / sizeof(k_winusb[0])));
+  static const trt_named_fn k_windowscodecs[] = {
+      {"WICConvertBitmapSource", (void*)&sysx_WICConvertBitmapSource},
+  };
+  trt_module_register("windowscodecs.dll", TRT_ROUTE_BUILTIN, k_windowscodecs,
+                      (int)(sizeof(k_windowscodecs) / sizeof(k_windowscodecs[0])));
   return 0;
 }

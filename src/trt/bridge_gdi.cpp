@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace gdilog {
@@ -3670,6 +3671,68 @@ int TRT_GUEST_ABI trt_GetOutlineTextMetricsA(void* hdc, u32 cb_size,
   return trt_GetOutlineTextMetricsW(hdc, cb_size, otm);
 }
 
+
+// ---- GDI extras (Brawlhalla, OpenTTD, VacuumTube, ps3 emulator) ----
+struct gdi_xform_state {
+  int graphics_mode = 1;  // GM_COMPATIBLE
+  int char_extra = 0;
+  float xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+};
+static std::mutex g_gdi_xform_mu;
+static std::unordered_map<uintptr_t, gdi_xform_state> g_gdi_xform;
+
+static u32 TRT_GUEST_ABI trt_GetFontData(void* /*hdc*/, u32 /*table*/, u32 /*offset*/,
+                                         void* /*buf*/, u32 /*cb*/) {
+  return 0xFFFFFFFFu;  // GDI_ERROR (honest: no raw TTF table available)
+}
+static int TRT_GUEST_ABI trt_SetGraphicsMode(void* hdc, int mode) {
+  if (!hdc || (mode != 1 && mode != 2)) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  int prev = st.graphics_mode;
+  st.graphics_mode = mode;
+  return prev;
+}
+static int TRT_GUEST_ABI trt_SetWorldTransform(void* hdc, const float* xf) {
+  if (!hdc || !xf) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  if (st.graphics_mode != 2) return 0;  // requires GM_ADVANCED
+  memcpy(st.xform, xf, sizeof(st.xform));
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetWorldTransform(void* hdc, float* xf) {
+  if (!hdc || !xf) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  if (it != g_gdi_xform.end()) {
+    memcpy(xf, it->second.xform, sizeof(it->second.xform));
+  } else {
+    const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    memcpy(xf, id, sizeof(id));
+  }
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GdiAlphaBlend(void* dst, int dx, int dy, int dw, int dh,
+                                           void* src, int sx, int sy, int sw, int sh,
+                                           u32 /*blend_fn*/) {
+  return trt_StretchBlt(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, 0x00CC0020u);
+}
+static int TRT_GUEST_ABI trt_GetTextCharacterExtra(void* hdc) {
+  if (!hdc) return (int)0x80000000u;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  return it != g_gdi_xform.end() ? it->second.char_extra : 0;
+}
+static int TRT_GUEST_ABI trt_SetTextCharacterExtra(void* hdc, int extra) {
+  if (!hdc) return (int)0x80000000u;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  int prev = st.char_extra;
+  st.char_extra = extra;
+  return prev;
+}
+
 int trt_bridge_register_gdi(void) {
   static const trt_named_fn k_gdi32_fns[] = {
       {"GetICMProfileW", (void*)&gdi_GetICMProfileW},
@@ -3856,6 +3919,13 @@ int trt_bridge_register_gdi(void) {
       {"Escape", (void*)&trt_Escape},
       {"GetSystemPaletteEntries", (void*)&trt_GetSystemPaletteEntries},
       {"GetNearestPaletteIndex", (void*)&trt_GetNearestPaletteIndex},
+      {"GetFontData", (void*)&trt_GetFontData},
+      {"SetGraphicsMode", (void*)&trt_SetGraphicsMode},
+      {"SetWorldTransform", (void*)&trt_SetWorldTransform},
+      {"GetWorldTransform", (void*)&trt_GetWorldTransform},
+      {"GdiAlphaBlend", (void*)&trt_GdiAlphaBlend},
+      {"GetTextCharacterExtra", (void*)&trt_GetTextCharacterExtra},
+      {"SetTextCharacterExtra", (void*)&trt_SetTextCharacterExtra},
   };
   trt_module_register("gdi32.dll", TRT_ROUTE_BUILTIN, k_gdi32_fns,
                       (int)(sizeof(k_gdi32_fns) / sizeof(k_gdi32_fns[0])));

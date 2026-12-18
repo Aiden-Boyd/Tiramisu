@@ -1772,6 +1772,42 @@ i32 TRT_GUEST_ABI hid_CM_Locate_DevNodeA(u32* devinst, const char* device_id, u3
   *devinst = hid_fnv1a(device_id);
   return 0;  // CR_SUCCESS
 }
+i32 TRT_GUEST_ABI hid_CM_Locate_DevNodeW(u32* devinst, const u16* device_id, u32 /*flags*/) {
+  if (!devinst || !device_id || !device_id[0]) return 0x05;  // CR_INVALID_DEVINST
+  char ascii[256];
+  size_t i = 0;
+  for (; device_id[i] && i + 1 < sizeof(ascii); ++i) {
+    ascii[i] = (device_id[i] < 0x80) ? (char)device_id[i] : '?';
+  }
+  ascii[i] = 0;
+  *devinst = hid_fnv1a(ascii);
+  return 0;  // CR_SUCCESS
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_IDA(u32 devinst, char* buf, u32 buf_len, u32 flags);
+i32 TRT_GUEST_ABI hid_CM_Get_Device_IDW(u32 devinst, u16* buf, u32 buf_len, u32 flags) {
+  if (!buf || buf_len == 0) return 0x03;  // CR_INVALID_POINTER
+  char tmp[128];
+  i32 cr = hid_CM_Get_Device_IDA(devinst, tmp, sizeof(tmp), flags);
+  if (cr != 0) return cr;
+  size_t len = strlen(tmp);
+  if (len + 1 > buf_len) return 0x1A;  // CR_BUFFER_SMALL
+  for (size_t i = 0; i <= len; ++i) buf[i] = (u16)(u8)tmp[i];
+  return 0;  // CR_SUCCESS
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_List_SizeW(
+    u32* out_len, const void* /*iface_guid*/, const u16* /*dev_id*/, u32 /*flags*/) {
+  if (!out_len) return 0x03;  // CR_INVALID_POINTER
+  *out_len = 1;  // double-NUL empty list (single NUL wchar)
+  return 0;      // CR_SUCCESS
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_ListW(
+    const void* /*iface_guid*/, const u16* /*dev_id*/, u16* buf, u32 buf_len,
+    u32 /*flags*/) {
+  if (!buf || buf_len == 0) return 0x1A;  // CR_BUFFER_SMALL
+  buf[0] = 0;
+  if (buf_len > 1) buf[1] = 0;
+  return 0;  // CR_SUCCESS
+}
 i32 TRT_GUEST_ABI hid_CM_Get_Parent(u32* parent_devinst, u32 devinst, u32 flags) {
   (void)devinst; (void)flags;
   if (parent_devinst) *parent_devinst = 0;
@@ -1898,16 +1934,24 @@ int trt_bridge_register_hid(void) {
       {"SetupDiGetDeviceInstanceIdA", (void*)&trt_SetupDiGetDeviceInstanceIdA},
       {"SetupDiOpenDevRegKey", (void*)&trt_SetupDiOpenDevRegKey},
       {"CM_Locate_DevNodeA", (void*)&hid_CM_Locate_DevNodeA},
+      {"CM_Locate_DevNodeW", (void*)&hid_CM_Locate_DevNodeW},
       {"CM_Get_Parent", (void*)&hid_CM_Get_Parent},
       {"CM_Get_Device_IDA", (void*)&hid_CM_Get_Device_IDA},
+      {"CM_Get_Device_IDW", (void*)&hid_CM_Get_Device_IDW},
       {"CM_Get_DevNode_PropertyW", (void*)&hid_CM_Get_DevNode_PropertyW},
+      {"CM_Get_Device_Interface_List_SizeW", (void*)&hid_CM_Get_Device_Interface_List_SizeW},
+      {"CM_Get_Device_Interface_ListW", (void*)&hid_CM_Get_Device_Interface_ListW},
   };
   static const trt_named_fn k_cfgmgr32_fns[] = {
       {"CM_Locate_DevNodeA", (void*)&hid_CM_Locate_DevNodeA},
+      {"CM_Locate_DevNodeW", (void*)&hid_CM_Locate_DevNodeW},
       {"CM_Get_Parent", (void*)&hid_CM_Get_Parent},
       {"CM_Get_Device_IDA", (void*)&hid_CM_Get_Device_IDA},
+      {"CM_Get_Device_IDW", (void*)&hid_CM_Get_Device_IDW},
       {"CM_MapCrToWin32Err", (void*)&hid_CM_MapCrToWin32Err},
       {"CM_Get_DevNode_PropertyW", (void*)&hid_CM_Get_DevNode_PropertyW},
+      {"CM_Get_Device_Interface_List_SizeW", (void*)&hid_CM_Get_Device_Interface_List_SizeW},
+      {"CM_Get_Device_Interface_ListW", (void*)&hid_CM_Get_Device_Interface_ListW},
   };
   trt_module_register("hid.dll", TRT_ROUTE_BUILTIN, k_hid_fns,
                       (int)(sizeof(k_hid_fns) / sizeof(k_hid_fns[0])));

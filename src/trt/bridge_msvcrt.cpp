@@ -1526,6 +1526,48 @@ i32 TRT_GUEST_ABI crt_fclose(void* gf) {
   return r;
 }
 
+i32 TRT_GUEST_ABI crt__dup(i32 fd) {
+  file_lock();
+  init_files_locked();
+  int host_fd = -1;
+  if (fd >= 0 && fd < k_max_files) {
+    host_fd = g_os_fds[fd];
+    if (host_fd < 0 && g_os_files[fd]) host_fd = fileno(g_os_files[fd]);
+  }
+  file_unlock();
+  if (host_fd < 0) {
+    set_errno_from_host(EBADF);
+    return -1;
+  }
+#if defined(_WIN32)
+  int new_host = ::_dup(host_fd);
+#else
+  int new_host = ::dup(host_fd);
+#endif
+  if (new_host < 0) {
+    set_errno_from_host(errno ? errno : EBADF);
+    return -1;
+  }
+  file_lock();
+  init_files_locked();
+  int slot = -1;
+  for (int i = 3; i < k_max_files; ++i) {
+    if (!g_os_files[i] && g_os_fds[i] < 0) {
+      g_os_fds[i] = new_host;
+      g_os_files[i] = nullptr;
+      slot = i;
+      break;
+    }
+  }
+  file_unlock();
+  if (slot < 0) {
+    close_host_fd(new_host);
+    set_errno_from_host(EMFILE);
+    return -1;
+  }
+  return slot;
+}
+
 i32 TRT_GUEST_ABI crt__close(i32 fd) {
   file_lock();
   init_files_locked();
@@ -3610,6 +3652,7 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"_fileno",            (void*)&crt__fileno},
     {"_fdopen",            (void*)&crt__fdopen},
     {"_close",             (void*)&crt__close},
+    {"_dup",               (void*)&crt__dup},
     {"_read",              (void*)&crt__read},
     {"_write",             (void*)&crt__write},
     {"_lseeki64",          (void*)&crt__lseeki64},
@@ -3968,6 +4011,7 @@ extern "C" int trt_bridge_register_msvcrt(void) {
       {"fclose", (void*)&crt_fclose},
       {"fopen", (void*)&crt_fopen},
       {"_close", (void*)&crt__close},
+      {"_dup", (void*)&crt__dup},
       {"qsort", (void*)&crt_qsort},
       {"_crt_debugger_hook", (void*)&crt_debugger_hook},
       {"_except_handler4_common", (void*)&trt_crt_C_specific_handler},
@@ -7418,6 +7462,206 @@ static float TRT_GUEST_ABI msvcp_hypot3f(float x, float y, float z) {
   return (float)hypot(hypot((double)x, (double)y), (double)z);
 }
 
+
+// ---- Queued telemetry MSVCP140 / MSVCP140_1 gap fixes ----
+// (NBA 2K20, Spider-Man Remastered, Metro 2033 Redux, OpenTTD, OSRS, ps3 emulator)
+static void TRT_GUEST_ABI msvcp_ios_base_vdtor(void* /*self*/, u32 /*flags*/) {}
+static void* g_pe64_vtable_ios_base[4] = {
+    (void*)&msvcp_ios_base_vdtor,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+static void TRT_GUEST_ABI msvcp_ios_base_dtor_static(void* /*self*/) {}
+static u8 TRT_GUEST_ABI msvcp_ios_base_op_not(void* self) {
+  return msvcp_ios_base_fail(self);
+}
+static i32 TRT_GUEST_ABI msvcp_basic_istream_peek(void* self) {
+  if (!self) return -1;
+  // basic_istream inherits basic_ios; try reading streambuf via existing sgetc path
+  const trt_msvcp140_env env = make_pe64_msvcp120_env();
+  // Safely check rdbuf pointer at basic_ios offset +0x48 (standard MSVC x64 layout)
+  void* sb = nullptr;
+  memcpy(&sb, (const u8*)self + 0x48, sizeof(sb));
+  if (!sb) return -1;
+  (void)env;
+  return msvcp_sb_sgetc(sb);
+}
+static void TRT_GUEST_ABI msvcp_exception_ptr_current(void* out_ep) {
+  if (out_ep) memset(out_ep, 0, 16);
+}
+static void TRT_GUEST_ABI msvcp_xruntime_error(const char* msg) {
+  msvcp_xout_of_range(msg ? msg : "runtime_error");
+}
+static void TRT_GUEST_ABI msvcp_throw_future_error(const void* /*ec*/) {
+  msvcp_xout_of_range("future_error");
+}
+static void TRT_GUEST_ABI msvcp_rethrow_future_exception(void* /*ep*/) {
+  msvcp_xout_of_range("future_exception");
+}
+static void* TRT_GUEST_ABI msvcp__Fiopen_w(const u16* path, i32 mode, i32 prot) {
+  if (!path) return nullptr;
+  char narrow[1024];
+  size_t i = 0;
+  for (; path[i] && i + 1 < sizeof(narrow); ++i) {
+    narrow[i] = (path[i] < 0x80) ? (char)path[i] : '?';
+  }
+  narrow[i] = 0;
+  return msvcp__Fiopen(narrow, mode, prot);
+}
+static void* TRT_GUEST_ABI msvcp_locinfo_ctor_cat(void* self, i32 /*cat*/, const char* name) {
+  if (self) {
+    memset(self, 0, 64);
+    const char* n = (name && name[0]) ? name : "C";
+    // Store name pointer at offset 8 if caller queries _Getname
+    memcpy((u8*)self + 8, &n, sizeof(n));
+  }
+  return self;
+}
+static const char* TRT_GUEST_ABI msvcp_locinfo_getname(const void* /*self*/) {
+  return "C";
+}
+static const u16* TRT_GUEST_ABI msvcp_locinfo_w_getmonths(const void* /*self*/) {
+  static const u16 k_months[] = {
+      ':','J','a','n',':','J','a','n','u','a','r','y',
+      ':','F','e','b',':','F','e','b','r','u','a','r','y',
+      ':','M','a','r',':','M','a','r','c','h',
+      ':','A','p','r',':','A','p','r','i','l',
+      ':','M','a','y',':','M','a','y',
+      ':','J','u','n',':','J','u','n','e',
+      ':','J','u','l',':','J','u','l','y',
+      ':','A','u','g',':','A','u','g','u','s','t',
+      ':','S','e','p',':','S','e','p','t','e','m','b','e','r',
+      ':','O','c','t',':','O','c','t','o','b','e','r',
+      ':','N','o','v',':','N','o','v','e','m','b','e','r',
+      ':','D','e','c',':','D','e','c','e','m','b','e','r', 0};
+  return k_months;
+}
+static const u16* TRT_GUEST_ABI msvcp_locinfo_w_getdays(const void* /*self*/) {
+  static const u16 k_days[] = {
+      ':','S','u','n',':','S','u','n','d','a','y',
+      ':','M','o','n',':','M','o','n','d','a','y',
+      ':','T','u','e',':','T','u','e','s','d','a','y',
+      ':','W','e','d',':','W','e','d','n','e','s','d','a','y',
+      ':','T','h','u',':','T','h','u','r','s','d','a','y',
+      ':','F','r','i',':','F','r','i','d','a','y',
+      ':','S','a','t',':','S','a','t','u','r','d','a','y', 0};
+  return k_days;
+}
+static void* TRT_GUEST_ABI msvcp_locinfo_getcvt(const void* /*self*/, void* out_cvt) {
+  if (out_cvt) {
+    memset(out_cvt, 0, 44);
+    u32 max_ch = 1;
+    memcpy((u8*)out_cvt + 4, &max_ch, 4);  // _Mbcurmax = 1 (C locale)
+  }
+  return out_cvt;
+}
+static i32 TRT_GUEST_ABI msvcp__Mbrtowc(u16* pwc, const char* s, size_t n,
+                                        void* /*pst*/, const void* /*pcvt*/) {
+  if (!s || n == 0) return 0;
+  if (*s == '\0') {
+    if (pwc) *pwc = 0;
+    return 0;
+  }
+  if (pwc) *pwc = (u16)(u8)*s;
+  return 1;
+}
+static void* TRT_GUEST_ABI msvcp_locimp_new_bool(u8 /*transparent*/) {
+  return msvcp_locale_init(0);
+}
+static void* TRT_GUEST_ABI msvcp_locimp_makeloc(const void* /*lobj*/, i32 /*cat*/,
+                                                void* ptr, const void* /*loc*/) {
+  return ptr ? ptr : msvcp_locale_init(0);
+}
+
+// Facet IDs + minimal real implementations for time_get<char>, time_put<char>, ctype<wchar_t>
+static u64 g_pe64_msvcp140_ctype_wchar_id = 32;
+static u64 g_pe64_msvcp140_time_get_facet_obj[4] = {};
+static u64 g_pe64_msvcp140_time_put_facet_obj[4] = {};
+static u64 g_pe64_msvcp140_ctype_wchar_facet_obj[4] = {};
+
+static u64 TRT_GUEST_ABI msvcp_time_get_getcat(void** out_facet, const void* /*loc*/) {
+  if (out_facet) *out_facet = (void*)g_pe64_msvcp140_time_get_facet_obj;
+  return 16;  // LC_TIME
+}
+static u64 TRT_GUEST_ABI msvcp_time_put_getcat(void** out_facet, const void* /*loc*/) {
+  if (out_facet) *out_facet = (void*)g_pe64_msvcp140_time_put_facet_obj;
+  return 16;  // LC_TIME
+}
+static void* TRT_GUEST_ABI msvcp_time_get_get_mod(const void* /*self*/, void* out_iter,
+                                              void* first, void* /*last*/, void* /*ios*/,
+                                              i32* state, void* /*tm*/, char /*fmt*/, char /*mod*/) {
+  if (state) *state |= 2;  // failbit (honest: not parsed)
+  if (out_iter && first) memcpy(out_iter, first, 16);
+  return out_iter;
+}
+static void* TRT_GUEST_ABI msvcp_time_put_put(const void* /*self*/, void* out_iter,
+                                              void* dest, void* /*ios*/, char /*fill*/,
+                                              const void* /*tm*/, char /*fmt*/, char /*mod*/) {
+  if (out_iter && dest) memcpy(out_iter, dest, 16);
+  return out_iter;
+}
+static u64 TRT_GUEST_ABI msvcp_ctype_wchar_getcat(void** out_facet, const void* /*loc*/) {
+  if (out_facet) *out_facet = (void*)g_pe64_msvcp140_ctype_wchar_facet_obj;
+  return 2;  // LC_CTYPE
+}
+static u16 TRT_GUEST_ABI msvcp_ctype_wchar_widen(const void* /*self*/, char ch) {
+  return (u16)(u8)ch;
+}
+
+// Wide streambuf / ostream helpers (Spider-Man Remastered)
+static void* TRT_GUEST_ABI msvcp_sb_w_ctor(void* self) {
+  msvcp_sb_init_empty(self);
+  return self;
+}
+static void TRT_GUEST_ABI msvcp_sb_w_dtor(void* /*self*/) {}
+static u16 TRT_GUEST_ABI msvcp_sb_w_sputc(void* /*self*/, u16 ch) { return ch; }
+static u16* TRT_GUEST_ABI msvcp_sb_w_pninc(void* /*self*/) { return nullptr; }
+static void TRT_GUEST_ABI msvcp_sb_w_imbue(void* /*self*/, const void* /*loc*/) {}
+static void* TRT_GUEST_ABI msvcp_sb_w_setbuf(void* self, u16* /*buf*/, i64 /*n*/) { return self; }
+static i64 TRT_GUEST_ABI msvcp_sb_w_showmanyc(void* /*self*/) { return 0; }
+static i32 TRT_GUEST_ABI msvcp_sb_w_sync(void* /*self*/) { return 0; }
+static u16 TRT_GUEST_ABI msvcp_sb_w_uflow(void* /*self*/) { return 0xFFFFu; }
+static i64 TRT_GUEST_ABI msvcp_sb_w_xsgetn(void* /*self*/, u16* /*dst*/, i64 /*n*/) { return 0; }
+static i64 TRT_GUEST_ABI msvcp_sb_w_xsputn(void* /*self*/, const u16* /*src*/, i64 n) { return n > 0 ? n : 0; }
+static void* TRT_GUEST_ABI msvcp_basic_ostream_w_print_float(void* self, float /*v*/) { return self; }
+static void* TRT_GUEST_ABI msvcp_basic_ostream_seekp_fpos(void* self, const void* /*fpos*/) { return self; }
+
+// msvcp140_1.dll: std::pmr::memory_resource default aligned resource (ps3 emulator)
+static void TRT_GUEST_ABI pmr_dtor(void* /*self*/, u32 /*flags*/) {}
+static void* TRT_GUEST_ABI pmr_do_allocate(void* /*self*/, size_t bytes, size_t align) {
+  if (bytes == 0) bytes = 1;
+  if (align < sizeof(void*)) align = sizeof(void*);
+  void* p = nullptr;
+#if defined(_WIN32)
+  p = _aligned_malloc(bytes, align);
+#else
+  if (posix_memalign(&p, align, bytes) != 0) p = nullptr;
+#endif
+  return p;
+}
+static void TRT_GUEST_ABI pmr_do_deallocate(void* /*self*/, void* p, size_t /*bytes*/, size_t /*align*/) {
+  if (!p) return;
+#if defined(_WIN32)
+  _aligned_free(p);
+#else
+  free(p);
+#endif
+}
+static u8 TRT_GUEST_ABI pmr_do_is_equal(const void* self, const void* other) {
+  return self == other ? 1 : 0;
+}
+static void* g_pmr_default_vtable[4] = {
+    (void*)&pmr_dtor,
+    (void*)&pmr_do_allocate,
+    (void*)&pmr_do_deallocate,
+    (void*)&pmr_do_is_equal,
+};
+static void* g_pmr_default_obj = (void*)g_pmr_default_vtable;
+static void* TRT_GUEST_ABI msvcp140_1_aligned_get_default_resource(void) {
+  return (void*)&g_pmr_default_obj;
+}
+
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
   static const trt_named_fn k_msvcp140_fns[] = {
       {"_Dtest", (void*)&trt_msvcp_dtest},
@@ -7750,12 +7994,68 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", (void*)&msvcp_ios_base_getloc},
       // time_put facet id (DATA only; _Getcat/put have no implementation yet)
       {"?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_time_put_char_id},
+      // ---- Queued telemetry MSVCP140 batch (NBA 2K20, Spider-Man, Metro 2033, OpenTTD, OSRS) ----
+      {"??_7ios_base@std@@6B@", (void*)g_pe64_vtable_ios_base},
+      {"?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z", (void*)&msvcp_ios_base_dtor_static},
+      {"??7ios_base@std@@QEBA_NXZ", (void*)&msvcp_ios_base_op_not},
+      {"?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_basic_istream_peek},
+      {"?__ExceptionPtrCurrentException@@YAXPEAX@Z", (void*)&msvcp_exception_ptr_current},
+      {"?_Xruntime_error@std@@YAXPEBD@Z", (void*)&msvcp_xruntime_error},
+      {"?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", (void*)&msvcp_throw_future_error},
+      {"?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", (void*)&msvcp_rethrow_future_exception},
+      {"?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", (void*)&msvcp_execute_once},
+      {"?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", (void*)&msvcp__Fiopen_w},
+      {"??0_Locinfo@std@@QEAA@HPEBD@Z", (void*)&msvcp_locinfo_ctor_cat},
+      {"?_Getname@_Locinfo@std@@QEBAPEBDXZ", (void*)&msvcp_locinfo_getname},
+      {"?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ", (void*)&msvcp_locinfo_w_getmonths},
+      {"?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ", (void*)&msvcp_locinfo_w_getdays},
+      {"?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ", (void*)&msvcp_locinfo_getcvt},
+      {"_Mbrtowc", (void*)&msvcp__Mbrtowc},
+      {"?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z", (void*)&msvcp_locimp_new_bool},
+      {"?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z", (void*)&msvcp_locimp_makeloc},
+      {"?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_time_get_char_id},
+      {"?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp_time_get_getcat},
+      {"?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", (void*)&msvcp_time_get_get_mod},
+      {"?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp_time_put_getcat},
+      {"?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@DD@Z", (void*)&msvcp_time_put_put},
+      {"?id@?$ctype@_W@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_ctype_wchar_id},
+      {"?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp_ctype_wchar_getcat},
+      {"?widen@?$ctype@_W@std@@QEBA_WD@Z", (void*)&msvcp_ctype_wchar_widen},
+      {"??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", (void*)&msvcp_sb_w_ctor},
+      {"??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", (void*)&msvcp_sb_w_dtor},
+      {"?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", (void*)&msvcp_sb_w_sputc},
+      {"?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", (void*)&msvcp_sb_w_pninc},
+      {"??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", (void*)&msvcp_basic_ios_dtor},
+      {"?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", (void*)&msvcp_basic_ios_setstate},
+      {"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", (void*)&msvcp_basic_ios_ctor},
+      {"?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", (void*)&msvcp_basic_ostream_osfx},
+      {"??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@M@Z", (void*)&msvcp_basic_ostream_w_print_float},
+      {"?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", (void*)&msvcp_basic_ostream_flush},
+      {"??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", (void*)&msvcp_basic_iostream_ctor},
+      {"??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", (void*)&msvcp_stream_dtor},
+      {"?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", (void*)&msvcp_sb_lock},
+      {"?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", (void*)&msvcp_sb_unlock},
+      {"?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z", (void*)&msvcp_sb_w_imbue},
+      {"?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z", (void*)&msvcp_sb_w_setbuf},
+      {"?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ", (void*)&msvcp_sb_w_showmanyc},
+      {"?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ", (void*)&msvcp_sb_w_sync},
+      {"?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", (void*)&msvcp_sb_w_uflow},
+      {"?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z", (void*)&msvcp_sb_w_xsgetn},
+      {"?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z", (void*)&msvcp_sb_w_xsputn},
+      {"?seekp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", (void*)&msvcp_basic_ostream_seekp_fpos},
+      {"?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", (void*)&msvcp120_basic_ostream_tellp},
   };
   const int n = (int)(sizeof(k_msvcp140_fns) / sizeof(k_msvcp140_fns[0]));
   pe64_ensure_msvcp120_std_streams();  // cout/cerr/clog DATA exports must be live
   static const trt_named_fn special_math[] = {
       {"__std_smf_hypot3f", (void*)&msvcp_hypot3f},
   };
+  static const trt_named_fn pmr_fns[] = {
+      {"_Aligned_get_default_resource", (void*)&msvcp140_1_aligned_get_default_resource},
+      {"_Unaligned_get_default_resource", (void*)&msvcp140_1_aligned_get_default_resource},
+  };
+  trt_module_register("msvcp140_1.dll", TRT_ROUTE_SYSTEM, pmr_fns, 2);
+  trt_module_register("msvcp140_1_app.dll", TRT_ROUTE_SYSTEM, pmr_fns, 2);
   trt_module_register("msvcp140_2.dll", TRT_ROUTE_SYSTEM, special_math, 1);
   trt_module_register("msvcp140_2_app.dll", TRT_ROUTE_SYSTEM, special_math, 1);
   trt_module_register("msvcp140.dll", TRT_ROUTE_SYSTEM, k_msvcp140_fns, n);

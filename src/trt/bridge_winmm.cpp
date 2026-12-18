@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <thread>
 #include <vector>
 
@@ -1589,6 +1590,221 @@ u32 TRT_GUEST_ABI trt_midiInGetID(void*, u32*) {
   return 5;  // MMSYSERR_INVALHANDLE
 }
 
+
+// ---- Real MMIO RIFF/file/memory I/O (Call of Juarez Gunslinger) ----
+struct mmio_handle_t {
+  FILE* fp = nullptr;
+  std::vector<u8> mem_owned;
+  u8* mem_ptr = nullptr;
+  size_t mem_size = 0;
+  size_t pos = 0;
+  bool is_mem = false;
+  bool writable = false;
+};
+static std::mutex g_mmio_mu;
+static std::unordered_map<uintptr_t, mmio_handle_t> g_mmio_handles;
+static uintptr_t g_mmio_next = 0x55000100u;
+
+struct trt_mmckinfo {
+  u32 ckid;
+  u32 cksize;
+  u32 fccType;
+  u32 dwDataOffset;
+  u32 dwFlags;
+};
+
+static size_t mmio_read_raw(mmio_handle_t& h, void* dst, size_t n) {
+  if (h.is_mem) {
+    if (!h.mem_ptr || h.pos >= h.mem_size) return 0;
+    size_t avail = h.mem_size - h.pos;
+    size_t take = n < avail ? n : avail;
+    memcpy(dst, h.mem_ptr + h.pos, take);
+    h.pos += take;
+    return take;
+  }
+  if (!h.fp) return 0;
+  size_t r = fread(dst, 1, n, h.fp);
+  h.pos += r;
+  return r;
+}
+
+static size_t mmio_write_raw(mmio_handle_t& h, const void* src, size_t n) {
+  if (h.is_mem) {
+    if (!h.mem_ptr || h.pos >= h.mem_size) return 0;
+    size_t avail = h.mem_size - h.pos;
+    size_t put = n < avail ? n : avail;
+    memcpy(h.mem_ptr + h.pos, src, put);
+    h.pos += put;
+    return put;
+  }
+  if (!h.fp) return 0;
+  size_t w = fwrite(src, 1, n, h.fp);
+  h.pos += w;
+  return w;
+}
+
+static i32 mmio_seek_raw(mmio_handle_t& h, i32 offset, int origin) {
+  if (h.is_mem) {
+    i64 target = 0;
+    if (origin == 0) target = offset;
+    else if (origin == 1) target = (i64)h.pos + offset;
+    else if (origin == 2) target = (i64)h.mem_size + offset;
+    else return -1;
+    if (target < 0 || (u64)target > h.mem_size) return -1;
+    h.pos = (size_t)target;
+    return (i32)h.pos;
+  }
+  if (!h.fp) return -1;
+  if (fseek(h.fp, offset, origin) != 0) return -1;
+  long p = ftell(h.fp);
+  if (p < 0) return -1;
+  h.pos = (size_t)p;
+  return (i32)p;
+}
+
+static void* TRT_GUEST_ABI trt_mmioOpenA(const char* filename, void* mmioinfo, u32 flags) {
+  mmio_handle_t h;
+  if (!filename && mmioinfo) {
+    // Memory I/O: MMIOINFO.pchBuffer at offset 24 (64-bit) or cchBuffer at offset 16
+    u8* info = (u8*)mmioinfo;
+    u32 fcc = 0;
+    memcpy(&fcc, info + 4, 4);
+    if (fcc == 0x204D454Du) {  // 'MEM '
+      i32 cch = 0;
+      void* pch = nullptr;
+      memcpy(&cch, info + 24, 4);
+      memcpy(&pch, info + 32, sizeof(void*));
+      if (pch && cch > 0) {
+        h.is_mem = true;
+        h.mem_ptr = (u8*)pch;
+        h.mem_size = (size_t)cch;
+        h.writable = (flags & 0x3u) != 0;
+      }
+    }
+  }
+  if (!h.is_mem) {
+    if (!filename || !filename[0]) return nullptr;
+    const char* mode = (flags & 0x00001000u) ? "w+b" : ((flags & 0x3u) ? "r+b" : "rb");
+    h.fp = fopen(filename, mode);
+    if (!h.fp && (flags & 0x3u)) h.fp = fopen(filename, "w+b");
+    if (!h.fp) return nullptr;
+    h.writable = (flags & 0x3u) != 0 || (flags & 0x00001000u) != 0;
+  }
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  uintptr_t id = g_mmio_next++;
+  g_mmio_handles[id] = std::move(h);
+  return (void*)id;
+}
+
+static void* TRT_GUEST_ABI trt_mmioOpenW(const u16* filename, void* mmioinfo, u32 flags) {
+  if (!filename) return trt_mmioOpenA(nullptr, mmioinfo, flags);
+  char path[512];
+  size_t i = 0;
+  for (; filename[i] && i + 1 < sizeof(path); ++i) {
+    path[i] = (filename[i] < 0x80) ? (char)filename[i] : '?';
+  }
+  path[i] = 0;
+  return trt_mmioOpenA(path, mmioinfo, flags);
+}
+
+static u32 TRT_GUEST_ABI trt_mmioClose(void* hmmio, u32 /*flags*/) {
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  auto it = g_mmio_handles.find((uintptr_t)hmmio);
+  if (it == g_mmio_handles.end()) return 256u;  // MMIOERR_FILENOTFOUND
+  if (it->second.fp) fclose(it->second.fp);
+  g_mmio_handles.erase(it);
+  return 0;
+}
+
+static i32 TRT_GUEST_ABI trt_mmioRead(void* hmmio, char* pch, i32 cch) {
+  if (!pch || cch < 0) return -1;
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  auto it = g_mmio_handles.find((uintptr_t)hmmio);
+  if (it == g_mmio_handles.end()) return -1;
+  return (i32)mmio_read_raw(it->second, pch, (size_t)cch);
+}
+
+static i32 TRT_GUEST_ABI trt_mmioWrite(void* hmmio, const char* pch, i32 cch) {
+  if (!pch || cch < 0) return -1;
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  auto it = g_mmio_handles.find((uintptr_t)hmmio);
+  if (it == g_mmio_handles.end()) return -1;
+  return (i32)mmio_write_raw(it->second, pch, (size_t)cch);
+}
+
+static i32 TRT_GUEST_ABI trt_mmioSeek(void* hmmio, i32 offset, int origin) {
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  auto it = g_mmio_handles.find((uintptr_t)hmmio);
+  if (it == g_mmio_handles.end()) return -1;
+  return mmio_seek_raw(it->second, offset, origin);
+}
+
+static u32 TRT_GUEST_ABI trt_mmioDescend(void* hmmio, void* ck_ptr,
+                                         const void* parent_ptr, u32 flags) {
+  if (!ck_ptr) return 260u;
+  auto* ck = static_cast<trt_mmckinfo*>(ck_ptr);
+  const auto* parent = static_cast<const trt_mmckinfo*>(parent_ptr);
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  auto it = g_mmio_handles.find((uintptr_t)hmmio);
+  if (it == g_mmio_handles.end()) return 265u;
+  auto& h = it->second;
+  const u32 want_ckid = (flags & 0x10u) ? ck->ckid
+                      : (flags & 0x20u) ? 0x46464952u /* RIFF */
+                      : (flags & 0x40u) ? 0x5453494Cu /* LIST */
+                                        : 0u;
+  const u32 want_fcc = ((flags & 0x20u) || (flags & 0x40u)) ? ck->fccType : 0u;
+  const u64 limit = parent ? ((u64)parent->dwDataOffset + parent->cksize) : ~0ull;
+  while (h.pos + 8 <= limit) {
+    u32 hdr[2] = {};
+    if (mmio_read_raw(h, hdr, 8) != 8) return 265u;  // MMIOERR_CHUNKNOTFOUND
+    u32 data_off = (u32)h.pos;
+    u32 fcc = 0;
+    bool has_form = (hdr[0] == 0x46464952u || hdr[0] == 0x5453494Cu);
+    if (has_form && hdr[1] >= 4) {
+      if (mmio_read_raw(h, &fcc, 4) != 4) return 265u;
+    }
+    bool match = (want_ckid == 0 || hdr[0] == want_ckid) &&
+                 (want_fcc == 0 || fcc == want_fcc);
+    if (match) {
+      ck->ckid = hdr[0];
+      ck->cksize = hdr[1];
+      ck->fccType = fcc;
+      ck->dwDataOffset = data_off;
+      ck->dwFlags = 0;
+      return 0;
+    }
+    u32 skip = hdr[1] + (hdr[1] & 1u);
+    if (mmio_seek_raw(h, (i32)(data_off + skip), 0) < 0) return 265u;
+  }
+  return 265u;
+}
+
+static u32 TRT_GUEST_ABI trt_mmioAscend(void* hmmio, void* ck_ptr, u32 /*flags*/) {
+  if (!ck_ptr) return 260u;
+  auto* ck = static_cast<trt_mmckinfo*>(ck_ptr);
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  auto it = g_mmio_handles.find((uintptr_t)hmmio);
+  if (it == g_mmio_handles.end()) return 265u;
+  u32 next_pos = ck->dwDataOffset + ck->cksize + (ck->cksize & 1u);
+  return mmio_seek_raw(it->second, (i32)next_pos, 0) < 0 ? 262u : 0u;
+}
+
+static u32 TRT_GUEST_ABI trt_mmioGetInfo(void* hmmio, void* info, u32 /*flags*/) {
+  if (!info) return 260u;
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  if (g_mmio_handles.find((uintptr_t)hmmio) == g_mmio_handles.end()) return 265u;
+  memset(info, 0, 72);
+  return 0;
+}
+static u32 TRT_GUEST_ABI trt_mmioSetInfo(void* hmmio, const void* /*info*/, u32 /*flags*/) {
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  return g_mmio_handles.find((uintptr_t)hmmio) == g_mmio_handles.end() ? 265u : 0u;
+}
+static u32 TRT_GUEST_ABI trt_mmioAdvance(void* hmmio, void* /*info*/, u32 /*flags*/) {
+  std::lock_guard<std::mutex> lk(g_mmio_mu);
+  return g_mmio_handles.find((uintptr_t)hmmio) == g_mmio_handles.end() ? 265u : 0u;
+}
+
 u32 TRT_GUEST_ABI trt_mmioStringToFOURCCA(const char* str, u32 flags) {
   if (!str) return 0;
   u32 r = 0;
@@ -2058,6 +2274,17 @@ int trt_bridge_register_winmm(void) {
       {"midiInGetID", (void*)&trt_midiInGetID},
       {"mmioStringToFOURCCA", (void*)&trt_mmioStringToFOURCCA},
       {"mmioStringToFOURCCW", (void*)&trt_mmioStringToFOURCCW},
+      {"mmioOpenA", (void*)&trt_mmioOpenA},
+      {"mmioOpenW", (void*)&trt_mmioOpenW},
+      {"mmioClose", (void*)&trt_mmioClose},
+      {"mmioRead", (void*)&trt_mmioRead},
+      {"mmioWrite", (void*)&trt_mmioWrite},
+      {"mmioSeek", (void*)&trt_mmioSeek},
+      {"mmioDescend", (void*)&trt_mmioDescend},
+      {"mmioAscend", (void*)&trt_mmioAscend},
+      {"mmioGetInfo", (void*)&trt_mmioGetInfo},
+      {"mmioSetInfo", (void*)&trt_mmioSetInfo},
+      {"mmioAdvance", (void*)&trt_mmioAdvance},
       {"midiInOpen", (void*)&trt_midiInOpen},
       {"midiInClose", (void*)&trt_midiInHandleOp},
       {"midiInStart", (void*)&trt_midiInHandleOp},

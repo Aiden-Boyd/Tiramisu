@@ -297,6 +297,27 @@ int TRT_GUEST_ABI psapi_QueryWorkingSetEx(void* /*proc*/, void* pv, u32 cb) {
   return 1;
 }
 
+int TRT_GUEST_ABI psapi_K32GetMappedFileNameW(void* /*proc*/, void* addr,
+                                              u16* out, u32 cap) {
+  if (!out || cap == 0) return 0;
+  const uintptr_t at = (uintptr_t)addr;
+  const int n = trt_images_count();
+  for (int i = 0; i < n; ++i) {
+    trt_image* im = trt_images_nth(i);
+    if (!im || !im->base) continue;
+    const uintptr_t base = (uintptr_t)im->base;
+    if (at >= base && at < base + (uintptr_t)im->size_of_image) {
+      const char* n0 = trt_images_nth_name(i); const char* src = (n0 && n0[0]) ? n0 : "guest.exe";
+      u32 o = 0;
+      for (; src[o] && o + 1 < cap; ++o) out[o] = (u16)(u8)src[o];
+      out[o] = 0;
+      return (int)o;
+    }
+  }
+  out[0] = 0;
+  return 0;
+}
+
 int trt_bridge_register_psapi(void) {
   static const trt_named_fn k_fns[] = {
       {"K32EnumProcessModules", (void*)&psapi_K32EnumProcessModules},
@@ -308,9 +329,13 @@ int trt_bridge_register_psapi(void) {
       {"K32GetModuleBaseNameW", (void*)&psapi_K32GetModuleBaseNameW},
       {"GetModuleBaseNameW", (void*)&psapi_GetModuleBaseNameW},
       {"GetModuleBaseNameA", (void*)&psapi_GetModuleBaseNameA},
+      {"K32GetModuleBaseNameA", (void*)&psapi_GetModuleBaseNameA},
+      {"GetMappedFileNameW", (void*)&psapi_K32GetMappedFileNameW},
+      {"K32GetMappedFileNameW", (void*)&psapi_K32GetMappedFileNameW},
       {"GetModuleInformation", (void*)&psapi_GetModuleInformation},
       {"K32GetModuleInformation", (void*)&psapi_GetModuleInformation},
       {"EnumProcesses", (void*)&psapi_EnumProcesses},
+      {"K32EnumProcesses", (void*)&psapi_EnumProcesses},
       {"GetProcessMemoryInfo", (void*)&psapi_GetProcessMemoryInfo},
       {"GetPerformanceInfo", (void*)&psapi_GetPerformanceInfo},
       {"QueryWorkingSetEx", (void*)&psapi_QueryWorkingSetEx},

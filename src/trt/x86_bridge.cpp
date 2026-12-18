@@ -3037,13 +3037,31 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcrt","__p___argc",0},{"msvcrt","__p___argv",0},{"msvcrt","__p___wargv",0},
         {"msvcrt","__p__environ",0},{"msvcrt","__p__wenviron",0},{"msvcrt","__p___initenv",0},
         {"msvcrt","__p__fmode",0},{"msvcrt","__p__commode",0},{"msvcrt","__p__acmdln",0},
-        {"msvcrt","_adjust_fdiv",0},{"msvcrt","_ftol",0},
+        {"msvcrt","_adjust_fdiv",0},{"msvcrt","_ftol",0},{"msvcrt","_ftol2",0},{"msvcrt","_ftol2_sse",0},{"msvcr100","_ftol",0},{"msvcr100","_ftol2",0},{"msvcr100","_ftol2_sse",0},{"msvcr120","_ftol",0},{"msvcr120","_ftol2",0},{"msvcr120","_ftol2_sse",0},
         {"msvcrt","___lc_codepage_func",0},
         {"msvcrt","_get_narrow_winmain_command_line",0},
         {"msvcrt","_get_wide_winmain_command_line",0},
         {"msvcrt","__set_app_type",1},{"msvcrt","__setusermatherr",1},
         {"msvcrt","_controlfp",2},{"msvcrt","_controlfp_s",3},
         {"msvcrt","_set_new_mode",1},{"msvcrt","_lock",1},{"msvcrt","_unlock",1},
+        {"msvcrt","_dup",1},
+        {"msvcr120","_set_invalid_parameter_handler",1},{"msvcr120","_set_abort_behavior",2},
+        {"msvcr120","?_set_new_mode@@YAHH@Z",1},{"msvcr120","?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z",1},
+        {"msvcr120","memcpy_s",4},{"msvcr120","wcscat_s",3},
+        {"msvcp120","?_Syserror_map@std@@YAPBDH@Z",1},{"msvcp120","?_Winerror_map@std@@YAPBDH@Z",1},
+        {"msvcp120","?_Orphan_all@_Container_base0@std@@QAEXXZ",0},
+        {"msvcp120","?_Swap_all@_Container_base0@std@@QAEXAAU12@@Z",1},
+        {"msvcp120","??0id@locale@std@@QAE@I@Z",1},
+        {"msvcr100","_mbsnbcpy_s",4},{"msvcr100","_mbsstr",2},{"msvcr100","mbstowcs_s",5},
+        {"msvcr100","??8type_info@@QBE_NABV0@@Z",1},{"msvcr100","_ui64toa",4},
+        {"msvcr100","strtok",2},{"msvcr100","printf_s",1},{"msvcr100","_difftime64",4},
+        {"msvcp100","?_Orphan_all@_Container_base0@std@@QAEXXZ",0},
+        {"msvcp100","??0_Container_base12@std@@QAE@XZ",0},{"msvcp100","??1_Container_base12@std@@QAE@XZ",0},
+        {"msvcp100","?max@?$numeric_limits@I@std@@SAIXZ",0},{"msvcp100","?max@?$numeric_limits@M@std@@SAMXZ",0},
+        {"msvcp100","?setf@ios_base@std@@QAEHH@Z",1},
+        {"msvcp100","?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD0@Z",2},
+        {"msvcp100","?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXH@Z",1},
+        {"msvcp100","?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IBEPADXZ",0},
         {"msvcrt","_XcptFilter",2},{"msvcrt","_open_osfhandle",2},{"msvcrt","_close",1},
         {"msvcrt","qsort",4},{"msvcrt","bsearch",5},{"msvcrt","signal",2},
         {"vcruntime140","__std_exception_copy",2},{"vcruntime140","__std_exception_destroy",1},
@@ -5298,6 +5316,10 @@ static bool x86_guest_string_copy(x86_context* ctx, const char* module, const ch
 
 #include "x86_vc10_exception.inc"
 
+static inline void* x86_ptr(x86_context* ctx, uint32_t va) {
+    return (va && x86_span_mapped(ctx, va, 1)) ? (void*)(ctx->mem.base + va) : nullptr;
+}
+
 static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
                                        const char* symbol, const uint32_t* args,
                                        uint32_t* out) {
@@ -5348,22 +5370,31 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         *out = 0;
         return 1;
     }
-    if (sym_eq(symbol, "_ftol")) {
-        // MSVCRT double->long: ST(0) truncated toward zero (the CRT
-        // forces truncation explicitly), fistp pops the stack;
-        // out-of-range/NaN yields the x87 indefinite value, as fistp
-        // does. (Sekiro CRT init calls this.)
+    if (sym_eq(symbol, "_ftol") || sym_eq(symbol, "_ftol2") || sym_eq(symbol, "_ftol2_sse")) {
+        // MSVCRT double->int/int64: ST(0) truncated toward zero, pops x87 stack.
+        // _ftol returns 32-bit in EAX; _ftol2/_ftol2_sse return 64-bit in EDX:EAX.
         double v = ctx->regs.fpu[ctx->regs.fpu_top & 7];
-        int32_t r;
-        if (std::isnan(v) || v >= 2147483648.0 || v < -2147483648.0) {
-            r = (int32_t)0x80000000;
-        } else {
-            r = (int32_t)std::trunc(v);
-        }
         int t0 = ctx->regs.fpu_top & 7;
         ctx->regs.fpu_tags[t0] = 3; // empty
         ctx->regs.fpu_top = (uint32_t)((ctx->regs.fpu_top + 1) & 7);
-        *out = (uint32_t)r;
+        if (sym_eq(symbol, "_ftol")) {
+            int32_t r;
+            if (std::isnan(v) || v >= 2147483648.0 || v < -2147483648.0) {
+                r = (int32_t)0x80000000;
+            } else {
+                r = (int32_t)std::trunc(v);
+            }
+            *out = (uint32_t)r;
+        } else {
+            int64_t r64;
+            if (std::isnan(v) || v >= 9223372036854775808.0 || v < -9223372036854775808.0) {
+                r64 = (int64_t)0x8000000000000000ULL;
+            } else {
+                r64 = (int64_t)std::trunc(v);
+            }
+            ctx->regs.edx = (uint32_t)((uint64_t)r64 >> 32);
+            *out = (uint32_t)(uint64_t)r64;
+        }
         return 1;
     }
 
@@ -5590,11 +5621,163 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         *out = st.cmd_w_va;
         return 1;
     }
+    if (sym_eq(symbol, "_set_invalid_parameter_handler") ||
+        sym_eq(symbol, "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z")) {
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_set_abort_behavior")) {
+        *out = args[0] & args[1];
+        return 1;
+    }
+    if (sym_eq(symbol, "memcpy_s")) {
+        uint32_t dst_va = args[0], dst_sz = args[1], src_va = args[2], cnt = args[3];
+        if (!dst_va || !src_va || cnt > dst_sz) { *out = 22; return 1; }
+        void* d = x86_ptr(ctx, dst_va);
+        const void* s = x86_ptr(ctx, src_va);
+        if (!d || !s) { *out = 22; return 1; }
+        memcpy(d, s, cnt);
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "wcscat_s")) {
+        uint16_t* dst = (uint16_t*)x86_ptr(ctx, args[0]);
+        uint32_t cap = args[1];
+        const uint16_t* src = (const uint16_t*)x86_ptr(ctx, args[2]);
+        if (!dst || !src || cap == 0) { *out = 22; return 1; }
+        uint32_t dlen = 0;
+        while (dlen < cap && dst[dlen]) ++dlen;
+        uint32_t slen = 0;
+        while (src[slen] && dlen + slen + 1 < cap) {
+            dst[dlen + slen] = src[slen];
+            ++slen;
+        }
+        if (dlen + slen >= cap) { dst[0] = 0; *out = 34; return 1; }
+        dst[dlen + slen] = 0;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_mbsnbcpy_s")) {
+        char* dst = (char*)x86_ptr(ctx, args[0]);
+        uint32_t dsz = args[1];
+        const char* src = (const char*)x86_ptr(ctx, args[2]);
+        uint32_t cnt = args[3];
+        if (!dst || !src || dsz == 0) { *out = 22; return 1; }
+        uint32_t n = (cnt < dsz - 1) ? cnt : (dsz - 1);
+        uint32_t i = 0;
+        for (; i < n && src[i]; ++i) dst[i] = src[i];
+        dst[i] = 0;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_mbsstr")) {
+        const char* hay = (const char*)x86_ptr(ctx, args[0]);
+        const char* ndl = (const char*)x86_ptr(ctx, args[1]);
+        if (!hay || !ndl) { *out = 0; return 1; }
+        const char* hit = strstr(hay, ndl);
+        *out = hit ? (args[0] + (uint32_t)(hit - hay)) : 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "mbstowcs_s")) {
+        uint32_t* out_cnt = (uint32_t*)x86_ptr(ctx, args[0]);
+        uint16_t* dst = (uint16_t*)x86_ptr(ctx, args[1]);
+        uint32_t dsz = args[2];
+        const char* src = (const char*)x86_ptr(ctx, args[3]);
+        uint32_t max_c = args[4];
+        if (!src) { *out = 22; return 1; }
+        uint32_t slen = (uint32_t)strlen(src);
+        uint32_t n = (max_c == 0xFFFFFFFFu || max_c > slen) ? slen : max_c;
+        if (!dst) {
+            if (out_cnt) *out_cnt = n + 1;
+            *out = 0;
+            return 1;
+        }
+        if (dsz == 0) { *out = 22; return 1; }
+        uint32_t copy = (n < dsz - 1) ? n : (dsz - 1);
+        for (uint32_t i = 0; i < copy; ++i) dst[i] = (uint16_t)(uint8_t)src[i];
+        dst[copy] = 0;
+        if (out_cnt) *out_cnt = copy + 1;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "??8type_info@@QBE_NABV0@@Z")) {
+        const char* a = (const char*)x86_ptr(ctx, ctx->regs.ecx + 8);
+        const char* b = (const char*)x86_ptr(ctx, args[0] + 8);
+        *out = (a && b && strcmp(a, b) == 0) ? 1u : 0u;
+        return 1;
+    }
+    if (sym_eq(symbol, "_ui64toa")) {
+        uint64_t val = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
+        char* buf = (char*)x86_ptr(ctx, args[2]);
+        int radix = (int)args[3];
+        if (buf) {
+            if (radix == 16) snprintf(buf, 32, "%llx", (unsigned long long)val);
+            else snprintf(buf, 32, "%llu", (unsigned long long)val);
+        }
+        *out = args[2];
+        return 1;
+    }
+    if (sym_eq(symbol, "strtok")) {
+        static thread_local uint32_t s_tok_va = 0;
+        uint32_t cur = args[0] ? args[0] : s_tok_va;
+        const char* delim = (const char*)x86_ptr(ctx, args[1]);
+        if (!cur || !delim) { *out = 0; return 1; }
+        char* p = (char*)x86_ptr(ctx, cur);
+        if (!p) { *out = 0; return 1; }
+        while (*p && strchr(delim, *p)) { ++p; ++cur; }
+        if (!*p) { s_tok_va = 0; *out = 0; return 1; }
+        uint32_t tok = cur;
+        while (*p && !strchr(delim, *p)) { ++p; ++cur; }
+        if (*p) { *p = 0; s_tok_va = cur + 1; } else { s_tok_va = 0; }
+        *out = tok;
+        return 1;
+    }
+    if (sym_eq(symbol, "_difftime64")) {
+        int64_t t1 = (int64_t)((uint64_t)args[0] | ((uint64_t)args[1] << 32));
+        int64_t t0 = (int64_t)((uint64_t)args[2] | ((uint64_t)args[3] << 32));
+        double d = (double)(t1 - t0);
+        int top = (int)((ctx->regs.fpu_top - 1) & 7);
+        ctx->regs.fpu_top = (uint32_t)top;
+        ctx->regs.fpu[top] = d;
+        ctx->regs.fpu_tags[top] = 0;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "?_Orphan_all@_Container_base0@std@@QAEXXZ") ||
+        sym_eq(symbol, "?_Swap_all@_Container_base0@std@@QAEXAAU12@@Z") ||
+        sym_eq(symbol, "??1_Container_base12@std@@QAE@XZ")) {
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "??0_Container_base12@std@@QAE@XZ") ||
+        sym_eq(symbol, "??0id@locale@std@@QAE@I@Z")) {
+        uint32_t* self = (uint32_t*)x86_ptr(ctx, ctx->regs.ecx);
+        if (self) *self = sym_eq(symbol, "??0id@locale@std@@QAE@I@Z") ? args[0] : 0;
+        *out = ctx->regs.ecx;
+        return 1;
+    }
+    if (sym_eq(symbol, "?max@?$numeric_limits@I@std@@SAIXZ")) {
+        *out = 0xFFFFFFFFu;
+        return 1;
+    }
+    if (sym_eq(symbol, "?max@?$numeric_limits@M@std@@SAMXZ")) {
+        int top = (int)((ctx->regs.fpu_top - 1) & 7);
+        ctx->regs.fpu_top = (uint32_t)top;
+        ctx->regs.fpu[top] = 3.402823466e+38;
+        ctx->regs.fpu_tags[top] = 0;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "?_Syserror_map@std@@YAPBDH@Z") ||
+        sym_eq(symbol, "?_Winerror_map@std@@YAPBDH@Z")) {
+        *out = 0;
+        return 1;
+    }
     if (sym_eq(symbol, "__set_app_type") || sym_eq(symbol, "__setusermatherr")) {
         *out = 0;
         return 1;
     }
-    if (sym_eq(symbol, "_set_new_mode")) {
+    if (sym_eq(symbol, "_set_new_mode") || sym_eq(symbol, "?_set_new_mode@@YAHH@Z")) {
         x86_crt_state& st = x86_crt_for(ctx);
         int old = st.new_mode;
         st.new_mode = (int)args[0];
