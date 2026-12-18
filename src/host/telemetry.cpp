@@ -61,7 +61,7 @@ constexpr const char* k_sep = "\\";
 constexpr const char* k_sep = "/";
 #endif
 
-constexpr const char* k_fallback_app_version = "0.2.6.1";
+constexpr const char* k_fallback_app_version = "0.2.52.0";
 
 struct gfx_error_entry {
   std::string key;

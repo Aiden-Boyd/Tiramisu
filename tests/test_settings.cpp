@@ -456,6 +456,43 @@ int main() {
           "settings_clear_profile clears game-needs and profile TFX overrides");
   }
 
+  // fsb_decode config & per-title profile override coverage
+  {
+    longan::host_settings def{};
+    CHECK(!def.fsb_decode, "fsb_decode defaults to false until live console audio verification");
+    CHECK(def.to_ini().find("fsb_decode=0\n") != std::string::npos,
+          "to_ini() serializes fsb_decode=0 by default");
+
+    longan::host_settings on{};
+    on.apply_ini("fsb_decode=1\n");
+    CHECK(on.fsb_decode && on.to_ini().find("fsb_decode=1\n") != std::string::npos,
+          "apply_ini(fsb_decode=1) enables fsb_decode and round-trips");
+
+    longan::host_settings on_true{};
+    on_true.apply_ini("fsb_decode=true\n");
+    CHECK(on_true.fsb_decode, "apply_ini(fsb_decode=true) enables fsb_decode");
+
+    on_true.apply_ini("fsb_decode=0\n");
+    CHECK(!on_true.fsb_decode, "apply_ini(fsb_decode=0) disables fsb_decode");
+
+    longan::settings_load(root);
+    CHECK(!longan::trt_settings_fsb_decode(),
+          "live trt_settings_fsb_decode() starts false with default settings");
+    std::string fsb_dir = root + "/FsbProfileGame";
+#ifdef _WIN32
+    CreateDirectoryA(fsb_dir.c_str(), nullptr);
+#else
+    mkdir(fsb_dir.c_str(), 0777);
+#endif
+    longan::settings_write_user_profile(fsb_dir, "fsb_decode=1\n");
+    longan::settings_load_profile("", fsb_dir);
+    CHECK(longan::trt_settings_fsb_decode() && !longan::settings_get_global().fsb_decode,
+          "per-title profile enables live fsb_decode without mutating global default");
+    longan::settings_clear_profile();
+    CHECK(!longan::trt_settings_fsb_decode(),
+          "settings_clear_profile() restores fsb_decode=false");
+  }
+
 #ifdef _WIN32
   RemoveDirectoryA(root.c_str());
 #else
