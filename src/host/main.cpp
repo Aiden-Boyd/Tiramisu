@@ -1315,6 +1315,33 @@ void host_exit_trap(int code) {
       g_exit_caller_pending = std::string(mod) + "+" + off;
     }
   }
+  if (code != 0) {
+    // Capture up to 4 guest caller frames above UCRT common_exit so
+    // exit-127 launch records identify the engine function that initiated exit.
+    void* raw_frames[16] = {};
+    const USHORT nframes = RtlCaptureStackBackTrace(1, 16, raw_frames, nullptr);
+    std::string frames[4];
+    int emitted = 0;
+    for (USHORT i = 0; i < nframes && emitted < 4; ++i) {
+      const uintptr_t pc = reinterpret_cast<uintptr_t>(raw_frames[i]);
+      if (!pc || pc == caller) continue;
+      char tag_mod[160] = {};
+      char leaf_mod[160] = {};
+      char off[32] = {};
+      if (!describe_fault_pc_parts(pc, tag_mod, sizeof(tag_mod), off, sizeof(off),
+                                   nullptr, 0, leaf_mod, sizeof(leaf_mod), true))
+        continue;
+      if (strncmp(tag_mod, "[GUEST] ", 8) != 0) continue;
+      char ev[96];
+      snprintf(ev, sizeof(ev), "exit:frame%d:%.40s+%s", emitted + 1, leaf_mod, off);
+      frames[emitted++] = ev;
+    }
+    // Emit deepest frame first so exit:frame1 (direct caller above common_exit)
+    // is the newest exit:frame event and always kept in Pass 1 of last_events.
+    for (int i = emitted - 1; i >= 0; --i) {
+      longan::telemetry_note_event(frames[i]);
+    }
+  }
   checkpoint_outcome(longan::launch_outcome::guest_exit, static_cast<u32>(code), caller);
   if (GetCurrentThreadId() == g_guest_tid) {
     g_exit_code = code;

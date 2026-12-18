@@ -6409,6 +6409,52 @@ static void test_e127_exit_diag_and_mono() {
               tail2.find("E127Cap02") != std::string::npos &&
               tail2.find("E127Cap09") != std::string::npos,
           "e127log: failed-GPA ring keeps the last 8 and evicts older");
+
+    // gap_trace_begin_launch must clear stale failed-GPA entries from prior launches.
+    gap_trace_begin_launch();
+    memset(tail, 0, sizeof(tail));
+    check(trt_telemetry_failed_gpa_tail(tail, (int)sizeof(tail)) == 0 && tail[0] == '\0',
+          "e127log: gap_trace_begin_launch clears failed-GPA ring");
+
+    // GetProcAddress(handle, nullptr) must record in failed-GPA ring.
+    check(proc(nullptr, nullptr) == nullptr, "e127log: GPA(NULL, NULL) returns NULL");
+    memset(tail, 0, sizeof(tail));
+    check(trt_telemetry_failed_gpa_tail(tail, (int)sizeof(tail)) == 1 &&
+              std::string(tail).find("!(null)") != std::string::npos,
+          "e127log: GPA with NULL name recorded in failed-GPA ring");
+
+    // UCRT common_exit() probes (AppPolicyGetProcessTerminationMethod / CorExitProcess)
+    // must NOT clobber last_api with GetProcAddress.
+    auto gmha = resolve_fn<void*(TRT_STDCALL*)(const char*)>("kernel32.dll", "GetModuleHandleA");
+    void* hk32 = gmha ? gmha("kernel32.dll") : nullptr;
+    gap_trace_begin_launch();
+    gap_trace_record("CreateWindowExW");
+    gap_trace_record("MessageBoxW");
+    if (hk32) {
+      void* app_pol = proc(hk32, "AppPolicyGetProcessTerminationMethod");
+      check(app_pol != nullptr, "e127log: AppPolicyGetProcessTerminationMethod resolves");
+      check(std::string(trt_telemetry_last_api()) == "MessageBoxW",
+            "e127log: UCRT AppPolicyGetProcessTerminationMethod probe does not clobber last_api");
+    }
+    char api_tail[128] = {};
+    const int an = trt_telemetry_api_tail(api_tail, (int)sizeof(api_tail));
+    check(an >= 2 && std::string(api_tail).find("CreateWindowExW,MessageBoxW") != std::string::npos,
+          "e127log: trt_telemetry_api_tail dumps recent APIs chronologically");
+
+    // Tight cap must keep the NEWEST APIs rather than chopping them off.
+    gap_trace_begin_launch();
+    gap_trace_record("GetSystemInfo");
+    gap_trace_record("GetModuleFileNameW");
+    gap_trace_record("CreateWindowExW");
+    gap_trace_record("MessageBoxW");
+    char tight_tail[28] = {};
+    const int tn = trt_telemetry_api_tail(tight_tail, (int)sizeof(tight_tail));
+    check(tn == 2 && std::string(tight_tail) == "CreateWindowExW,MessageBoxW",
+          "e127log: trt_telemetry_api_tail keeps newest APIs under tight cap");
+
+    // FatalAppExitW is exported from kernel32.
+    auto faew = resolve_fn<void(TRT_STDCALL*)(u32, const u16*)>("kernel32.dll", "FatalAppExitW");
+    check(faew != nullptr, "e127log: FatalAppExitW exported from kernel32");
   }
 
   // ---- (b) exit-diag formatter ----
