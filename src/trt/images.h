@@ -32,8 +32,9 @@ bool trt_runtime_verify_depot_file(const char* module, const char* path);
 int trt_runtime_find_depot_dll(const char* module, char* out, size_t cap);
 // Secondary game DLL directory when the executable lives below the mount root.
 void trt_runtime_set_content_root(const char* host_dir);
-// The equivalent lookup for a mounted image. Materializes a requested root DLL.
+// The equivalent lookup for a mounted image. Materializes a requested root or subdir DLL.
 void trt_runtime_set_content_image_drive(char drive);
+void trt_runtime_set_content_image_subdir(const char* rel_dir);
 const trt_backend* trt_runtime_backend(void);
 // The resolver that knows about guest images (and falls back to the module
 // table for system modules). Use it for the exe AND for every guest DLL.

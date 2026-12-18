@@ -23,7 +23,16 @@
 #include <string.h>
 #include <setjmp.h>
 #if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
 #  include <intrin.h>
+#else
+#  include <dirent.h>
 #endif
 
 // Escaped-guest-exception landing pad (Linux harness only): the innermost
@@ -67,6 +76,7 @@ trt_resolver g_rs;
 char g_search_dir[512] = "";
 char g_content_root[512] = "";
 char g_content_image_drive = 0;
+char g_content_image_rel_dir[512] = "";
 char g_depot_dir[512] = "";
 u16 g_guest_machine = 0;
 char g_set_dll_dir[512] = "";
@@ -125,8 +135,22 @@ const char* base_name(const char* path) {
   return base;
 }
 
+FILE* open_file_utf8(const char* path) {
+  if (!path || !path[0]) return nullptr;
+#if defined(_WIN32)
+  wchar_t wpath[1024];
+  const int wlen = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                         wpath, (int)(sizeof(wpath) / sizeof(wpath[0])));
+  if (wlen > 0) {
+    FILE* wf = _wfopen(wpath, L"rb");
+    if (wf) return wf;
+  }
+#endif
+  return fopen(path, "rb");
+}
+
 u8* read_whole_file(const char* path, size_t* size, size_t max_size) {
-  FILE* f = fopen(path, "rb");
+  FILE* f = open_file_utf8(path);
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);
   const long n = ftell(f);
@@ -153,7 +177,7 @@ bool ends_with_dot(const char* s) {
 
 bool probe_file_exists(const char* path) {
   if (!path || !path[0]) return false;
-  FILE* f = fopen(path, "rb");
+  FILE* f = open_file_utf8(path);
   if (!f) return false;
   fclose(f);
   return true;
@@ -178,7 +202,8 @@ bool probe_dll_in_dir(const char* dir, const char* rel_or_name,
                       char* out, size_t cap) {
   if (!join_dir_and_name(dir, rel_or_name, out, cap)) return false;
   if (probe_file_exists(out)) return true;
-  if (!has_dot_in_base(rel_or_name) && !ends_with_dot(rel_or_name)) {
+  const bool try_ext = !has_dot_in_base(rel_or_name) && !ends_with_dot(rel_or_name);
+  if (try_ext) {
     char with_ext[1030];
     const int n = snprintf(with_ext, sizeof(with_ext), "%s.dll", out);
     if (n > 0 && (size_t)n < cap && probe_file_exists(with_ext)) {
@@ -186,6 +211,29 @@ bool probe_dll_in_dir(const char* dir, const char* rel_or_name,
       return true;
     }
   }
+#if !defined(_WIN32)
+  // POSIX filesystems are case-sensitive; match Windows DLL lookup semantics
+  // for bare filenames (e.g. unityplayer.dll vs UnityPlayer.dll).
+  if (!strpbrk(rel_or_name, "/\\")) {
+    DIR* dp = opendir(dir);
+    if (dp) {
+      char with_ext_name[260];
+      const bool have_ext_name = try_ext &&
+          snprintf(with_ext_name, sizeof(with_ext_name), "%s.dll", rel_or_name) < (int)sizeof(with_ext_name);
+      struct dirent* ent = nullptr;
+      while ((ent = readdir(dp)) != nullptr) {
+        if (ieq(ent->d_name, rel_or_name) ||
+            (have_ext_name && ieq(ent->d_name, with_ext_name))) {
+          if (join_dir_and_name(dir, ent->d_name, out, cap) && probe_file_exists(out)) {
+            closedir(dp);
+            return true;
+          }
+        }
+      }
+      closedir(dp);
+    }
+  }
+#endif
   return false;
 }
 
@@ -292,6 +340,8 @@ void trt_runtime_init(const trt_backend* be, const char* search_dir) {
   else g_search_dir[0] = 0;
   g_content_root[0] = 0;
   g_content_image_drive = 0;
+  g_content_image_rel_dir[0] = 0;
+  g_load_depth = 0;
   g_depot_dir[0] = 0;
   g_guest_machine = 0;
   g_set_dll_dir[0] = 0;
@@ -356,6 +406,21 @@ void trt_runtime_set_content_image_drive(char drive) {
   g_content_image_drive = (drive >= 'a' && drive <= 'z') ? drive : 0;
 }
 
+void trt_runtime_set_content_image_subdir(const char* rel_dir) {
+  if (!rel_dir || !rel_dir[0]) {
+    g_content_image_rel_dir[0] = 0;
+    return;
+  }
+  size_t out_len = 0;
+  for (const char* p = rel_dir; *p && out_len + 1 < sizeof(g_content_image_rel_dir); ++p) {
+    char c = (*p == '/') ? '\\' : *p;
+    if (out_len == 0 && c == '\\') continue;
+    g_content_image_rel_dir[out_len++] = c;
+  }
+  while (out_len > 0 && g_content_image_rel_dir[out_len - 1] == '\\') --out_len;
+  g_content_image_rel_dir[out_len] = 0;
+}
+
 void trt_runtime_set_dll_dir(const char* host_dir) {
   if (!host_dir || !host_dir[0]) {
     g_set_dll_dir[0] = 0;
@@ -416,9 +481,17 @@ int trt_runtime_find_dll(const char* name_or_rel, char* out, size_t cap) {
       strcmp(name_or_rel, ".") && strcmp(name_or_rel, "..")) {
     char guest_path[512];
     const char* suffix = has_dot_in_base(name_or_rel) ? "" : ".dll";
+    int is_dir = 0;
+    if (g_content_image_rel_dir[0]) {
+      const int ns = snprintf(guest_path, sizeof(guest_path), "%c:\\%s\\%s%s",
+                              g_content_image_drive, g_content_image_rel_dir, name_or_rel, suffix);
+      if (ns > 0 && static_cast<size_t>(ns) < sizeof(guest_path) &&
+          trt_vfs_image_materialize_utf8(guest_path, out, cap, &is_dir) == 0 &&
+          !is_dir) return 0;
+    }
     const int n = snprintf(guest_path, sizeof(guest_path), "%c:\\%s%s",
                            g_content_image_drive, name_or_rel, suffix);
-    int is_dir = 0;
+    is_dir = 0;
     if (n > 0 && static_cast<size_t>(n) < sizeof(guest_path) &&
         trt_vfs_image_materialize_utf8(guest_path, out, cap, &is_dir) == 0 &&
         !is_dir) return 0;
@@ -753,7 +826,19 @@ static trt_image* try_load_sibling(const char* module) {
   if (is_forced_builtin_module(module)) return nullptr;
   const char* base = base_name(module);
   char host[1024];
-  if (trt_runtime_find_dll(base, host, sizeof(host)) != 0) return nullptr;
+  if (trt_runtime_find_dll(base, host, sizeof(host)) != 0) {
+    // Silent before: an import of a game DLL that is not on disk left no
+    // failed_loads entry, so "missing UnityMain" launches could not tell
+    // "UnityPlayer.dll absent" from "present but failed to map".
+    if (ieq(base, "unityplayer.dll") || ieq(base, "unityplayer")) {
+      char miss[320];
+      snprintf(miss, sizeof(miss),
+               "trt: guest image %s failed to map (not found beside the executable or in the game folders)",
+               base);
+      trt_core_log(miss);
+    }
+    return nullptr;
+  }
   char line[320];
   snprintf(line, sizeof(line), "trt: loading guest DLL %s", base_name(host));
   trt_core_log(line);
@@ -858,13 +943,17 @@ static void* resolve_depot_x64(void*, const char* module, const char* symbol, u1
 static trt_image* stage_dll(dll_load_graph& graph, const char* path,
                             const char* name, bool run_entry) {
   if (strlen(path) >= sizeof(g_images[0].path)) {
-    trt_core_log("trt: guest module path exceeds the image registry limit");
+    char line[320];
+    snprintf(line, sizeof(line), "trt: guest image %s failed to map (path exceeds registry limit)", name);
+    trt_core_log(line);
     return nullptr;
   }
   if (auto* image = trt_images_find_path(path)) return image;
   if (auto* pending = find_staged_dll(name, path)) return pending->image;
   if (graph.dlls.size() + trt_images_count() >= TRT_MAX_GUEST_IMAGES) {
-    trt_core_log("trt: guest image registry full");
+    char line[320];
+    snprintf(line, sizeof(line), "trt: guest image %s failed to map (image registry full)", name);
+    trt_core_log(line);
     return nullptr;
   }
 
@@ -879,14 +968,16 @@ static trt_image* stage_dll(dll_load_graph& graph, const char* path,
     return nullptr;
   }
   if (g_guest_machine && dll_machine(file.get(), size, from_depot != nullptr) != g_guest_machine) {
-    char line[224];
-    snprintf(line, sizeof(line), "trt: guest DLL %s is invalid or does not match the process architecture (expected 0x%04x)",
+    char line[320];
+    snprintf(line, sizeof(line), "trt: guest image %s failed to map (invalid PE or architecture mismatch, expected 0x%04x)",
              name, unsigned(g_guest_machine));
     trt_core_log(line);
     return nullptr;
   }
   if (from_depot && !depot_hash_matches(*from_depot, file.get(), size)) {
-    trt_core_log((std::string("trt: runtime depot checksum mismatch for ") + name).c_str());
+    char line[320];
+    snprintf(line, sizeof(line), "trt: guest image %s failed to map (runtime depot checksum mismatch)", name);
+    trt_core_log(line);
     return nullptr;
   }
 
@@ -1042,6 +1133,10 @@ trt_image* trt_load_pe(const char* host_path, const char* guest_name, int run_en
   if (!image || graph.dlls.empty()) return image;
   for (const size_t index : graph.load_order) {
     if (trt_protect_image(g_be, graph.dlls[index].image) != TRT_OK) {
+      char line[320];
+      snprintf(line, sizeof(line), "trt: guest image %s failed to map (protect failed)",
+               graph.dlls[index].name.c_str());
+      trt_core_log(line);
       discard_staged_dlls(graph, 0, 0);
       return nullptr;
     }
@@ -1051,6 +1146,9 @@ trt_image* trt_load_pe(const char* host_path, const char* guest_name, int run_en
   {
     std::lock_guard<std::mutex> registry_lock(g_img_mu);
     if (g_image_count + graph.dlls.size() > TRT_MAX_GUEST_IMAGES) {
+      char line[320];
+      snprintf(line, sizeof(line), "trt: guest image %s failed to map (image registry full)", name);
+      trt_core_log(line);
       discard_staged_dlls(graph, 0, 0);
       return nullptr;
     }
@@ -1157,12 +1255,15 @@ void trt_images_reset(void) {
   trt_crypto_keys_reset();
   trt_ntdll_reset_ldr_trace();
   trt_thunk_reset_launch_counts();
+  trt_dynamic_reset();
   std::lock_guard<std::mutex> lk(g_img_mu);
   g_image_count = 0;
   g_main_image = nullptr;
   g_set_dll_dir[0] = 0;
+  g_content_image_rel_dir[0] = 0;
   memset(g_extra_dll_dirs, 0, sizeof(g_extra_dll_dirs));
   g_load_dir_depth = 0;
+  g_load_depth = 0;
 }
 
 // ---------------------------------------------------------------------------

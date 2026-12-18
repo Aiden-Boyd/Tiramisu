@@ -2147,7 +2147,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     // The loader reads the PE from the host, so the exe and the DLLs beside it
     // are materialized once from the image into the cache. Every other file the
     // game asks for is extracted on demand through D:.
-    const size_t exe_dirs = exe.rfind('\\');
+    const size_t exe_dirs = exe.find_last_of("/\\");
     const std::string rel_dir =
         (exe_dirs == std::string::npos) ? std::string() : exe.substr(0, exe_dirs);
     const std::wstring wdir = u82ws("D:\\" + rel_dir);
@@ -2345,6 +2345,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   trt_runtime_init(&be, exe_dir.c_str());
   if (image_mounted) {
     trt_runtime_set_content_image_drive(guest_exe.front());
+    const size_t img_rel_sl = effective_exe.find_last_of("/\\");
+    if (img_rel_sl != std::string::npos)
+      trt_runtime_set_content_image_subdir(effective_exe.substr(0, img_rel_sl).c_str());
     if (!disc_exe_dir.empty() && _stricmp(exe_dir.c_str(), disc_exe_dir.c_str()) != 0)
       trt_runtime_set_content_root(disc_exe_dir.c_str());
   } else if (_stricmp(exe_dir.c_str(), game_dir.c_str()) != 0) {

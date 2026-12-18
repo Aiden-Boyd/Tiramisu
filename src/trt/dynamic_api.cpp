@@ -303,7 +303,43 @@ int trt_dynamic_is_synthesized(const char* module, const char* symbol) {
   return g_synthesized_symbols.count(key) ? 1 : 0;
 }
 
+void trt_dynamic_reset(void) {
+  std::lock_guard<std::mutex> lk(g_synth_mu);
+  g_synthesized_symbols.clear();
+}
+
+static bool ci_equal(const char* a, const char* b) {
+  while (*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+    if (ca != cb) return false;
+    ++a; ++b;
+  }
+  return *a == *b;
+}
+
+int trt_dynamic_is_engine_entrypoint(const char* module, const char* symbol) {
+  if (!module || !symbol) return 0;
+  if (strcmp(symbol, "UnityMain") != 0 && strcmp(symbol, "UnityMain2") != 0) return 0;
+  const char* base = module;
+  for (const char* p = module; *p; ++p) {
+    if (*p == '/' || *p == '\\') base = p + 1;
+  }
+  return (ci_equal(base, "unityplayer.dll") || ci_equal(base, "unityplayer")) ? 1 : 0;
+}
+
 void* trt_dynamic_synthesize_api(const char* module, const char* symbol, uint16_t ordinal) {
+  // Single choke point for every synthesis caller (PE64 imports, PE64/PE32
+  // delay imports, module-table stub routes, x86 traps): never hand back a
+  // fake UnityMain. The loader then fails the import by name.
+  if (trt_dynamic_is_engine_entrypoint(module, symbol)) {
+    char log_buf[256];
+    snprintf(log_buf, sizeof(log_buf),
+             "trt: FAIL IMPORT (unresolvable symbol): %s!%s",
+             module, symbol);
+    trt_core_log(log_buf);
+    return nullptr;
+  }
   const char* mod_name = module ? module : "unknown.dll";
   char ord_buf[32];
   const char* sym_name = symbol;

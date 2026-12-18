@@ -1046,8 +1046,29 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
             return fail(&img, be, TRT_ERR_IMPORT, "symbol name not terminated");
           sym_name = (const char*)(img.base + thunk + 2);
         }
+        // Never synthesize engine-entrypoint imports (e.g. UnityPlayer.dll!UnityMain /
+        // UnityMain2): binding them to a stub returning 0 causes Unity launcher EXEs
+        // to exit 0 immediately with no error instead of reporting the missing engine DLL.
+        auto is_non_synthesizable_engine_mod = [](const char* mod) -> bool {
+          if (!mod) return false;
+          const char* base = mod;
+          for (const char* p = mod; *p; ++p) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+          }
+          auto ieq_ci = [](const char* a, const char* b) -> bool {
+            while (*a && *b) {
+              char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+              char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+              if (ca != cb) return false;
+              ++a; ++b;
+            }
+            return *a == *b;
+          };
+          return ieq_ci(base, "unityplayer.dll") || ieq_ci(base, "unityplayer");
+        };
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
-        if (!fn && !strict && !trt_runtime_depot_has_source(mod_name)) {
+        if (!fn && !strict && !trt_runtime_depot_has_source(mod_name) &&
+            !is_non_synthesizable_engine_mod(mod_name)) {
           // Universal Dynamic API Blanket: synthesize fail-visible adaptive thunk
           fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
         }
@@ -1280,7 +1301,7 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           char sym[128];
           if (sym_name) snprintf(sym, sizeof(sym), "%s", sym_name);
           else snprintf(sym, sizeof(sym), "#%u", (unsigned)ordinal);
-          if (strict) {
+          if (strict || trt_dynamic_is_engine_entrypoint(mod_name, sym_name)) {
             char det[224];
             snprintf(det, sizeof(det), "%s!%s", mod_name, sym);
             return fail(&img, be, TRT_ERR_IMPORT, det);

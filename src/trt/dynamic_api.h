@@ -32,6 +32,15 @@ int trt_dynamic_deduce_arg_count(const char* module, const char* symbol);
 // Check if a symbol was dynamically synthesized.
 int trt_dynamic_is_synthesized(const char* module, const char* symbol);
 
+// Reset per-launch synthesized symbol log deduplication state.
+void trt_dynamic_reset(void);
+
+// 1 when module!symbol is an engine entry point that must never be bound to a
+// synthesized thunk (UnityPlayer.dll!UnityMain / UnityMain2). A synthesized
+// UnityMain returns 0, so the Unity launcher EXE exits 0 with no error while
+// UnityPlayer.dll was never loaded.
+int trt_dynamic_is_engine_entrypoint(const char* module, const char* symbol);
+
 #ifdef __cplusplus
 }
 #endif
