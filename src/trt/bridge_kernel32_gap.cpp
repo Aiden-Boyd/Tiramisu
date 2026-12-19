@@ -5029,6 +5029,12 @@ u32 TRT_STDCALL trt_GetSystemWow64DirectoryW(u16* buf, u32 size) {
   return len;
 }
 
+static i32 TRT_GUEST_ABI trt_SetSearchPathMode(u32 flags) {
+  const u32 known = 0x00000001u | 0x00008000u | 0x00010000u;
+  if ((flags & ~known) != 0) { trt_SetLastError(87u); return 0; }
+  return 1;
+}
+
 static const trt_named_fn k_gap_fns[] = {
   {"IsWow64Process", (void*)&trt_IsWow64Process},
   {"IsWow64Process2", (void*)&trt_IsWow64Process2},
@@ -5380,6 +5386,7 @@ static const trt_named_fn k_gap_fns[] = {
   {"SetCriticalSectionSpinCount", (void*)&trt_SetCriticalSectionSpinCount},
   {"GetCurrencyFormatW", (void*)&trt_GetCurrencyFormatW},
   {"GetSystemWow64DirectoryW", (void*)&trt_GetSystemWow64DirectoryW},
+  {"SetSearchPathMode", (void*)&trt_SetSearchPathMode},
 };
 
 // registered by trt_bridge_register_kernel32 after the core table

@@ -13409,6 +13409,98 @@ static void test_sweep3_patterns(void) {
   }
 }
 
+
+extern "C" void* trt_pe32_crt_intrinsic(const char* module, const char* symbol);
+static void test_sweep4_patterns(void) {
+  printf("[test_sweep4_patterns] Micro Platformer msvcrt + Geometry Wars _CI/fpclass/strtod + SetSearchPathMode\n");
+  // 1. All 9 Micro Platformer msvcrt.dll exports + _popen + __p__daylight + _mktime64 + strtod + _fpclass
+  const char* kMsvcrtSyms[] = {
+      "__lconv_init", "_acmdln", "_daylight", "__p__daylight",
+      "_pclose", "_wpopen", "_popen",
+      "gmtime", "localtime", "mktime", "_mktime64", "time",
+      "strtod", "_fpclass",
+  };
+  for (const char* s : kMsvcrtSyms) {
+    check(trt_resolve_export("msvcrt.dll", s, 0) != nullptr, "sweep4: msvcrt export resolves");
+  }
+
+  // __lconv_init
+  using LconvInitFn = i32 (TRT_GUEST_ABI*)(void);
+  auto lconv_init = resolve_fn<LconvInitFn>("msvcrt.dll", "__lconv_init");
+  check(lconv_init && lconv_init() == 0, "sweep4: msvcrt!__lconv_init returns 0");
+
+  // _acmdln / _daylight / __p__daylight data exports
+  auto* acmdln_ptr = static_cast<char**>(trt_resolve_export("msvcrt.dll", "_acmdln", 0));
+  check(acmdln_ptr != nullptr && *acmdln_ptr != nullptr, "sweep4: msvcrt!_acmdln points to non-null cmdline");
+  auto* daylight_ptr = static_cast<i32*>(trt_resolve_export("msvcrt.dll", "_daylight", 0));
+  using PDaylightFn = i32* (TRT_GUEST_ABI*)(void);
+  auto p_daylight = resolve_fn<PDaylightFn>("msvcrt.dll", "__p__daylight");
+  check(daylight_ptr != nullptr && p_daylight && p_daylight() == daylight_ptr && *daylight_ptr == 0,
+        "sweep4: msvcrt!_daylight and __p__daylight agree");
+
+  // _pclose / _wpopen / _popen
+  using PcloseFn = i32 (TRT_GUEST_ABI*)(void*);
+  using WpopenFn = void* (TRT_GUEST_ABI*)(const u16*, const u16*);
+  using PopenFn = void* (TRT_GUEST_ABI*)(const char*, const char*);
+  auto pclose_fn = resolve_fn<PcloseFn>("msvcrt.dll", "_pclose");
+  auto wpopen_fn = resolve_fn<WpopenFn>("msvcrt.dll", "_wpopen");
+  auto popen_fn = resolve_fn<PopenFn>("msvcrt.dll", "_popen");
+  static const u16 kWCmd[] = {'c','m','d',0};
+  static const u16 kWMode[] = {'r',0};
+  check(pclose_fn && pclose_fn(nullptr) == -1, "sweep4: msvcrt!_pclose returns -1");
+  check(wpopen_fn && wpopen_fn(kWCmd, kWMode) == nullptr, "sweep4: msvcrt!_wpopen returns nullptr");
+  check(popen_fn && popen_fn("cmd", "r") == nullptr, "sweep4: msvcrt!_popen returns nullptr");
+
+  // time / gmtime / localtime / mktime round-trip
+  struct tm32 { i32 sec, min, hour, mday, mon, year, wday, yday, isdst; };
+  using TimeFn = i64 (TRT_GUEST_ABI*)(i64*);
+  using GmtimeFn = tm32* (TRT_GUEST_ABI*)(const i64*);
+  using MktimeFn = i64 (TRT_GUEST_ABI*)(tm32*);
+  auto time_fn = resolve_fn<TimeFn>("msvcrt.dll", "time");
+  auto gmtime_fn = resolve_fn<GmtimeFn>("msvcrt.dll", "gmtime");
+  auto localtime_fn = resolve_fn<GmtimeFn>("msvcrt.dll", "localtime");
+  auto mktime_fn = resolve_fn<MktimeFn>("msvcrt.dll", "mktime");
+  i64 out_t = 0;
+  i64 now = time_fn ? time_fn(&out_t) : 0;
+  check(now > 1700000000 && out_t == now, "sweep4: msvcrt!time returns sane epoch and writes out");
+  i64 fixed = 1700000000; // 2023-11-14 22:13:20 UTC
+  tm32* gtm = gmtime_fn ? gmtime_fn(&fixed) : nullptr;
+  check(gtm && gtm->year == 123 && gtm->mon == 10 && gtm->mday == 14 &&
+        gtm->hour == 22 && gtm->min == 13 && gtm->sec == 20,
+        "sweep4: msvcrt!gmtime decodes 1700000000 accurately");
+  tm32* ltm = localtime_fn ? localtime_fn(&fixed) : nullptr;
+  check(ltm != nullptr, "sweep4: msvcrt!localtime returns non-null tm");
+  tm32 copy = gtm ? *gtm : tm32{};
+  i64 rt = mktime_fn ? mktime_fn(&copy) : -1;
+  check(rt == fixed, "sweep4: msvcrt!mktime round-trips gmtime result");
+
+  // strtod + _fpclass
+  using StrtodFn = double (TRT_GUEST_ABI*)(const char*, char**);
+  using FpclassFn = i32 (TRT_GUEST_ABI*)(double);
+  auto strtod_fn = resolve_fn<StrtodFn>("msvcrt.dll", "strtod");
+  auto fpclass_fn = resolve_fn<FpclassFn>("msvcrt.dll", "_fpclass");
+  char* endp = nullptr;
+  double d = strtod_fn ? strtod_fn("3.5xyz", &endp) : 0.0;
+  check(d == 3.5 && endp && endp[0] == 'x', "sweep4: msvcrt!strtod parses double and sets endp");
+  check(fpclass_fn && fpclass_fn(1.5) == 0x0100 && fpclass_fn(-1.5) == 0x0008 &&
+        fpclass_fn(0.0) == 0x0040 && fpclass_fn(-0.0) == 0x0020,
+        "sweep4: msvcrt!_fpclass classifies normal and signed zero");
+
+  // PE32 CRT intrinsic bindings for msvcrt.dll (_acmdln, _daylight, _CI* math)
+  check(trt_pe32_crt_intrinsic("msvcrt.dll", "_acmdln") != nullptr, "sweep4: PE32 intrinsic msvcrt!_acmdln");
+  check(trt_pe32_crt_intrinsic("msvcrt.dll", "_daylight") != nullptr, "sweep4: PE32 intrinsic msvcrt!_daylight");
+  check(trt_pe32_crt_intrinsic("msvcrt.dll", "_CIcosh") != nullptr, "sweep4: PE32 intrinsic msvcrt!_CIcosh");
+  check(trt_pe32_crt_intrinsic("msvcrt.dll", "_CIsinh") != nullptr, "sweep4: PE32 intrinsic msvcrt!_CIsinh");
+  check(trt_pe32_crt_intrinsic("msvcrt.dll", "_CItan") != nullptr, "sweep4: PE32 intrinsic msvcrt!_CItan");
+  check(trt_pe32_crt_intrinsic("msvcrt.dll", "_CItanh") != nullptr, "sweep4: PE32 intrinsic msvcrt!_CItanh");
+
+  // kernel32!SetSearchPathMode
+  using SetSearchPathModeFn = i32 (TRT_GUEST_ABI*)(u32);
+  auto sspm = resolve_fn<SetSearchPathModeFn>("kernel32.dll", "SetSearchPathMode");
+  check(sspm && sspm(0x00000001u) == 1 && sspm(0x00008001u) == 1 && sspm(0x40000000u) == 0,
+        "sweep4: kernel32!SetSearchPathMode validates flags");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -13731,6 +13823,7 @@ int main(int argc, char** argv) {
   test_queued35_patterns();
   test_sweep2_patterns();
   test_sweep3_patterns();
+  test_sweep4_patterns();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

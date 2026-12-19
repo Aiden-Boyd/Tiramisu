@@ -109,6 +109,7 @@ i32   g_msvcrt_argc = 1;
 i32   g_msvcrt_commode = 0;
 i32   g_msvcrt_fmode = 0x8000;  // _O_BINARY
 i32   g_msvcrt_timezone = 0;
+i32   g_msvcrt_daylight = 0;
 char  g_tz_utc[] = "UTC";
 char* g_msvcrt_tzname[2] = {g_tz_utc, g_tz_utc};
 i32   g_msvcrt_sys_nerr = 43;  // Wine errno.c MSVCRT__sys_errlist size - 1 (42c95e676ec8)
@@ -1160,6 +1161,49 @@ char** TRT_GUEST_ABI crt___p__acmdln(void) {
   return &g_msvcrt_acmdln;
 }
 i32* TRT_GUEST_ABI crt___p__timezone(void) { return &g_msvcrt_timezone; }
+i32* TRT_GUEST_ABI crt___p__daylight(void) { return &g_msvcrt_daylight; }
+i32 TRT_GUEST_ABI crt___lconv_init(void) { return 0; }
+i32 TRT_GUEST_ABI crt__pclose(void* stream) {
+  (void)stream;
+  set_errno_from_host(9); /* EBADF */
+  return -1;
+}
+void* TRT_GUEST_ABI crt__wpopen(const u16* cmd, const u16* mode) {
+  (void)cmd; (void)mode;
+  set_errno_from_host(13); /* EACCES */
+  return nullptr;
+}
+void* TRT_GUEST_ABI crt__popen(const char* cmd, const char* mode) {
+  (void)cmd; (void)mode;
+  set_errno_from_host(13); /* EACCES */
+  return nullptr;
+}
+i64 TRT_GUEST_ABI crt_mktime(win_tm* tm_in) {
+  int err = 0;
+  i64 r = trt_crt_mktime64((trt_crt_tm*)tm_in, &err);
+  if (err) set_errno_from_host(err);
+  return r;
+}
+double TRT_GUEST_ABI crt_s4_strtod(const char* s, char** endp) {
+  if (!s) { if (endp) *endp = nullptr; return 0.0; }
+  return strtod(s, endp);
+}
+i32 TRT_GUEST_ABI crt__fpclass(double x) {
+  u64 bits = 0;
+  memcpy(&bits, &x, sizeof(bits));
+  const bool neg = (bits >> 63) != 0;
+  const u32 exp = (u32)((bits >> 52) & 0x7FFu);
+  const u64 frac = bits & 0x000FFFFFFFFFFFFFull;
+  if (exp == 0x7FFu) {
+    if (frac == 0) return neg ? 0x0004 : 0x0200; /* _FPCLASS_NINF / _FPCLASS_PINF */
+    return (frac & 0x0008000000000000ull) ? 0x0002 : 0x0001; /* QNAN / SNAN */
+  }
+  if (exp == 0) {
+    if (frac == 0) return neg ? 0x0020 : 0x0040; /* _FPCLASS_NZ / _FPCLASS_PZ */
+    return neg ? 0x0010 : 0x0080; /* _FPCLASS_ND / _FPCLASS_PD */
+  }
+  return neg ? 0x0008 : 0x0100; /* _FPCLASS_NN / _FPCLASS_PN */
+}
 char** TRT_GUEST_ABI crt___p__tzname(void) { return g_msvcrt_tzname; }
 
 // Ported from Wine dlls/msvcrt/exit.c (__dllonexit, @ 42c95e676ec8).
@@ -3473,6 +3517,20 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"_commode",           (void*)&g_msvcrt_commode},
     {"_fmode",             (void*)&g_msvcrt_fmode},
     {"_timezone",          (void*)&g_msvcrt_timezone},
+    {"_daylight",          (void*)&g_msvcrt_daylight},
+    {"__p__daylight",      (void*)&crt___p__daylight},
+    {"_acmdln",            (void*)&g_msvcrt_acmdln},
+    {"__lconv_init",       (void*)&crt___lconv_init},
+    {"_pclose",            (void*)&crt__pclose},
+    {"_wpopen",            (void*)&crt__wpopen},
+    {"_popen",             (void*)&crt__popen},
+    {"gmtime",             (void*)&crt__gmtime64},
+    {"localtime",          (void*)&crt__localtime64},
+    {"mktime",             (void*)&crt_mktime},
+    {"_mktime64",          (void*)&crt_mktime},
+    {"time",               (void*)&crt__time64},
+    {"strtod",             (void*)&crt_s4_strtod},
+    {"_fpclass",           (void*)&crt__fpclass},
     {"_tzname",            (void*)g_msvcrt_tzname},
     // Startup, locks, threads, signals, setjmp
     {"___lc_codepage_func",(void*)&crt___lc_codepage_func},

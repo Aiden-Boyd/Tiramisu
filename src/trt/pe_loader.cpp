@@ -566,14 +566,15 @@ extern "C" void* trt_pe32_crt_intrinsic(const char* module, const char* symbol) 
   if (trt_legacy_slots(module, symbol) >= 0)
     return trt_images_find(module) ? nullptr : &trt_pe32_intrinsic_marker;
   const bool vc10 = pe32_mod_ieq(module, "msvcr100.dll") || pe32_mod_ieq(module, "msvcr100");
-  if (vc10 && symbol && !strcmp(symbol,"_acmdln"))
+  const bool is_msvcrt = pe32_mod_ieq(module, "msvcrt.dll") || pe32_mod_ieq(module, "msvcrt");
+  if ((vc10 || is_msvcrt) && symbol &&
+      (!strcmp(symbol, "_acmdln") || (is_msvcrt && (!strcmp(symbol, "_daylight") || !strcmp(symbol, "_timezone")))))
     return trt_images_find(module) ? nullptr : &trt_pe32_intrinsic_marker;
   if (vc10 && trt_pe32_find_vc10_exception(symbol)) return &trt_pe32_intrinsic_marker;
-  if ((pe32_mod_ieq(module, "msvcrt.dll") || pe32_mod_ieq(module, "msvcrt")) &&
-      trt_pe32_find_msvcrt_exception(symbol))
+  if (is_msvcrt && trt_pe32_find_msvcrt_exception(symbol))
     return &trt_pe32_intrinsic_marker;
   if (trt_pe32_find_ci(symbol) &&
-      (vc10 ||
+      (vc10 || is_msvcrt ||
        pe32_mod_ieq(module, "msvcr70.dll") || pe32_mod_ieq(module, "msvcr70") ||
        pe32_mod_ieq(module, "msvcr71.dll") || pe32_mod_ieq(module, "msvcr71") ||
        pe32_mod_ieq(module, "msvcr80.dll") || pe32_mod_ieq(module, "msvcr80") ||

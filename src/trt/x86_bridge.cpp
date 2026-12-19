@@ -4573,6 +4573,8 @@ static int x86_pe32_thread_runtime(x86_context* ctx, const char* module,
 }
 
 static u32 x86_acmdln_data(x86_context* ctx);
+static u32 x86_daylight_data(x86_context* ctx);
+static u32 x86_timezone_data(x86_context* ctx);
 static u32 x86_module_proc(x86_context* ctx, u32 module, const char* symbol,
                             u16 ordinal, bool* known) {
     *known = false;
@@ -4585,8 +4587,12 @@ static u32 x86_module_proc(x86_context* ctx, u32 module, const char* symbol,
     const char* name = (module == 0 || module == ctx->image_va) ? nullptr : x86_mod_name(module);
     if (!name) return 0;
     *known = true;
-    if (symbol && mod_eq(name,"msvcr100") && !strcmp(symbol,"_acmdln"))
+    if (symbol && (mod_eq(name,"msvcr100") || mod_eq(name,"msvcrt")) && !strcmp(symbol,"_acmdln"))
         return x86_acmdln_data(ctx);
+    if (symbol && mod_eq(name,"msvcrt") && !strcmp(symbol,"_daylight"))
+        return x86_daylight_data(ctx);
+    if (symbol && mod_eq(name,"msvcrt") && !strcmp(symbol,"_timezone"))
+        return x86_timezone_data(ctx);
     const char* resolved = name;
     void* fn = x86_resolve_dynamic(name, symbol, ordinal, &resolved);
     return fn ? trt_pe32_bind_dynamic(resolved, symbol, ordinal, fn) : 0;
@@ -5117,6 +5123,8 @@ struct x86_crt_state {
     std::unordered_map<int, i32> crt_textmode;  // fd -> _O_TEXT(0x4000)/_O_BINARY
     int crt_next_fd = 3;
     uint32_t timezone_va = 0;
+    uint32_t daylight_va = 0;
+    uint32_t tm_va = 0;
     uint32_t tzname_va = 0;
     uint32_t errno_va = 0;
     uint32_t sys_nerr_va = 0;
@@ -6283,6 +6291,96 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         }
         return 1;
     }
+    if (sym_eq(symbol, "__p__daylight")) {
+        *out = x86_daylight_data(ctx);
+        return 1;
+    }
+    if (sym_eq(symbol, "__lconv_init")) {
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_pclose")) {
+        trt_crt_errno_set(9);
+        *out = (uint32_t)-1;
+        return 1;
+    }
+    if (sym_eq(symbol, "_wpopen") || sym_eq(symbol, "_popen")) {
+        trt_crt_errno_set(13);
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "time")) {
+        const uint32_t t32 = (uint32_t)(int32_t)trt_crt_time64(nullptr);
+        if (args[0] && x86_span_mapped(ctx, args[0], 4u)) x86_mem_write32(ctx, args[0], t32);
+        *out = t32;
+        return 1;
+    }
+    if (sym_eq(symbol, "gmtime") || sym_eq(symbol, "localtime")) {
+        if (!args[0] || !x86_span_mapped(ctx, args[0], 4u)) { *out = 0; return 1; }
+        const int64_t secs = (int64_t)(int32_t)x86_mem_read32(ctx, args[0]);
+        trt_crt_tm tmv{};
+        int err = 0;
+        const int rc = sym_eq(symbol, "gmtime")
+            ? trt_crt_gmtime64_fill(&secs, &tmv)
+            : trt_crt_localtime64_fill(&secs, &tmv, &err);
+        if (rc != 0) { if (err) trt_crt_errno_set(err); *out = 0; return 1; }
+        x86_crt_state& st = x86_crt_for(ctx);
+        if (!st.tm_va) st.tm_va = x86_guest_alloc(ctx, 36u, 1);
+        if (!st.tm_va) { *out = 0; return 1; }
+        const i32* f = &tmv.tm_sec;
+        for (int i = 0; i < 9; ++i) x86_mem_write32(ctx, st.tm_va + (uint32_t)i * 4u, (uint32_t)f[i]);
+        *out = st.tm_va;
+        return 1;
+    }
+    if (sym_eq(symbol, "mktime")) {
+        if (!args[0] || !x86_span_mapped(ctx, args[0], 36u)) { *out = (uint32_t)-1; return 1; }
+        trt_crt_tm tmv{};
+        i32* f = &tmv.tm_sec;
+        for (int i = 0; i < 9; ++i) f[i] = (i32)x86_mem_read32(ctx, args[0] + (uint32_t)i * 4u);
+        int err = 0;
+        const int64_t secs = trt_crt_mktime64(&tmv, &err);
+        if (err) trt_crt_errno_set(err);
+        if (secs >= 0) {
+            for (int i = 0; i < 9; ++i) x86_mem_write32(ctx, args[0] + (uint32_t)i * 4u, (uint32_t)f[i]);
+        }
+        *out = (uint32_t)(int32_t)secs;
+        return 1;
+    }
+    if (sym_eq(symbol, "strtod")) {
+        char buf[512];
+        size_t len = 0;
+        if (args[0]) {
+            while (len + 1 < sizeof(buf) && x86_span_mapped(ctx, args[0] + (uint32_t)len, 1u)) {
+                const char ch = (char)x86_mem_read8(ctx, args[0] + (uint32_t)len);
+                buf[len++] = ch;
+                if (ch == '\0') break;
+            }
+        }
+        buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = '\0';
+        char* end = nullptr;
+        const double val = args[0] ? strtod(buf, &end) : 0.0;
+        if (args[1] && x86_span_mapped(ctx, args[1], 4u))
+            x86_mem_write32(ctx, args[1], (args[0] && end) ? args[0] + (uint32_t)(end - buf) : args[0]);
+        ctx->regs.fpu_top = (ctx->regs.fpu_top + 7u) & 7u;
+        ctx->regs.fpu[ctx->regs.fpu_top] = val;
+        ctx->regs.fpu_tags[ctx->regs.fpu_top] = 0;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_fpclass")) {
+        const uint64_t bits = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
+        const bool neg = (bits >> 63) != 0;
+        const uint32_t exp = (uint32_t)((bits >> 52) & 0x7FFu);
+        const uint64_t frac = bits & 0x000FFFFFFFFFFFFFull;
+        if (exp == 0x7FFu) {
+            *out = (frac == 0) ? (neg ? 0x0004u : 0x0200u) : ((frac & 0x0008000000000000ull) ? 0x0002u : 0x0001u);
+        } else if (exp == 0) {
+            *out = (frac == 0) ? (neg ? 0x0020u : 0x0040u) : (neg ? 0x0010u : 0x0080u);
+        } else {
+            *out = neg ? 0x0008u : 0x0100u;
+        }
+        return 1;
+    }
     if (sym_eq(symbol, "__p___argc") || sym_eq(symbol, "__p___argv") ||
         sym_eq(symbol, "__p___wargv") || sym_eq(symbol, "__p___initenv") ||
         sym_eq(symbol, "___lc_codepage_func")) {
@@ -7165,6 +7263,22 @@ static u32 x86_acmdln_data(x86_context* ctx) {
     x86_special_crt_cpp_and_seh(ctx,"msvcr100","__p__acmdln",args,&result);
     return result;
 }
+static u32 x86_daylight_data(x86_context* ctx) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.daylight_va) {
+        st.daylight_va = x86_guest_alloc(ctx, 4u, 1);
+        if (st.daylight_va) x86_mem_write32(ctx, st.daylight_va, (uint32_t)trt_crt_daylight());
+    }
+    return st.daylight_va;
+}
+static u32 x86_timezone_data(x86_context* ctx) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.timezone_va) {
+        st.timezone_va = x86_guest_alloc(ctx, 4u, 1);
+        if (st.timezone_va) x86_mem_write32(ctx, st.timezone_va, (uint32_t)trt_crt_timezone());
+    }
+    return st.timezone_va;
+}
 
 // Patch PE32 IAT trap sentinels for supported CRT data with guest VAs.
 // Unlike function imports, these are dereferenced, never called.
@@ -7268,7 +7382,10 @@ void x86_patch_pe32_data_imports(x86_context* ctx, uint32_t img_guest_va, uint32
             const uint32_t data_va = mod_eq(mod_name,"msvcr100")
                 ? (sym_eq(sym_name,"_acmdln") ? x86_acmdln_data(ctx) : 0u)
                 : legacy_crt
-                ? (sym_eq(sym_name, "_iob") ? x86_crt_standard_iob(ctx) : 0u)
+                ? (sym_eq(sym_name, "_iob") ? x86_crt_standard_iob(ctx)
+                   : sym_eq(sym_name, "_acmdln") ? x86_acmdln_data(ctx)
+                   : sym_eq(sym_name, "_daylight") ? x86_daylight_data(ctx)
+                   : sym_eq(sym_name, "_timezone") ? x86_timezone_data(ctx) : 0u)
                 : x86_resolve_msvcp_data_export(ctx, mod_name, sym_name);
             if (data_va != 0) {
                 x86_mem_write32(ctx, img_guest_va + desc.first_thunk + off, data_va);

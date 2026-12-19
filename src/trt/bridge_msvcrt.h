@@ -69,6 +69,8 @@ i32   trt_crt_valid_setmode(i32 mode);
 i64   trt_crt_osfhandle_host(int host_fd);
 i32   trt_crt_localtime64_fill(const i64* secs, trt_crt_tm* out, int* err_out);
 i32   trt_crt_gmtime64_fill(const i64* secs, trt_crt_tm* out);
+i64   trt_crt_mktime64(trt_crt_tm* tm_in, int* err_out);
+i32   trt_crt_daylight(void);
 i32   trt_crt_format_va(char* out, size_t cap, const char* fmt, bool terminate,
                         const trt_crt_va_reader* rd);
 i32   trt_crt_format_secure(char* out, size_t size, size_t count, const char* fmt,

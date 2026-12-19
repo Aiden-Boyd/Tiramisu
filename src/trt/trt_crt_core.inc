@@ -93,6 +93,28 @@ extern "C" u64 TRT_GUEST_ABI trt_crt_rotr64(u64 value, i32 shift) {
 extern "C" i32 trt_crt_errno_get(void) { return t_msvcrt_errno; }
 extern "C" void trt_crt_errno_set(i32 err) { t_msvcrt_errno = err; }
 extern "C" i32 trt_crt_timezone(void) { return g_msvcrt_timezone; }
+extern "C" i32 trt_crt_daylight(void) { return g_msvcrt_daylight; }
+
+extern "C" i64 trt_crt_mktime64(trt_crt_tm* tm_in, int* err_out) {
+  if (err_out) *err_out = 0;
+  if (!tm_in) {
+    if (err_out) *err_out = 22;
+    return -1;
+  }
+  i64 year = (i64)tm_in->tm_year + 1900;
+  i64 mon = (i64)tm_in->tm_mon;
+  if (mon < 0 || mon >= 12) {
+    i64 dy = trt_crt_floor_div(mon, 12);
+    year += dy;
+    mon -= dy * 12;
+  }
+  const i64 days = trt_crt_days_from_civil(year, (u32)(mon + 1), 1) + ((i64)tm_in->tm_mday - 1);
+  const i64 secs = days * 86400 + (i64)tm_in->tm_hour * 3600 +
+                   (i64)tm_in->tm_min * 60 + (i64)tm_in->tm_sec + (i64)g_msvcrt_timezone;
+  if (secs < 0) return -1;
+  trt_crt_localtime64_fill(&secs, tm_in, nullptr);
+  return secs;
+}
 extern "C" i32 trt_crt_sys_nerr(void) { return g_msvcrt_sys_nerr; }
 // Wine dlls/msvcrt/misc.c (_encoded_null, 42c95e676ec8): it returns
 // EncodePointer(NULL), NOT a "(null)" string.
