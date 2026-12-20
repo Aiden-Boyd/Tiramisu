@@ -3511,7 +3511,7 @@ static i32 TRT_GUEST_ABI crt__wopen(const u16* path, i32 oflags, ...) {
   if (oflags & 0x0100) {
     ms_va_list ap; ms_va_start(ap, oflags); pmode = ms_va_arg(ap, i32); ms_va_end(ap);
   }
-  char p8[1024]; utf16_to_utf8(path, p8, sizeof(p8));
+  char p8[1024]; trt_utf16_to_utf8(path, p8, sizeof(p8));
   return crt__open(p8, oflags, pmode);
 }
 static i32 TRT_GUEST_ABI crt__sopen_s(i32* pfh, const char* path, i32 oflag, i32, i32 pmode) {
@@ -3526,7 +3526,7 @@ static i32 TRT_GUEST_ABI crt__wsopen_s(i32* pfh, const u16* path, i32 oflag, i32
   if (!pfh) { set_errno_from_host(EINVAL); return EINVAL; }
   *pfh = -1;
   if (!path) { set_errno_from_host(EINVAL); return EINVAL; }
-  char p8[1024]; utf16_to_utf8(path, p8, sizeof(p8));
+  char p8[1024]; trt_utf16_to_utf8(path, p8, sizeof(p8));
   return crt__sopen_s(pfh, p8, oflag, shflag, pmode);
 }
 static i32 TRT_GUEST_ABI crt__creat(const char* path, i32 pmode) { return crt__open(path, 0x0302, pmode); }
@@ -3806,8 +3806,8 @@ static u16* TRT_GUEST_ABI crt__wmktemp(u16* t) {
 }
 static u16* TRT_GUEST_ABI crt__wtempnam(const u16* dir, const u16* pfx) {
   char d8[512] = {0}, p8[256] = {0};
-  if (dir) utf16_to_utf8(dir, d8, sizeof(d8));
-  if (pfx) utf16_to_utf8(pfx, p8, sizeof(p8));
+  if (dir) trt_utf16_to_utf8(dir, d8, sizeof(d8));
+  if (pfx) trt_utf16_to_utf8(pfx, p8, sizeof(p8));
   char* r = crt__tempnam(dir ? d8 : nullptr, pfx ? p8 : nullptr);
   if (!r) return nullptr;
   size_t n = strlen(r);
