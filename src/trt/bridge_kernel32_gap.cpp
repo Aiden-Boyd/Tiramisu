@@ -5542,9 +5542,12 @@ int TRT_STDCALL trt_CreateDirectoryExA(const char* tpl, const char* path, void* 
 }
 u32 TRT_STDCALL trt_GetCompressedFileSizeW(const u16* path, u32* high_out) {
   if (!path) { trt_SetLastError(87u); return 0xFFFFFFFFu; }
+  // WIN32_FILE_ATTRIBUTE_DATA: DWORD attrs + 3 FILETIME (laid out as DWORDs,
+  // 4-byte aligned) + nFileSizeHigh + nFileSizeLow. Use u32 fields so the
+  // compiler does not insert padding before 8-byte members.
   struct {
     u32 attrs;
-    u64 ctime, atime, wtime;
+    u32 ctime[2], atime[2], wtime[2];
     u32 size_hi, size_lo;
   } fad = {};
   if (!trt_GetFileAttributesExW(path, 0u /*GetFileExInfoStandard*/, &fad)) {
