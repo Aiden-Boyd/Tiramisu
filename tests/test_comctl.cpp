@@ -181,6 +181,132 @@ int main(int argc, char** argv) {
   CHECK(log_contains("InitCommonControls (all classes accepted)"),
         "log names the no-arg call");
 
+
+  // Lane 6: Wine POSIX-to-MSIX comctl32 export completion tests (38 exports)
+  {
+    const char* k_new_cc[] = {
+        "GetWindowSubclass", "ImageList_AddIcon", "ImageList_Duplicate", "ImageList_Copy",
+        "ImageList_GetImageRect", "ImageList_GetFlags", "ImageList_SetFlags",
+        "ImageList_SetOverlayImage", "ImageList_GetDragImage", "ImageList_DrawIndirect",
+        "ImageList_Replace",
+        "DPA_Create", "DPA_CreateEx", "DPA_Destroy", "DPA_DestroyCallback",
+        "DPA_Grow", "DPA_Clone", "DPA_GetPtr", "DPA_GetPtrIndex",
+        "DPA_InsertPtr", "DPA_SetPtr", "DPA_DeletePtr", "DPA_DeleteAllPtrs",
+        "DPA_EnumCallback", "DPA_Sort", "DPA_Search",
+        "DSA_Create", "DSA_Destroy", "DSA_DestroyCallback",
+        "DSA_GetItem", "DSA_GetItemPtr", "DSA_InsertItem", "DSA_SetItem",
+        "DSA_DeleteItem", "DSA_DeleteAllItems", "DSA_EnumCallback",
+        "InitMUILanguage", "GetMUILanguage",
+    };
+    int all_resolved = 1;
+    for (size_t i = 0; i < sizeof(k_new_cc) / sizeof(k_new_cc[0]); ++i) {
+      if (!trt_resolve_module(nullptr, "comctl32.dll", k_new_cc[i], 0)) {
+        printf("  FAIL resolve comctl32!%s\n", k_new_cc[i]);
+        all_resolved = 0;
+      }
+    }
+    CHECK(all_resolved == 1, "all 38 new comctl32 exports resolve");
+
+    // GetWindowSubclass + SetWindowSubclass in-place update
+    typedef int (TRT_GUEST_ABI * fn_setsub)(void*, void*, u64, u64);
+    typedef int (TRT_GUEST_ABI * fn_getsub)(void*, void*, u64, u64*);
+    typedef int (TRT_GUEST_ABI * fn_remsub)(void*, void*, u64);
+    auto setsub = (fn_setsub)trt_resolve_module(nullptr, "comctl32.dll", "SetWindowSubclass", 0);
+    auto getsub = (fn_getsub)trt_resolve_module(nullptr, "comctl32.dll", "GetWindowSubclass", 0);
+    auto remsub = (fn_remsub)trt_resolve_module(nullptr, "comctl32.dll", "RemoveWindowSubclass", 0);
+    u64 rd = 0;
+    CHECK(setsub((void*)0x100, (void*)0x200, 7, 42) == 1 &&
+              getsub((void*)0x100, (void*)0x200, 7, &rd) == 1 && rd == 42,
+          "SetWindowSubclass/GetWindowSubclass round-trip");
+    CHECK(setsub((void*)0x100, (void*)0x200, 7, 99) == 1 &&
+              getsub((void*)0x100, (void*)0x200, 7, &rd) == 1 && rd == 99,
+          "SetWindowSubclass updates refdata in place");
+    CHECK(remsub((void*)0x100, (void*)0x200, 7) == 1 &&
+              getsub((void*)0x100, (void*)0x200, 7, &rd) == 0,
+          "RemoveWindowSubclass removes entry");
+
+    // ImageList_Duplicate / GetFlags / GetImageRect / SetOverlayImage
+    typedef void* (TRT_GUEST_ABI * fn_il_create)(int, int, u32, int, int);
+    typedef int (TRT_GUEST_ABI * fn_il_add)(void*, void*, void*);
+    typedef void* (TRT_GUEST_ABI * fn_il_dup)(void*);
+    typedef u32 (TRT_GUEST_ABI * fn_il_flags)(void*);
+    typedef int (TRT_GUEST_ABI * fn_il_rect)(void*, int, int*);
+    typedef int (TRT_GUEST_ABI * fn_il_ovl)(void*, int, int);
+    typedef int (TRT_GUEST_ABI * fn_il_cnt)(void*);
+    typedef int (TRT_GUEST_ABI * fn_il_del)(void*);
+    auto il_cr = (fn_il_create)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_Create", 0);
+    auto il_ad = (fn_il_add)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_Add", 0);
+    auto il_du = (fn_il_dup)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_Duplicate", 0);
+    auto il_fl = (fn_il_flags)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_GetFlags", 0);
+    auto il_rc = (fn_il_rect)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_GetImageRect", 0);
+    auto il_ov = (fn_il_ovl)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_SetOverlayImage", 0);
+    auto il_cn = (fn_il_cnt)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_GetImageCount", 0);
+    auto il_ds = (fn_il_del)trt_resolve_module(nullptr, "comctl32.dll", "ImageList_Destroy", 0);
+    void* il1 = il_cr(24, 24, 0x20u, 2, 2);
+    il_ad(il1, nullptr, nullptr);
+    void* il2 = il_du(il1);
+    int rc[4] = {};
+    CHECK(il2 != nullptr && il_cn(il2) == 1 && il_fl(il2) == 0x20u, "ImageList_Duplicate preserves count and flags");
+    CHECK(il_rc(il2, 0, rc) == 1 && rc[2] == 24 && rc[3] == 24, "ImageList_GetImageRect returns 24x24");
+    CHECK(il_ov(il2, 0, 1) == 1, "ImageList_SetOverlayImage accepts valid slot");
+    il_ds(il1); il_ds(il2);
+
+    // DPA sort + binary search
+    typedef void* (TRT_GUEST_ABI * fn_dpa_cr)(int);
+    typedef int (TRT_GUEST_ABI * fn_dpa_ins)(void*, int, void*);
+    typedef void* (TRT_GUEST_ABI * fn_dpa_get)(void*, i64);
+    typedef int (TRT_GUEST_ABI * fn_dpa_sort)(void*, void*, i64);
+    typedef int (TRT_GUEST_ABI * fn_dpa_srch)(void*, void*, int, void*, i64, u32);
+    typedef int (TRT_GUEST_ABI * fn_dpa_dst)(void*);
+    auto dpa_cr = (fn_dpa_cr)trt_resolve_module(nullptr, "comctl32.dll", "DPA_Create", 0);
+    auto dpa_ins = (fn_dpa_ins)trt_resolve_module(nullptr, "comctl32.dll", "DPA_InsertPtr", 0);
+    auto dpa_get = (fn_dpa_get)trt_resolve_module(nullptr, "comctl32.dll", "DPA_GetPtr", 0);
+    auto dpa_sort = (fn_dpa_sort)trt_resolve_module(nullptr, "comctl32.dll", "DPA_Sort", 0);
+    auto dpa_srch = (fn_dpa_srch)trt_resolve_module(nullptr, "comctl32.dll", "DPA_Search", 0);
+    auto dpa_dst = (fn_dpa_dst)trt_resolve_module(nullptr, "comctl32.dll", "DPA_Destroy", 0);
+    struct cmp_helper {
+      static int TRT_GUEST_ABI cmp(void* a, void* b, i64) {
+        uintptr_t ua = (uintptr_t)a, ub = (uintptr_t)b;
+        return ua < ub ? -1 : (ua > ub ? 1 : 0);
+      }
+    };
+    void* dpa = dpa_cr(4);
+    dpa_ins(dpa, 0x7fffffff, (void*)30);
+    dpa_ins(dpa, 0x7fffffff, (void*)10);
+    dpa_ins(dpa, 0x7fffffff, (void*)20);
+    CHECK(dpa_sort(dpa, (void*)&cmp_helper::cmp, 0) == 1 &&
+              dpa_get(dpa, 0) == (void*)10 && dpa_get(dpa, 2) == (void*)30,
+          "DPA_Sort orders elements with TRT_GUEST_ABI comparator");
+    CHECK(dpa_srch(dpa, (void*)20, 0, (void*)&cmp_helper::cmp, 0, 1u /* DPAS_SORTED */) == 1,
+          "DPA_Search finds element via binary search");
+    dpa_dst(dpa);
+
+    // DSA CRUD + MUI language
+    typedef void* (TRT_GUEST_ABI * fn_dsa_cr)(int, int);
+    typedef int (TRT_GUEST_ABI * fn_dsa_ins)(void*, int, const void*);
+    typedef int (TRT_GUEST_ABI * fn_dsa_get)(void*, int, void*);
+    typedef int (TRT_GUEST_ABI * fn_dsa_del)(void*, int);
+    typedef int (TRT_GUEST_ABI * fn_dsa_dst)(void*);
+    typedef void (TRT_GUEST_ABI * fn_set_mui)(u16);
+    typedef u16 (TRT_GUEST_ABI * fn_get_mui)(void);
+    auto dsa_cr = (fn_dsa_cr)trt_resolve_module(nullptr, "comctl32.dll", "DSA_Create", 0);
+    auto dsa_ins = (fn_dsa_ins)trt_resolve_module(nullptr, "comctl32.dll", "DSA_InsertItem", 0);
+    auto dsa_get = (fn_dsa_get)trt_resolve_module(nullptr, "comctl32.dll", "DSA_GetItem", 0);
+    auto dsa_del = (fn_dsa_del)trt_resolve_module(nullptr, "comctl32.dll", "DSA_DeleteItem", 0);
+    auto dsa_dst = (fn_dsa_dst)trt_resolve_module(nullptr, "comctl32.dll", "DSA_Destroy", 0);
+    auto set_mui = (fn_set_mui)trt_resolve_module(nullptr, "comctl32.dll", "InitMUILanguage", 0);
+    auto get_mui = (fn_get_mui)trt_resolve_module(nullptr, "comctl32.dll", "GetMUILanguage", 0);
+    void* dsa = dsa_cr(sizeof(int), 4);
+    int v1 = 111, v2 = 222, out = 0;
+    dsa_ins(dsa, 0, &v1);
+    dsa_ins(dsa, 1, &v2);
+    CHECK(dsa_get(dsa, 1, &out) == 1 && out == 222, "DSA_InsertItem/DSA_GetItem round-trip");
+    CHECK(dsa_del(dsa, 0) == 1 && dsa_get(dsa, 0, &out) == 1 && out == 222, "DSA_DeleteItem shifts remaining");
+    dsa_dst(dsa);
+    set_mui(0x0411u);
+    CHECK(get_mui() == 0x0411u, "InitMUILanguage/GetMUILanguage round-trip");
+  }
+
   trt_unmap(&be, img);
   free(file);
   if (failures) {

@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #include <direct.h>  // _mkdir
@@ -1458,6 +1459,411 @@ int TRT_GUEST_ABI shell_SHGetFolderLocation(void* hwnd, int csidl, void* token,
   }
 }
 
+
+// ---- Wine POSIX-to-MSIX shell32 export completion (Lane 6) -----------------
+
+// Standard ITEMIDLIST helpers: each SHITEMID starts with a 2-byte cb length,
+// terminated by a 2-byte 0x0000 sentinel.
+u32 TRT_GUEST_ABI shell_ILGetSize(const void* pidl) {
+  if (!pidl) return 0;
+  const u8* p = (const u8*)pidl;
+  u32 total = 2;  // terminating null cb
+  for (u32 guard = 0; guard < 4096; ++guard) {
+    u16 cb = 0;
+    memcpy(&cb, p, 2);
+    if (cb == 0) break;
+    total += cb;
+    p += cb;
+  }
+  return total;
+}
+
+void* TRT_GUEST_ABI shell_ILGetNext(const void* pidl) {
+  if (!pidl) return nullptr;
+  const u8* p = (const u8*)pidl;
+  u16 cb = 0;
+  memcpy(&cb, p, 2);
+  if (cb == 0) return nullptr;
+  return (void*)(p + cb);
+}
+
+void* TRT_GUEST_ABI shell_ILFindLastID(const void* pidl) {
+  if (!pidl) return nullptr;
+  const u8* p = (const u8*)pidl;
+  const u8* last = p;
+  for (u32 guard = 0; guard < 4096; ++guard) {
+    u16 cb = 0;
+    memcpy(&cb, p, 2);
+    if (cb == 0) break;
+    last = p;
+    p += cb;
+  }
+  return (void*)last;
+}
+
+int TRT_GUEST_ABI shell_ILRemoveLastID(void* pidl) {
+  if (!pidl) return 0;
+  u8* p = (u8*)pidl;
+  u16 first_cb = 0;
+  memcpy(&first_cb, p, 2);
+  if (first_cb == 0) return 0;
+  u8* last = (u8*)shell_ILFindLastID(pidl);
+  last[0] = 0;
+  last[1] = 0;
+  return 1;
+}
+
+void* TRT_GUEST_ABI shell_ILClone(const void* pidl) {
+  if (!pidl) return nullptr;
+  const u32 sz = shell_ILGetSize(pidl);
+  void* out = malloc(sz);
+  if (!out) return nullptr;
+  memcpy(out, pidl, sz);
+  return out;
+}
+
+void* TRT_GUEST_ABI shell_ILCloneFirst(const void* pidl) {
+  if (!pidl) return nullptr;
+  u16 cb = 0;
+  memcpy(&cb, pidl, 2);
+  u8* out = (u8*)malloc((size_t)cb + 2);
+  if (!out) return nullptr;
+  if (cb) memcpy(out, pidl, cb);
+  out[cb] = 0;
+  out[cb + 1] = 0;
+  return out;
+}
+
+void* TRT_GUEST_ABI shell_ILCombine(const void* pidl1, const void* pidl2) {
+  if (!pidl1 && !pidl2) return nullptr;
+  if (!pidl1) return shell_ILClone(pidl2);
+  if (!pidl2) return shell_ILClone(pidl1);
+  const u32 sz1 = shell_ILGetSize(pidl1);
+  const u32 sz2 = shell_ILGetSize(pidl2);
+  const u32 prefix = sz1 >= 2 ? sz1 - 2 : 0;
+  u8* out = (u8*)malloc((size_t)prefix + sz2);
+  if (!out) return nullptr;
+  if (prefix) memcpy(out, pidl1, prefix);
+  memcpy(out + prefix, pidl2, sz2);
+  return out;
+}
+
+int TRT_GUEST_ABI shell_ILIsEqual(const void* pidl1, const void* pidl2) {
+  if (pidl1 == pidl2) return 1;
+  if (!pidl1 || !pidl2) return 0;
+  const u32 sz1 = shell_ILGetSize(pidl1);
+  const u32 sz2 = shell_ILGetSize(pidl2);
+  if (sz1 != sz2) return 0;
+  return memcmp(pidl1, pidl2, sz1) == 0 ? 1 : 0;
+}
+
+void* TRT_GUEST_ABI shell_ILFindChild(const void* parent, const void* child) {
+  if (!parent || !child) return nullptr;
+  const u8* p1 = (const u8*)parent;
+  const u8* p2 = (const u8*)child;
+  for (u32 guard = 0; guard < 4096; ++guard) {
+    u16 cb1 = 0, cb2 = 0;
+    memcpy(&cb1, p1, 2);
+    memcpy(&cb2, p2, 2);
+    if (cb1 == 0) return (void*)p2;
+    if (cb1 != cb2 || memcmp(p1, p2, cb1) != 0) return nullptr;
+    p1 += cb1;
+    p2 += cb2;
+  }
+  return nullptr;
+}
+
+int TRT_GUEST_ABI shell_ILIsParent(const void* parent, const void* child,
+                                   int immediate) {
+  const u8* rem = (const u8*)shell_ILFindChild(parent, child);
+  if (!rem) return 0;
+  u16 cb = 0;
+  memcpy(&cb, rem, 2);
+  if (cb == 0) return 0;  // equal is not parent
+  if (!immediate) return 1;
+  u16 next_cb = 0;
+  memcpy(&next_cb, rem + cb, 2);
+  return next_cb == 0 ? 1 : 0;
+}
+
+void* TRT_GUEST_ABI shell_ILCreateFromPathW(const u16* path) {
+  if (!path || !path[0]) return nullptr;
+  char p8[k_max_path];
+  u32 i = 0;
+  for (; path[i] && i + 1 < k_max_path; ++i) p8[i] = (char)(path[i] & 0x7Fu);
+  p8[i] = 0;
+  return pidl_from_path(p8);
+}
+
+void* TRT_GUEST_ABI shell_ILCreateFromPathA(const char* path) {
+  if (!path || !path[0]) return nullptr;
+  return pidl_from_path(path);
+}
+
+int TRT_GUEST_ABI shell_SHILCreateFromPath(const u16* path, void** ppidl,
+                                           u32* rgfln_out) {
+  if (!path || !ppidl) return E_INVALIDARG_;
+  *ppidl = shell_ILCreateFromPathW(path);
+  if (!*ppidl) return (int)0x8007000Eu;  // E_OUTOFMEMORY
+  if (rgfln_out) *rgfln_out = 0;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI shell_SHGetKnownFolderIDList(const u8* rfid, u32 flags,
+                                               void* token, void** ppidl) {
+  (void)flags; (void)token;
+  if (!rfid || !ppidl) return E_INVALIDARG_;
+  *ppidl = nullptr;
+  char p8[k_max_path];
+  if (knownfolder_path(rfid, p8, sizeof(p8)) != 0) return E_FAIL_;
+  ensure_dir(p8);
+  *ppidl = pidl_from_path(p8);
+  return *ppidl ? S_OK_ : (int)0x8007000Eu;
+}
+
+int TRT_GUEST_ABI shell_SHGetFolderPathAndSubDirW(void* hwnd, u32 csidl,
+                                                  void* token, u32 flags,
+                                                  const u16* subdir,
+                                                  u16* path_out) {
+  if (!path_out) return E_INVALIDARG_;
+  const int hr = shell_SHGetFolderPathW(hwnd, csidl, token, flags, path_out);
+  if (hr != S_OK_) return hr;
+  if (subdir && subdir[0]) {
+    u32 len = 0;
+    while (path_out[len] && len < k_max_path - 1) ++len;
+    if (len > 0 && path_out[len - 1] != '\\' && path_out[len - 1] != '/' &&
+        len + 1 < k_max_path) {
+      path_out[len++] = '\\';
+    }
+    const u16* s = subdir;
+    while (*s == '\\' || *s == '/') ++s;
+    while (*s && len + 1 < k_max_path) path_out[len++] = *s++;
+    path_out[len] = 0;
+    if ((csidl | flags) & CSIDL_FLAG_CREATE) {
+      char p8[k_max_path];
+      u32 i = 0;
+      for (; path_out[i] && i + 1 < k_max_path; ++i)
+        p8[i] = (char)(path_out[i] & 0x7Fu);
+      p8[i] = 0;
+      ensure_dir(p8);
+    }
+  }
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI shell_SHGetFolderPathAndSubDirA(void* hwnd, u32 csidl,
+                                                  void* token, u32 flags,
+                                                  const char* subdir,
+                                                  char* path_out) {
+  if (!path_out) return E_INVALIDARG_;
+  u16 wsub[k_max_path];
+  u16 wout[k_max_path];
+  if (subdir) {
+    utf8_to_utf16(subdir, wsub, k_max_path);
+  } else {
+    wsub[0] = 0;
+  }
+  const int hr = shell_SHGetFolderPathAndSubDirW(
+      hwnd, csidl, token, flags, subdir ? wsub : nullptr, wout);
+  if (hr != S_OK_) return hr;
+  u32 i = 0;
+  for (; wout[i] && i + 1 < k_max_path; ++i) path_out[i] = (char)(wout[i] & 0x7Fu);
+  path_out[i] = 0;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI shell_SHGetPathFromIDListEx(const void* pidl, u16* path,
+                                              u32 cch, u32 opts) {
+  (void)opts;
+  if (!pidl || !path || cch == 0) return 0;
+  path[0] = 0;
+  char p8[k_max_path];
+  if (pidl_to_path(pidl, p8, sizeof(p8)) != 0) return 0;
+  utf8_to_utf16(p8, path, cch);
+  return 1;
+}
+
+int TRT_GUEST_ABI shell_SHCreateDirectory(void* hwnd, const u16* path) {
+  return shell_SHCreateDirectoryExW(hwnd, path, nullptr);
+}
+
+void* TRT_GUEST_ABI shell_SHAlloc(u64 cb) {
+  return malloc((size_t)(cb ? cb : 1));
+}
+
+void TRT_GUEST_ABI shell_SHFree(void* p) {
+  free(p);
+}
+
+void TRT_GUEST_ABI shell_SHFreeNameMappings(void* h) {
+  (void)h;
+}
+
+int TRT_GUEST_ABI shell_IsUserAnAdmin(void) {
+  return 0;  // MSIX UWP sandbox runs as standard non-elevated user
+}
+
+u32 TRT_GUEST_ABI shell_SHRestricted(u32 rest) {
+  (void)rest;
+  return 0;  // No Group Policy shell restrictions active in MSIX
+}
+
+static bool lookup_msix_env(const char* name, char* out, u32 cap) {
+  struct { const char* k; const char* v; } defaults[] = {
+      {"USERPROFILE", "C:\\users\\player"},
+      {"APPDATA", "C:\\users\\player\\AppData\\Roaming"},
+      {"LOCALAPPDATA", "C:\\users\\player\\AppData\\Local"},
+      {"PROGRAMDATA", "C:\\ProgramData"},
+      {"ALLUSERSPROFILE", "C:\\ProgramData"},
+      {"PROGRAMFILES", "C:\\Program Files"},
+      {"PROGRAMFILES(X86)", "C:\\Program Files (x86)"},
+      {"WINDIR", "C:\\Windows"},
+      {"SYSTEMROOT", "C:\\Windows"},
+      {"TEMP", "C:\\users\\player\\AppData\\Local\\Temp"},
+      {"TMP", "C:\\users\\player\\AppData\\Local\\Temp"},
+      {"HOMEDRIVE", "C:"},
+      {"HOMEPATH", "\\users\\player"},
+      {"SYSTEMDRIVE", "C:"},
+  };
+  for (u32 i = 0; i < sizeof(defaults) / sizeof(defaults[0]); ++i) {
+    const char* a = name;
+    const char* b = defaults[i].k;
+    bool eq = true;
+    while (*a || *b) {
+      char ca = *a++, cb = *b++;
+      if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+      if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+      if (ca != cb) { eq = false; break; }
+    }
+    if (eq) {
+      snprintf(out, cap, "%s", defaults[i].v);
+      return true;
+    }
+  }
+  const char* ev = getenv(name);
+  if (ev && ev[0]) {
+    snprintf(out, cap, "%s", ev);
+    return true;
+  }
+  return false;
+}
+
+u32 TRT_GUEST_ABI shell_DoEnvironmentSubstA(char* psz_src, u32 cch_src) {
+  if (!psz_src || cch_src == 0) return 0;
+  std::string out;
+  out.reserve(cch_src);
+  for (const char* p = psz_src; *p;) {
+    if (*p == '%') {
+      const char* end = strchr(p + 1, '%');
+      if (end && end > p + 1 && (size_t)(end - (p + 1)) < 128) {
+        char var[128];
+        const size_t vlen = (size_t)(end - (p + 1));
+        memcpy(var, p + 1, vlen);
+        var[vlen] = 0;
+        char val[k_max_path];
+        if (lookup_msix_env(var, val, sizeof(val))) {
+          out.append(val);
+          p = end + 1;
+          continue;
+        }
+      }
+    }
+    out.push_back(*p++);
+  }
+  if (out.size() + 1 > cch_src) {
+    return (u32)(strlen(psz_src) & 0xFFFFu);  // HIWORD=FALSE, LOWORD=orig len
+  }
+  memcpy(psz_src, out.c_str(), out.size() + 1);
+  return 0x00010000u | (u32)(out.size() & 0xFFFFu);  // HIWORD=TRUE
+}
+
+u32 TRT_GUEST_ABI shell_DoEnvironmentSubstW(u16* psz_src, u32 cch_src) {
+  if (!psz_src || cch_src == 0) return 0;
+  char buf[2048];
+  u32 i = 0;
+  for (; psz_src[i] && i + 1 < sizeof(buf); ++i)
+    buf[i] = (char)(psz_src[i] & 0x7Fu);
+  buf[i] = 0;
+  const u32 cap = cch_src < sizeof(buf) ? cch_src : (u32)sizeof(buf);
+  const u32 res = shell_DoEnvironmentSubstA(buf, cap);
+  if ((res >> 16) != 0) {
+    utf8_to_utf16(buf, psz_src, cch_src);
+  }
+  return res;
+}
+
+void* TRT_GUEST_ABI shell_FindExecutableW(const u16* file, const u16* dir,
+                                          u16* result) {
+  if (!result) return (void*)(uintptr_t)2;  // SE_ERR_FNF
+  result[0] = 0;
+  if (!file || !file[0]) return (void*)(uintptr_t)2;
+  u16 candidate[k_max_path];
+  u32 n = 0;
+  if (dir && dir[0] && file[0] != '\\' && file[0] != '/' &&
+      !(file[1] == ':')) {
+    for (u32 i = 0; dir[i] && n + 1 < k_max_path; ++i) candidate[n++] = dir[i];
+    if (n > 0 && candidate[n - 1] != '\\' && candidate[n - 1] != '/' &&
+        n + 1 < k_max_path)
+      candidate[n++] = '\\';
+  }
+  for (u32 i = 0; file[i] && n + 1 < k_max_path; ++i) candidate[n++] = file[i];
+  candidate[n] = 0;
+  char host[1024];
+  if (trt_vfs_resolve_utf16(candidate, host, sizeof(host)) != 0)
+    return (void*)(uintptr_t)2;
+#ifdef _WIN32
+  struct _stat st;
+  if (_stat(host, &st) != 0) return (void*)(uintptr_t)2;
+#else
+  struct stat st;
+  if (stat(host, &st) != 0) return (void*)(uintptr_t)2;
+#endif
+  // Copy resolved guest path to result
+  for (u32 i = 0; i <= n; ++i) result[i] = candidate[i];
+  return (void*)(uintptr_t)33;  // > 32 indicates success
+}
+
+void* TRT_GUEST_ABI shell_FindExecutableA(const char* file, const char* dir,
+                                          char* result) {
+  if (!result) return (void*)(uintptr_t)2;
+  result[0] = 0;
+  if (!file || !file[0]) return (void*)(uintptr_t)2;
+  u16 wf[k_max_path], wd[k_max_path], wr[k_max_path];
+  utf8_to_utf16(file, wf, k_max_path);
+  if (dir) utf8_to_utf16(dir, wd, k_max_path);
+  void* r = shell_FindExecutableW(wf, dir ? wd : nullptr, wr);
+  if ((uintptr_t)r > 32) {
+    u32 i = 0;
+    for (; wr[i] && i + 1 < k_max_path; ++i) result[i] = (char)(wr[i] & 0x7Fu);
+    result[i] = 0;
+  }
+  return r;
+}
+
+struct sh_query_rb_info {
+  u32 cbSize;
+  i64 i64Size;
+  i64 i64NumItems;
+};
+
+int TRT_GUEST_ABI shell_SHQueryRecycleBinW(const u16* root,
+                                           sh_query_rb_info* info) {
+  (void)root;
+  if (!info || info->cbSize < sizeof(sh_query_rb_info)) return E_INVALIDARG_;
+  info->i64Size = 0;
+  info->i64NumItems = 0;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI shell_SHQueryRecycleBinA(const char* root,
+                                           sh_query_rb_info* info) {
+  (void)root;
+  if (!info || info->cbSize < sizeof(sh_query_rb_info)) return E_INVALIDARG_;
+  info->i64Size = 0;
+  info->i64NumItems = 0;
+  return S_OK_;
+}
+
 int TRT_GUEST_ABI shell_SHGetSpecialFolderLocation(void* hwnd, int csidl,
                                                    void** ppidl) {
   return shell_SHGetFolderLocation(hwnd, csidl, nullptr, 0, ppidl);
@@ -1467,6 +1873,16 @@ int TRT_GUEST_ABI shell_SHGetSpecialFolderLocation(void* hwnd, int csidl,
 
 extern "C" {
 int TRT_STDCALL trt_GetDiskFreeSpaceExW(const u16*, u64*, u64*, u64*);
+static int TRT_GUEST_ABI shell_SHGetDiskFreeSpaceExA(const char* dir, u64* avail,
+                                                     u64* total, u64* free_b) {
+  u16 wdir[k_max_path];
+  if (dir) {
+    utf8_to_utf16(dir, wdir, k_max_path);
+    return trt_GetDiskFreeSpaceExW(wdir, avail, total, free_b);
+  }
+  return trt_GetDiskFreeSpaceExW(nullptr, avail, total, free_b);
+}
+
 
 int trt_bridge_register_shell(void) {
   static const trt_named_fn k_fns[] = {
@@ -1527,6 +1943,37 @@ int trt_bridge_register_shell(void) {
   static const trt_named_fn k_shell_only[] = {
       {"SHGetDiskFreeSpaceExW", (void*)&trt_GetDiskFreeSpaceExW},
       {"SHGetSettings", (void*)&shell_SHGetSettings},
+      {"ILGetSize", (void*)&shell_ILGetSize},
+      {"ILGetNext", (void*)&shell_ILGetNext},
+      {"ILFindLastID", (void*)&shell_ILFindLastID},
+      {"ILRemoveLastID", (void*)&shell_ILRemoveLastID},
+      {"ILClone", (void*)&shell_ILClone},
+      {"ILCloneFirst", (void*)&shell_ILCloneFirst},
+      {"ILCombine", (void*)&shell_ILCombine},
+      {"ILIsEqual", (void*)&shell_ILIsEqual},
+      {"ILIsParent", (void*)&shell_ILIsParent},
+      {"ILFindChild", (void*)&shell_ILFindChild},
+      {"ILCreateFromPathW", (void*)&shell_ILCreateFromPathW},
+      {"ILCreateFromPathA", (void*)&shell_ILCreateFromPathA},
+      {"SHILCreateFromPath", (void*)&shell_SHILCreateFromPath},
+      {"SHGetKnownFolderIDList", (void*)&shell_SHGetKnownFolderIDList},
+      {"SHGetFolderPathAndSubDirW", (void*)&shell_SHGetFolderPathAndSubDirW},
+      {"SHGetFolderPathAndSubDirA", (void*)&shell_SHGetFolderPathAndSubDirA},
+      {"SHGetPathFromIDListEx", (void*)&shell_SHGetPathFromIDListEx},
+      {"SHCreateDirectory", (void*)&shell_SHCreateDirectory},
+      {"SHGetDiskFreeSpaceExA", (void*)&shell_SHGetDiskFreeSpaceExA},
+      {"SHGetDiskFreeSpaceA", (void*)&shell_SHGetDiskFreeSpaceExA},
+      {"SHAlloc", (void*)&shell_SHAlloc},
+      {"SHFree", (void*)&shell_SHFree},
+      {"SHFreeNameMappings", (void*)&shell_SHFreeNameMappings},
+      {"IsUserAnAdmin", (void*)&shell_IsUserAnAdmin},
+      {"SHRestricted", (void*)&shell_SHRestricted},
+      {"DoEnvironmentSubstW", (void*)&shell_DoEnvironmentSubstW},
+      {"DoEnvironmentSubstA", (void*)&shell_DoEnvironmentSubstA},
+      {"FindExecutableW", (void*)&shell_FindExecutableW},
+      {"FindExecutableA", (void*)&shell_FindExecutableA},
+      {"SHQueryRecycleBinW", (void*)&shell_SHQueryRecycleBinW},
+      {"SHQueryRecycleBinA", (void*)&shell_SHQueryRecycleBinA},
   };
   trt_module_register("shell32.dll", TRT_ROUTE_BUILTIN, k_shell_only,
                       (int)(sizeof(k_shell_only) / sizeof(k_shell_only[0])));

@@ -128,8 +128,19 @@ static int g_subclass_count = 0;
 int TRT_GUEST_ABI trt_SetWindowSubclass(void* hwnd, void* proc, u64 id,
                                         u64 refdata) {
   if (!hwnd || !proc) return 0;
-  if (g_subclass_count < (int)(sizeof(g_subclasses) / sizeof(g_subclasses[0]))) {
-    sub_class& s = g_subclasses[g_subclass_count++];
+  int free_slot = -1;
+  for (int i = 0; i < g_subclass_count; ++i) {
+    if (g_subclasses[i].used && g_subclasses[i].hwnd == hwnd &&
+        g_subclasses[i].proc == proc && g_subclasses[i].id == id) {
+      g_subclasses[i].refdata = refdata;
+      return 1;
+    }
+    if (!g_subclasses[i].used && free_slot < 0) free_slot = i;
+  }
+  const int cap = (int)(sizeof(g_subclasses) / sizeof(g_subclasses[0]));
+  int idx = free_slot >= 0 ? free_slot : (g_subclass_count < cap ? g_subclass_count++ : -1);
+  if (idx >= 0) {
+    sub_class& s = g_subclasses[idx];
     s.hwnd = hwnd;
     s.proc = proc;
     s.id = id;
@@ -466,6 +477,432 @@ static int TRT_GUEST_ABI trt_ImageList_GetIconSize(void* himl, int* cx, int* cy)
   return trt_ImageList_GetIconSize2(himl, cx, cy);
 }
 
+
+// ---- Wine POSIX-to-MSIX comctl32 export completion (Lane 6) ----------------
+
+int TRT_GUEST_ABI trt_GetWindowSubclass(void* hwnd, void* proc, u64 id,
+                                        u64* refdata) {
+  if (!hwnd || !proc) return 0;
+  for (int i = 0; i < g_subclass_count; ++i) {
+    if (g_subclasses[i].used && g_subclasses[i].hwnd == hwnd &&
+        g_subclasses[i].proc == proc && g_subclasses[i].id == id) {
+      if (refdata) *refdata = g_subclasses[i].refdata;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int TRT_GUEST_ABI trt_ImageList_AddIcon(void* himl, void* hicon) {
+  return trt_ImageList_ReplaceIcon(himl, -1, hicon);
+}
+
+void* TRT_GUEST_ABI trt_ImageList_Duplicate(void* himl) {
+  auto* src_l = (trt_imagelist*)himl;
+  if (!il_valid(src_l)) return nullptr;
+  auto* dst = (trt_imagelist*)trt_ImageList_Create(
+      src_l->cx, src_l->cy, src_l->flags, src_l->count, 4);
+  if (!dst) return nullptr;
+  dst->bkcolor = src_l->bkcolor;
+  for (int i = 0; i < 4; ++i) dst->overlay[i] = src_l->overlay[i];
+  if (src_l->count > 0) {
+    if (!il_grow(dst, src_l->count)) {
+      trt_ImageList_Destroy(dst);
+      return nullptr;
+    }
+    for (int i = 0; i < src_l->count; ++i) dst->icons[i] = src_l->icons[i];
+    dst->count = src_l->count;
+  }
+  return dst;
+}
+
+int TRT_GUEST_ABI trt_ImageList_Copy(void* himl_dst, int i_dst, void* himl_src,
+                                     int i_src, u32 flags) {
+  auto* dst = (trt_imagelist*)himl_dst;
+  auto* src_l = (trt_imagelist*)himl_src;
+  if (!il_valid(dst) || !il_valid(src_l)) return 0;
+  if (i_dst < 0 || i_dst >= dst->count || i_src < 0 || i_src >= src_l->count)
+    return 0;
+  if (flags & 1u) {  // ILCF_SWAP
+    void* tmp = dst->icons[i_dst];
+    dst->icons[i_dst] = src_l->icons[i_src];
+    src_l->icons[i_src] = tmp;
+  } else {  // ILCF_MOVE (copy)
+    dst->icons[i_dst] = src_l->icons[i_src];
+  }
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_ImageList_GetImageRect(void* himl, int i, int* rc) {
+  auto* l = (trt_imagelist*)himl;
+  if (!il_valid(l) || !rc || i < 0 || i >= l->count) return 0;
+  rc[0] = 0;
+  rc[1] = 0;
+  rc[2] = l->cx;
+  rc[3] = l->cy;
+  return 1;
+}
+
+u32 TRT_GUEST_ABI trt_ImageList_GetFlags(void* himl) {
+  auto* l = (trt_imagelist*)himl;
+  if (!il_valid(l)) return 0;
+  return l->flags;
+}
+
+int TRT_GUEST_ABI trt_ImageList_SetFlags(void* himl, u32 flags) {
+  auto* l = (trt_imagelist*)himl;
+  if (!il_valid(l)) return 0;
+  l->flags = flags;
+  l->count = 0;
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_ImageList_SetOverlayImage(void* himl, int i_image,
+                                                int i_overlay) {
+  auto* l = (trt_imagelist*)himl;
+  if (!il_valid(l) || i_overlay < 1 || i_overlay > 15) return 0;
+  if (i_image < 0 || i_image >= l->count) return 0;
+  if (i_overlay <= 4) l->overlay[i_overlay - 1] = i_image;
+  return 1;
+}
+
+void* TRT_GUEST_ABI trt_ImageList_GetDragImage(int* pt, int* pt_hotspot) {
+  if (!g_drag_himl) return nullptr;
+  if (pt) { pt[0] = g_drag_x; pt[1] = g_drag_y; }
+  if (pt_hotspot) { pt_hotspot[0] = 0; pt_hotspot[1] = 0; }
+  return g_drag_himl;
+}
+
+int TRT_GUEST_ABI trt_ImageList_DrawIndirect(const void* pimldp) {
+  if (!pimldp) return 0;
+  const u32 cb = *(const u32*)pimldp;
+  if (cb < 40) return 0;
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_ImageList_Replace(void* himl, int i, void* hbm_img,
+                                        void* hbm_mask) {
+  (void)hbm_img; (void)hbm_mask;
+  auto* l = (trt_imagelist*)himl;
+  if (!il_valid(l) || i < 0 || i >= l->count) return 0;
+  l->icons[i] = trt_user32_icon_alloc(l->cx, l->cy);
+  return 1;
+}
+
+// ---- DPA (Dynamic Pointer Array) — Wine dlls/comctl32/dpa.c ----------------
+struct trt_dpa {
+  int count;
+  void** ptrs;
+  void* heap;
+  int cap;
+  int grow;
+};
+
+void* TRT_GUEST_ABI trt_DPA_CreateEx(int grow, void* heap) {
+  auto* d = (trt_dpa*)calloc(1, sizeof(trt_dpa));
+  if (!d) return nullptr;
+  d->grow = grow > 0 ? grow : 8;
+  d->heap = heap;
+  return d;
+}
+
+void* TRT_GUEST_ABI trt_DPA_Create(int grow) {
+  return trt_DPA_CreateEx(grow, nullptr);
+}
+
+int TRT_GUEST_ABI trt_DPA_Grow(void* hdpa, int need) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d) return 0;
+  if (need <= d->cap) return 1;
+  int grow = d->grow > 0 ? d->grow : 8;
+  int nc = ((need + grow - 1) / grow) * grow;
+  if (nc < need) nc = need;
+  void** np = (void**)realloc(d->ptrs, (size_t)nc * sizeof(void*));
+  if (!np) return 0;
+  for (int i = d->cap; i < nc; ++i) np[i] = nullptr;
+  d->ptrs = np;
+  d->cap = nc;
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_DPA_Destroy(void* hdpa) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d) return 1;
+  free(d->ptrs);
+  free(d);
+  return 1;
+}
+
+void TRT_GUEST_ABI trt_DPA_EnumCallback(void* hdpa, void* cb, void* data) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || !cb) return;
+  typedef int (TRT_GUEST_ABI * fn_enum)(void*, void*);
+  const fn_enum fn = (fn_enum)cb;
+  for (int i = 0; i < d->count; ++i) {
+    if (!fn(d->ptrs[i], data)) break;
+  }
+}
+
+void TRT_GUEST_ABI trt_DPA_DestroyCallback(void* hdpa, void* cb, void* data) {
+  trt_DPA_EnumCallback(hdpa, cb, data);
+  trt_DPA_Destroy(hdpa);
+}
+
+void* TRT_GUEST_ABI trt_DPA_Clone(void* hdpa, void* hdpa_new) {
+  auto* src_d = (trt_dpa*)hdpa;
+  if (!src_d) return nullptr;
+  auto* dst = hdpa_new ? (trt_dpa*)hdpa_new
+                       : (trt_dpa*)trt_DPA_CreateEx(src_d->grow, src_d->heap);
+  if (!dst) return nullptr;
+  if (src_d->count > 0) {
+    if (!trt_DPA_Grow(dst, src_d->count)) {
+      if (!hdpa_new) trt_DPA_Destroy(dst);
+      return nullptr;
+    }
+    memcpy(dst->ptrs, src_d->ptrs, (size_t)src_d->count * sizeof(void*));
+  }
+  dst->count = src_d->count;
+  return dst;
+}
+
+void* TRT_GUEST_ABI trt_DPA_GetPtr(void* hdpa, i64 idx) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || idx < 0 || idx >= d->count) return nullptr;
+  return d->ptrs[idx];
+}
+
+int TRT_GUEST_ABI trt_DPA_GetPtrIndex(void* hdpa, const void* ptr) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d) return -1;
+  for (int i = 0; i < d->count; ++i) {
+    if (d->ptrs[i] == ptr) return i;
+  }
+  return -1;
+}
+
+int TRT_GUEST_ABI trt_DPA_InsertPtr(void* hdpa, int idx, void* ptr) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || idx < 0) return -1;
+  if (idx > d->count) idx = d->count;
+  if (!trt_DPA_Grow(d, d->count + 1)) return -1;
+  if (idx < d->count) {
+    memmove(&d->ptrs[idx + 1], &d->ptrs[idx],
+            (size_t)(d->count - idx) * sizeof(void*));
+  }
+  d->ptrs[idx] = ptr;
+  d->count++;
+  return idx;
+}
+
+int TRT_GUEST_ABI trt_DPA_SetPtr(void* hdpa, int idx, void* ptr) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || idx < 0) return 0;
+  if (idx >= d->count) {
+    if (!trt_DPA_Grow(d, idx + 1)) return 0;
+    for (int i = d->count; i < idx; ++i) d->ptrs[i] = nullptr;
+    d->count = idx + 1;
+  }
+  d->ptrs[idx] = ptr;
+  return 1;
+}
+
+void* TRT_GUEST_ABI trt_DPA_DeletePtr(void* hdpa, int idx) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || idx < 0 || idx >= d->count) return nullptr;
+  void* old = d->ptrs[idx];
+  if (idx + 1 < d->count) {
+    memmove(&d->ptrs[idx], &d->ptrs[idx + 1],
+            (size_t)(d->count - idx - 1) * sizeof(void*));
+  }
+  d->count--;
+  return old;
+}
+
+int TRT_GUEST_ABI trt_DPA_DeleteAllPtrs(void* hdpa) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d) return 0;
+  d->count = 0;
+  return 1;
+}
+
+typedef int (TRT_GUEST_ABI * fn_dpa_cmp)(void*, void*, i64);
+
+static void dpa_mergesort(void** arr, void** tmp, int lo, int hi,
+                          fn_dpa_cmp cmp, i64 lparam) {
+  if (hi - lo <= 1) return;
+  const int mid = lo + (hi - lo) / 2;
+  dpa_mergesort(arr, tmp, lo, mid, cmp, lparam);
+  dpa_mergesort(arr, tmp, mid, hi, cmp, lparam);
+  int i = lo, j = mid, k = lo;
+  while (i < mid && j < hi) {
+    if (cmp(arr[i], arr[j], lparam) <= 0) tmp[k++] = arr[i++];
+    else tmp[k++] = arr[j++];
+  }
+  while (i < mid) tmp[k++] = arr[i++];
+  while (j < hi) tmp[k++] = arr[j++];
+  for (int x = lo; x < hi; ++x) arr[x] = tmp[x];
+}
+
+int TRT_GUEST_ABI trt_DPA_Sort(void* hdpa, void* cmp, i64 lparam) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || !cmp) return 0;
+  if (d->count <= 1) return 1;
+  void** tmp = (void**)malloc((size_t)d->count * sizeof(void*));
+  if (!tmp) return 0;
+  dpa_mergesort(d->ptrs, tmp, 0, d->count, (fn_dpa_cmp)cmp, lparam);
+  free(tmp);
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_DPA_Search(void* hdpa, void* find, int start,
+                                 void* cmp, i64 lparam, u32 options) {
+  auto* d = (trt_dpa*)hdpa;
+  if (!d || !cmp) return -1;
+  if (start < 0) start = 0;
+  const fn_dpa_cmp fn = (fn_dpa_cmp)cmp;
+  if (options & 1u) {  // DPAS_SORTED
+    int lo = start, hi = d->count - 1;
+    while (lo <= hi) {
+      int mid = lo + (hi - lo) / 2;
+      int c = fn(find, d->ptrs[mid], lparam);
+      if (c == 0) return mid;
+      if (c < 0) hi = mid - 1;
+      else lo = mid + 1;
+    }
+    if (options & 2u) return lo;  // DPAS_INSERTBEFORE
+    if (options & 4u) return lo;  // DPAS_INSERTAFTER
+    return -1;
+  }
+  for (int i = start; i < d->count; ++i) {
+    if (fn(find, d->ptrs[i], lparam) == 0) return i;
+  }
+  return -1;
+}
+
+// ---- DSA (Dynamic Structure Array) — Wine dlls/comctl32/dsa.c --------------
+struct trt_dsa {
+  int count;
+  u8* data;
+  int cap;
+  int item_size;
+  int grow;
+};
+
+void* TRT_GUEST_ABI trt_DSA_Create(int item_size, int grow) {
+  if (item_size <= 0) return nullptr;
+  auto* d = (trt_dsa*)calloc(1, sizeof(trt_dsa));
+  if (!d) return nullptr;
+  d->item_size = item_size;
+  d->grow = grow > 0 ? grow : 8;
+  return d;
+}
+
+static int dsa_grow(trt_dsa* d, int need) {
+  if (need <= d->cap) return 1;
+  int grow = d->grow > 0 ? d->grow : 8;
+  int nc = ((need + grow - 1) / grow) * grow;
+  if (nc < need) nc = need;
+  u8* nd = (u8*)realloc(d->data, (size_t)nc * (size_t)d->item_size);
+  if (!nd) return 0;
+  d->data = nd;
+  d->cap = nc;
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_DSA_Destroy(void* hdsa) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d) return 1;
+  free(d->data);
+  free(d);
+  return 1;
+}
+
+void TRT_GUEST_ABI trt_DSA_EnumCallback(void* hdsa, void* cb, void* data) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d || !cb) return;
+  typedef int (TRT_GUEST_ABI * fn_enum)(void*, void*);
+  const fn_enum fn = (fn_enum)cb;
+  for (int i = 0; i < d->count; ++i) {
+    if (!fn(d->data + (size_t)i * (size_t)d->item_size, data)) break;
+  }
+}
+
+void TRT_GUEST_ABI trt_DSA_DestroyCallback(void* hdsa, void* cb, void* data) {
+  trt_DSA_EnumCallback(hdsa, cb, data);
+  trt_DSA_Destroy(hdsa);
+}
+
+int TRT_GUEST_ABI trt_DSA_GetItem(void* hdsa, int idx, void* out) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d || !out || idx < 0 || idx >= d->count) return 0;
+  memcpy(out, d->data + (size_t)idx * (size_t)d->item_size, (size_t)d->item_size);
+  return 1;
+}
+
+void* TRT_GUEST_ABI trt_DSA_GetItemPtr(void* hdsa, int idx) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d || idx < 0 || idx >= d->count) return nullptr;
+  return d->data + (size_t)idx * (size_t)d->item_size;
+}
+
+int TRT_GUEST_ABI trt_DSA_InsertItem(void* hdsa, int idx, const void* item) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d || !item || idx < 0) return -1;
+  if (idx > d->count) idx = d->count;
+  if (!dsa_grow(d, d->count + 1)) return -1;
+  if (idx < d->count) {
+    memmove(d->data + (size_t)(idx + 1) * (size_t)d->item_size,
+            d->data + (size_t)idx * (size_t)d->item_size,
+            (size_t)(d->count - idx) * (size_t)d->item_size);
+  }
+  memcpy(d->data + (size_t)idx * (size_t)d->item_size, item, (size_t)d->item_size);
+  d->count++;
+  return idx;
+}
+
+int TRT_GUEST_ABI trt_DSA_SetItem(void* hdsa, int idx, const void* item) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d || !item || idx < 0) return 0;
+  if (idx >= d->count) {
+    if (!dsa_grow(d, idx + 1)) return 0;
+    memset(d->data + (size_t)d->count * (size_t)d->item_size, 0,
+           (size_t)(idx - d->count) * (size_t)d->item_size);
+    d->count = idx + 1;
+  }
+  memcpy(d->data + (size_t)idx * (size_t)d->item_size, item, (size_t)d->item_size);
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_DSA_DeleteItem(void* hdsa, int idx) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d || idx < 0 || idx >= d->count) return 0;
+  if (idx + 1 < d->count) {
+    memmove(d->data + (size_t)idx * (size_t)d->item_size,
+            d->data + (size_t)(idx + 1) * (size_t)d->item_size,
+            (size_t)(d->count - idx - 1) * (size_t)d->item_size);
+  }
+  d->count--;
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_DSA_DeleteAllItems(void* hdsa) {
+  auto* d = (trt_dsa*)hdsa;
+  if (!d) return 0;
+  d->count = 0;
+  return 1;
+}
+
+// ---- MUI language helpers --------------------------------------------------
+static u16 g_mui_lang = 0x0409u;  // en-US
+
+void TRT_GUEST_ABI trt_InitMUILanguage(u16 lang) {
+  g_mui_lang = lang ? lang : 0x0409u;
+}
+
+u16 TRT_GUEST_ABI trt_GetMUILanguage(void) {
+  return g_mui_lang;
+}
+
 int trt_bridge_register_comctl(void) {
   static const trt_named_fn k_comctl32_fns[] = {
       {"ImageList_GetIconSize", (void*)&trt_ImageList_GetIconSize},
@@ -507,6 +944,44 @@ int trt_bridge_register_comctl(void) {
       {"SetWindowSubclass", (void*)&trt_SetWindowSubclass},
       {"RemoveWindowSubclass", (void*)&trt_RemoveWindowSubclass},
       {"DefSubclassProc", (void*)&trt_DefSubclassProc},
+      {"GetWindowSubclass", (void*)&trt_GetWindowSubclass},
+      {"ImageList_AddIcon", (void*)&trt_ImageList_AddIcon},
+      {"ImageList_Duplicate", (void*)&trt_ImageList_Duplicate},
+      {"ImageList_Copy", (void*)&trt_ImageList_Copy},
+      {"ImageList_GetImageRect", (void*)&trt_ImageList_GetImageRect},
+      {"ImageList_GetFlags", (void*)&trt_ImageList_GetFlags},
+      {"ImageList_SetFlags", (void*)&trt_ImageList_SetFlags},
+      {"ImageList_SetOverlayImage", (void*)&trt_ImageList_SetOverlayImage},
+      {"ImageList_GetDragImage", (void*)&trt_ImageList_GetDragImage},
+      {"ImageList_DrawIndirect", (void*)&trt_ImageList_DrawIndirect},
+      {"ImageList_Replace", (void*)&trt_ImageList_Replace},
+      {"DPA_Create", (void*)&trt_DPA_Create},
+      {"DPA_CreateEx", (void*)&trt_DPA_CreateEx},
+      {"DPA_Destroy", (void*)&trt_DPA_Destroy},
+      {"DPA_DestroyCallback", (void*)&trt_DPA_DestroyCallback},
+      {"DPA_Grow", (void*)&trt_DPA_Grow},
+      {"DPA_Clone", (void*)&trt_DPA_Clone},
+      {"DPA_GetPtr", (void*)&trt_DPA_GetPtr},
+      {"DPA_GetPtrIndex", (void*)&trt_DPA_GetPtrIndex},
+      {"DPA_InsertPtr", (void*)&trt_DPA_InsertPtr},
+      {"DPA_SetPtr", (void*)&trt_DPA_SetPtr},
+      {"DPA_DeletePtr", (void*)&trt_DPA_DeletePtr},
+      {"DPA_DeleteAllPtrs", (void*)&trt_DPA_DeleteAllPtrs},
+      {"DPA_EnumCallback", (void*)&trt_DPA_EnumCallback},
+      {"DPA_Sort", (void*)&trt_DPA_Sort},
+      {"DPA_Search", (void*)&trt_DPA_Search},
+      {"DSA_Create", (void*)&trt_DSA_Create},
+      {"DSA_Destroy", (void*)&trt_DSA_Destroy},
+      {"DSA_DestroyCallback", (void*)&trt_DSA_DestroyCallback},
+      {"DSA_GetItem", (void*)&trt_DSA_GetItem},
+      {"DSA_GetItemPtr", (void*)&trt_DSA_GetItemPtr},
+      {"DSA_InsertItem", (void*)&trt_DSA_InsertItem},
+      {"DSA_SetItem", (void*)&trt_DSA_SetItem},
+      {"DSA_DeleteItem", (void*)&trt_DSA_DeleteItem},
+      {"DSA_DeleteAllItems", (void*)&trt_DSA_DeleteAllItems},
+      {"DSA_EnumCallback", (void*)&trt_DSA_EnumCallback},
+      {"InitMUILanguage", (void*)&trt_InitMUILanguage},
+      {"GetMUILanguage", (void*)&trt_GetMUILanguage},
   };
   trt_module_register("comctl32.dll", TRT_ROUTE_BUILTIN, k_comctl32_fns,
                       (int)(sizeof(k_comctl32_fns) / sizeof(k_comctl32_fns[0])));

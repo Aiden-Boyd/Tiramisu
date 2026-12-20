@@ -18,6 +18,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <dirent.h>
+#endif
 
 extern "C" {
 // defined in vfs.cpp (C linkage)
@@ -25,6 +30,16 @@ int trt_vfs_resolve_utf16(const u16* guest_path, char* out, size_t out_cap);
 // defined in bridge_reg.cpp (C linkage)
 int TRT_GUEST_ABI trt_RegOpenKeyExA(u64, const char*, u32, u32, void**);
 int TRT_GUEST_ABI trt_RegQueryValueExA(u64, const char*, u32*, u32*, u8*, u32*);
+int TRT_GUEST_ABI trt_RegOpenKeyExW(u64, const u16*, u32, u32, void**);
+int TRT_GUEST_ABI trt_RegCreateKeyExA(u64, const char*, u32, char*, u32, u32, void*, void**, u32*);
+int TRT_GUEST_ABI trt_RegCreateKeyExW(u64, const u16*, u32, u16*, u32, u32, void*, void**, u32*);
+int TRT_GUEST_ABI trt_RegQueryValueExW(u64, const u16*, u32*, u32*, u8*, u32*);
+int TRT_GUEST_ABI trt_RegSetValueExA(u64, const char*, u32, u32, const u8*, u32);
+int TRT_GUEST_ABI trt_RegSetValueExW(u64, const u16*, u32, u32, const u8*, u32);
+int TRT_GUEST_ABI trt_RegDeleteValueA(u64, const char*);
+int TRT_GUEST_ABI trt_RegDeleteValueW(u64, const u16*);
+int TRT_GUEST_ABI trt_RegGetValueA(u64, const char*, const char*, u32, u32*, void*, u32*);
+int TRT_GUEST_ABI trt_RegGetValueW(u64, const u16*, const u16*, u32, u32*, void*, u32*);
 int TRT_GUEST_ABI trt_RegCloseKey(u64);
 void* TRT_STDCALL trt_LocalAlloc(u32 flags, u64 bytes);
 }
@@ -1717,6 +1732,1184 @@ void* TRT_GUEST_ABI shw_SHCreateMemStream(const u8* init, u32 size) {
   return s;
 }
 
+// ---- Wine POSIX-to-MSIX shlwapi export completion (Lane 6) -----------------
+
+static u16 ascii_lower_w(u16 c) {
+  return (c >= 'A' && c <= 'Z') ? (u16)(c + 32) : c;
+}
+static char ascii_lower_a(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+static void shw_a2w(const char* in, u16* out, u32 cap) {
+  if (!out || cap == 0) return;
+  if (!in) { out[0] = 0; return; }
+  u32 i = 0;
+  for (; in[i] && i + 1 < cap; ++i) out[i] = (u16)(u8)in[i];
+  out[i] = 0;
+}
+static void shw_w2a(const u16* in, char* out, u32 cap) {
+  if (!out || cap == 0) return;
+  if (!in) { out[0] = 0; return; }
+  u32 i = 0;
+  for (; in[i] && i + 1 < cap; ++i) out[i] = (char)(in[i] & 0x7Fu);
+  out[i] = 0;
+}
+
+// -- Path A/W twins & new Path* APIs --
+
+char* TRT_GUEST_ABI shw_PathCombineA(char* dst, const char* dir, const char* file) {
+  if (!dst) return nullptr;
+  u16 wdst[k_max_path], wdir[k_max_path], wfile[k_max_path];
+  if (dir) shw_a2w(dir, wdir, k_max_path);
+  if (file) shw_a2w(file, wfile, k_max_path);
+  if (!shw_PathCombineW(wdst, dir ? wdir : nullptr, file ? wfile : nullptr)) {
+    dst[0] = 0;
+    return nullptr;
+  }
+  shw_w2a(wdst, dst, k_max_path);
+  return dst;
+}
+
+int TRT_GUEST_ABI shw_PathCanonicalizeA(char* dst, const char* src) {
+  if (!dst || !src) return 0;
+  u16 wdst[k_max_path], wsrc[k_max_path];
+  shw_a2w(src, wsrc, k_max_path);
+  if (!shw_PathCanonicalizeW(wdst, wsrc)) return 0;
+  shw_w2a(wdst, dst, k_max_path);
+  return 1;
+}
+
+void TRT_GUEST_ABI shw_PathRemoveExtensionA(char* path) {
+  if (!path) return;
+  char* ext = (char*)shw_PathFindExtensionA(path);
+  if (ext && *ext) *ext = 0;
+}
+
+int TRT_GUEST_ABI shw_PathIsRelativeA(const char* path) {
+  if (!path) return 1;
+  u16 w[k_max_path];
+  shw_a2w(path, w, k_max_path);
+  return shw_PathIsRelativeW(w);
+}
+
+void TRT_GUEST_ABI shw_PathStripPathA(char* path) {
+  if (!path) return;
+  char* name = (char*)shw_PathFindFileNameA(path);
+  if (name && name != path) memmove(path, name, strlen(name) + 1);
+}
+
+int TRT_GUEST_ABI shw_PathGetDriveNumberA(const char* path) {
+  if (!path || !path[0] || path[1] != ':') return -1;
+  char c = path[0];
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a';
+  return -1;
+}
+
+int TRT_GUEST_ABI shw_PathAddExtensionW(u16* path, const u16* ext) {
+  if (!path) return 0;
+  const u16* cur = (u16*)shw_PathFindExtensionW(path);
+  if (cur && *cur) return 0;  // already has extension
+  static const u16 k_exe[] = {'.', 'e', 'x', 'e', 0};
+  const u16* add = (ext && ext[0]) ? ext : k_exe;
+  const u32 plen = wlen(path);
+  const u32 elen = wlen(add);
+  if (plen + elen >= k_max_path) return 0;
+  memcpy(path + plen, add, (size_t)(elen + 1) * 2);
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathAddExtensionA(char* path, const char* ext) {
+  if (!path) return 0;
+  const char* cur = (char*)shw_PathFindExtensionA(path);
+  if (cur && *cur) return 0;
+  const char* add = (ext && ext[0]) ? ext : ".exe";
+  const size_t plen = strlen(path);
+  const size_t elen = strlen(add);
+  if (plen + elen >= k_max_path) return 0;
+  memcpy(path + plen, add, elen + 1);
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathRenameExtensionW(u16* path, const u16* ext) {
+  if (!path || !ext) return 0;
+  u16* cur = (u16*)shw_PathFindExtensionW(path);
+  const u32 base = (u32)(cur - path);
+  const u32 elen = wlen(ext);
+  if (base + elen >= k_max_path) return 0;
+  memcpy(cur, ext, (size_t)(elen + 1) * 2);
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathRenameExtensionA(char* path, const char* ext) {
+  if (!path || !ext) return 0;
+  char* cur = (char*)shw_PathFindExtensionA(path);
+  const size_t base = (size_t)(cur - path);
+  const size_t elen = strlen(ext);
+  if (base + elen >= k_max_path) return 0;
+  memcpy(cur, ext, elen + 1);
+  return 1;
+}
+
+u16* TRT_GUEST_ABI shw_PathBuildRootW(u16* root, int drive) {
+  if (!root) return nullptr;
+  if (drive < 0 || drive > 25) {
+    root[0] = 0;
+    return root;
+  }
+  root[0] = (u16)('A' + drive);
+  root[1] = ':';
+  root[2] = '\\';
+  root[3] = 0;
+  return root;
+}
+
+char* TRT_GUEST_ABI shw_PathBuildRootA(char* root, int drive) {
+  if (!root) return nullptr;
+  if (drive < 0 || drive > 25) {
+    root[0] = 0;
+    return root;
+  }
+  root[0] = (char)('A' + drive);
+  root[1] = ':';
+  root[2] = '\\';
+  root[3] = 0;
+  return root;
+}
+
+int TRT_GUEST_ABI shw_PathCommonPrefixW(const u16* f1, const u16* f2, u16* buf) {
+  if (buf) buf[0] = 0;
+  if (!f1 || !f2) return 0;
+  u32 i = 0, last_sep = 0;
+  bool any_sep = false;
+  while (f1[i] && f2[i]) {
+    u16 c1 = f1[i] == '/' ? '\\' : ascii_lower_w(f1[i]);
+    u16 c2 = f2[i] == '/' ? '\\' : ascii_lower_w(f2[i]);
+    if (c1 != c2) break;
+    if (c1 == '\\') { last_sep = i; any_sep = true; }
+    ++i;
+  }
+  u32 len = 0;
+  if ((!f1[i] && (!f2[i] || f2[i] == '\\' || f2[i] == '/')) ||
+      (!f2[i] && (f1[i] == '\\' || f1[i] == '/'))) {
+    len = i;
+  } else if (any_sep) {
+    len = (last_sep == 2 && f1[1] == ':') ? 3 : last_sep;
+  }
+  if (len >= k_max_path) len = k_max_path - 1;
+  if (buf) {
+    if (len) memcpy(buf, f1, (size_t)len * 2);
+    buf[len] = 0;
+  }
+  return (int)len;
+}
+
+int TRT_GUEST_ABI shw_PathCommonPrefixA(const char* f1, const char* f2, char* buf) {
+  if (buf) buf[0] = 0;
+  if (!f1 || !f2) return 0;
+  u16 w1[k_max_path], w2[k_max_path], wbuf[k_max_path];
+  shw_a2w(f1, w1, k_max_path);
+  shw_a2w(f2, w2, k_max_path);
+  int r = shw_PathCommonPrefixW(w1, w2, buf ? wbuf : nullptr);
+  if (buf) shw_w2a(wbuf, buf, k_max_path);
+  return r;
+}
+
+u16* TRT_GUEST_ABI shw_PathFindNextComponentW(const u16* path) {
+  if (!path || !path[0]) return nullptr;
+  const u16* p = path;
+  while (*p && *p != '\\' && *p != '/') ++p;
+  if (!*p) return (u16*)p;
+  while (*p == '\\' || *p == '/') ++p;
+  return (u16*)p;
+}
+
+char* TRT_GUEST_ABI shw_PathFindNextComponentA(const char* path) {
+  if (!path || !path[0]) return nullptr;
+  const char* p = path;
+  while (*p && *p != '\\' && *p != '/') ++p;
+  if (!*p) return (char*)p;
+  while (*p == '\\' || *p == '/') ++p;
+  return (char*)p;
+}
+
+int TRT_GUEST_ABI shw_PathIsDirectoryEmptyW(const u16* path) {
+  if (!path || !path[0]) return 0;
+  char host[1024];
+  if (trt_vfs_resolve_utf16(path, host, sizeof(host)) != 0) return 0;
+#ifdef _WIN32
+  char pat[1040];
+  snprintf(pat, sizeof(pat), "%s\\*", host);
+  struct _finddata_t fd;
+  intptr_t h = _findfirst(pat, &fd);
+  if (h == -1) return 0;
+  int empty = 1;
+  do {
+    if (strcmp(fd.name, ".") != 0 && strcmp(fd.name, "..") != 0) {
+      empty = 0;
+      break;
+    }
+  } while (_findnext(h, &fd) == 0);
+  _findclose(h);
+  return empty;
+#else
+  DIR* d = opendir(host);
+  if (!d) return 0;
+  int empty = 1;
+  struct dirent* ent;
+  while ((ent = readdir(d)) != nullptr) {
+    if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+      empty = 0;
+      break;
+    }
+  }
+  closedir(d);
+  return empty;
+#endif
+}
+
+int TRT_GUEST_ABI shw_PathIsDirectoryEmptyA(const char* path) {
+  if (!path) return 0;
+  u16 w[k_max_path];
+  shw_a2w(path, w, k_max_path);
+  return shw_PathIsDirectoryEmptyW(w);
+}
+
+int TRT_GUEST_ABI shw_PathIsFileSpecW(const u16* path) {
+  if (!path) return 0;
+  for (const u16* p = path; *p; ++p) {
+    if (*p == '\\' || *p == '/' || *p == ':') return 0;
+  }
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathIsFileSpecA(const char* path) {
+  if (!path) return 0;
+  for (const char* p = path; *p; ++p) {
+    if (*p == '\\' || *p == '/' || *p == ':') return 0;
+  }
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathIsPrefixW(const u16* prefix, const u16* path) {
+  if (!prefix || !path) return 0;
+  const u32 plen = wlen(prefix);
+  if (plen == 0) return 0;
+  const int common = shw_PathCommonPrefixW(prefix, path, nullptr);
+  u32 norm = plen;
+  if (norm > 3 && (prefix[norm - 1] == '\\' || prefix[norm - 1] == '/')) --norm;
+  return common >= (int)norm ? 1 : 0;
+}
+
+int TRT_GUEST_ABI shw_PathIsPrefixA(const char* prefix, const char* path) {
+  if (!prefix || !path) return 0;
+  u16 wp[k_max_path], wpath[k_max_path];
+  shw_a2w(prefix, wp, k_max_path);
+  shw_a2w(path, wpath, k_max_path);
+  return shw_PathIsPrefixW(wp, wpath);
+}
+
+int TRT_GUEST_ABI shw_PathRelativePathToW(u16* out, const u16* from, u32 attr_from,
+                                          const u16* to, u32 attr_to) {
+  (void)attr_to;
+  if (!out || !from || !to) return 0;
+  out[0] = 0;
+  u16 base[k_max_path];
+  u32 flen = wlen(from);
+  if (flen >= k_max_path) flen = k_max_path - 1;
+  memcpy(base, from, (size_t)flen * 2);
+  base[flen] = 0;
+  if (!(attr_from & 0x10u)) {  // not FILE_ATTRIBUTE_DIRECTORY
+    shw_PathRemoveFileSpecW(base);
+  }
+  const int common = shw_PathCommonPrefixW(base, to, nullptr);
+  if (common == 0) return 0;
+  u32 pos = 0;
+  // Count remaining directory levels in base past common
+  const u16* bp = base + common;
+  while (*bp == '\\' || *bp == '/') ++bp;
+  int ups = 0;
+  while (*bp) {
+    ++ups;
+    while (*bp && *bp != '\\' && *bp != '/') ++bp;
+    while (*bp == '\\' || *bp == '/') ++bp;
+  }
+  if (ups == 0) {
+    if (pos + 2 < k_max_path) { out[pos++] = '.'; }
+  } else {
+    for (int u = 0; u < ups; ++u) {
+      if (u > 0 && pos + 1 < k_max_path) out[pos++] = '\\';
+      if (pos + 2 < k_max_path) { out[pos++] = '.'; out[pos++] = '.'; }
+    }
+  }
+  const u16* tp = to + common;
+  while (*tp == '\\' || *tp == '/') ++tp;
+  if (*tp) {
+    if (pos + 1 < k_max_path) out[pos++] = '\\';
+    while (*tp && pos + 1 < k_max_path) out[pos++] = *tp++;
+  }
+  out[pos] = 0;
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathRelativePathToA(char* out, const char* from, u32 attr_from,
+                                          const char* to, u32 attr_to) {
+  if (!out || !from || !to) return 0;
+  u16 wout[k_max_path], wfrom[k_max_path], wto[k_max_path];
+  shw_a2w(from, wfrom, k_max_path);
+  shw_a2w(to, wto, k_max_path);
+  if (!shw_PathRelativePathToW(wout, wfrom, attr_from, wto, attr_to)) return 0;
+  shw_w2a(wout, out, k_max_path);
+  return 1;
+}
+
+void TRT_GUEST_ABI shw_PathRemoveArgsW(u16* path) {
+  if (!path) return;
+  u16* args = (u16*)shw_PathGetArgsW(path);
+  if (args && *args) {
+    while (args > path && (args[-1] == ' ' || args[-1] == '\t')) --args;
+    *args = 0;
+  }
+}
+
+void TRT_GUEST_ABI shw_PathRemoveArgsA(char* path) {
+  if (!path) return;
+  char* args = (char*)shw_PathGetArgsA(path);
+  if (args && *args) {
+    while (args > path && (args[-1] == ' ' || args[-1] == '\t')) --args;
+    *args = 0;
+  }
+}
+
+void TRT_GUEST_ABI shw_PathRemoveBlanksW(u16* path) {
+  if (!path) return;
+  u16* s = path;
+  while (*s == ' ') ++s;
+  u32 n = wlen(s);
+  while (n > 0 && s[n - 1] == ' ') --n;
+  if (s != path) memmove(path, s, (size_t)n * 2);
+  path[n] = 0;
+}
+
+void TRT_GUEST_ABI shw_PathRemoveBlanksA(char* path) {
+  if (!path) return;
+  char* s = path;
+  while (*s == ' ') ++s;
+  size_t n = strlen(s);
+  while (n > 0 && s[n - 1] == ' ') --n;
+  if (s != path) memmove(path, s, n);
+  path[n] = 0;
+}
+
+int TRT_GUEST_ABI shw_PathSearchAndQualifyW(const u16* path, u16* out, u32 cap) {
+  if (!path || !out || cap == 0) return 0;
+  u16 tmp[k_max_path];
+  if (!shw_PathCanonicalizeW(tmp, path)) return 0;
+  const u32 n = wlen(tmp);
+  if (n + 1 > cap) return 0;
+  memcpy(out, tmp, (size_t)(n + 1) * 2);
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathSearchAndQualifyA(const char* path, char* out, u32 cap) {
+  if (!path || !out || cap == 0) return 0;
+  u16 wp[k_max_path], wo[k_max_path];
+  shw_a2w(path, wp, k_max_path);
+  if (!shw_PathSearchAndQualifyW(wp, wo, k_max_path)) return 0;
+  shw_w2a(wo, out, cap);
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_PathCreateFromUrlW(const u16* url, u16* path, u32* len, u32 flags) {
+  (void)flags;
+  if (!url || !path || !len) return (int)0x80070057;
+  // Must start with file: (case-insensitive)
+  if (ascii_lower_w(url[0]) != 'f' || ascii_lower_w(url[1]) != 'i' ||
+      ascii_lower_w(url[2]) != 'l' || ascii_lower_w(url[3]) != 'e' ||
+      url[4] != ':') {
+    return (int)0x80070057;
+  }
+  const u16* p = url + 5;
+  while (*p == '/' || *p == '\\') ++p;
+  u16 tmp[k_max_path];
+  u32 o = 0;
+  while (*p && o + 1 < k_max_path) {
+    if (*p == '%' && p[1] && p[2]) {
+      auto hex = [](u16 c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      int h1 = hex(p[1]), h2 = hex(p[2]);
+      if (h1 >= 0 && h2 >= 0) {
+        u16 ch = (u16)((h1 << 4) | h2);
+        tmp[o++] = (ch == '/') ? '\\' : ch;
+        p += 3;
+        continue;
+      }
+    }
+    tmp[o++] = (*p == '/') ? '\\' : *p;
+    ++p;
+  }
+  tmp[o] = 0;
+  if (*len <= o) {
+    *len = o + 1;
+    return (int)0x80004005;  // E_POINTER / insufficient buffer
+  }
+  memcpy(path, tmp, (size_t)(o + 1) * 2);
+  *len = o;
+  return 0;  // S_OK
+}
+
+int TRT_GUEST_ABI shw_PathCreateFromUrlA(const char* url, char* path, u32* len, u32 flags) {
+  if (!url || !path || !len) return (int)0x80070057;
+  u16 wu[1024], wp[k_max_path];
+  shw_a2w(url, wu, 1024);
+  u32 wcap = *len < k_max_path ? *len : k_max_path;
+  int hr = shw_PathCreateFromUrlW(wu, wp, &wcap, flags);
+  *len = wcap;
+  if (hr == 0) shw_w2a(wp, path, k_max_path);
+  return hr;
+}
+
+int TRT_GUEST_ABI shw_PathIsValidCharA(u8 c, u32 flags) {
+  return shw_PathIsValidCharW((u16)c, flags);
+}
+
+// -- String & conversion helpers --
+
+int TRT_GUEST_ABI shw_SHStrDupA(const char* src, u16** out) {
+  if (!out) return (int)0x80070057;
+  *out = nullptr;
+  if (!src) return (int)0x80070057;
+  const size_t n = strlen(src);
+  u16* copy = (u16*)malloc((n + 1) * 2);
+  if (!copy) return (int)0x8007000E;
+  for (size_t i = 0; i <= n; ++i) copy[i] = (u16)(u8)src[i];
+  *out = copy;
+  return 0;
+}
+
+int TRT_GUEST_ABI shw_StrToInt64ExW(const u16* s, u32 flags, i64* out) {
+  if (!s || !out) return 0;
+  while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
+  bool neg = false;
+  if (*s == '-') { neg = true; ++s; }
+  else if (*s == '+') { ++s; }
+  if ((flags & 1u) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    s += 2;
+    u64 v = 0;
+    bool any = false;
+    while (*s) {
+      int d = -1;
+      if (*s >= '0' && *s <= '9') d = *s - '0';
+      else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+      else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+      else break;
+      v = (v << 4) | (u64)d;
+      any = true;
+      ++s;
+    }
+    if (!any) return 0;
+    *out = (i64)v;
+    return 1;
+  }
+  u64 v = 0;
+  bool any = false;
+  while (*s >= '0' && *s <= '9') {
+    v = v * 10 + (u64)(*s - '0');
+    any = true;
+    ++s;
+  }
+  if (!any) return 0;
+  *out = neg ? -(i64)v : (i64)v;
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_StrToInt64ExA(const char* s, u32 flags, i64* out) {
+  if (!s || !out) return 0;
+  u16 w[128];
+  shw_a2w(s, w, 128);
+  return shw_StrToInt64ExW(w, flags, out);
+}
+
+int TRT_GUEST_ABI shw_StrToIntExW(const u16* s, u32 flags, int* out) {
+  if (!out) return 0;
+  i64 v = 0;
+  if (!shw_StrToInt64ExW(s, flags, &v)) return 0;
+  *out = (int)v;
+  return 1;
+}
+
+int TRT_GUEST_ABI shw_StrToIntExA(const char* s, u32 flags, int* out) {
+  if (!out) return 0;
+  i64 v = 0;
+  if (!shw_StrToInt64ExA(s, flags, &v)) return 0;
+  *out = (int)v;
+  return 1;
+}
+
+char* TRT_GUEST_ABI shw_StrFormatByteSize64A(i64 qdw, char* buf, u32 cap) {
+  if (!buf || cap == 0) return buf;
+  const double v = qdw < 0 ? 0.0 : (double)qdw;
+  if (qdw < 1024) snprintf(buf, cap, "%lld bytes", (long long)qdw);
+  else if (qdw < 1024LL * 1024) snprintf(buf, cap, "%.1f KB", v / 1024.0);
+  else if (qdw < 1024LL * 1024 * 1024) snprintf(buf, cap, "%.1f MB", v / (1024.0 * 1024.0));
+  else snprintf(buf, cap, "%.2f GB", v / (1024.0 * 1024.0 * 1024.0));
+  return buf;
+}
+
+char* TRT_GUEST_ABI shw_StrFormatByteSizeA(u32 dw, char* buf, u32 cap) {
+  return shw_StrFormatByteSize64A((i64)dw, buf, cap);
+}
+
+u16* TRT_GUEST_ABI shw_StrFormatByteSizeW(i64 qdw, u16* buf, u32 cap) {
+  if (!buf || cap == 0) return buf;
+  char tmp[64];
+  shw_StrFormatByteSize64A(qdw, tmp, sizeof(tmp));
+  shw_a2w(tmp, buf, cap);
+  return buf;
+}
+
+u16* TRT_GUEST_ABI shw_StrCatBuffW(u16* dst, const u16* src, int cap) {
+  if (!dst || !src || cap <= 0) return dst;
+  u32 dlen = wlen(dst);
+  if ((int)dlen >= cap - 1) return dst;
+  u32 i = 0;
+  while (src[i] && (int)(dlen + i) < cap - 1) {
+    dst[dlen + i] = src[i];
+    ++i;
+  }
+  dst[dlen + i] = 0;
+  return dst;
+}
+
+char* TRT_GUEST_ABI shw_StrCatBuffA(char* dst, const char* src, int cap) {
+  if (!dst || !src || cap <= 0) return dst;
+  size_t dlen = strlen(dst);
+  if ((int)dlen >= cap - 1) return dst;
+  size_t i = 0;
+  while (src[i] && (int)(dlen + i) < cap - 1) {
+    dst[dlen + i] = src[i];
+    ++i;
+  }
+  dst[dlen + i] = 0;
+  return dst;
+}
+
+int TRT_GUEST_ABI shw_StrCSpnW(const u16* s, const u16* set) {
+  if (!s || !set) return 0;
+  int n = 0;
+  while (s[n]) {
+    for (const u16* q = set; *q; ++q) {
+      if (s[n] == *q) return n;
+    }
+    ++n;
+  }
+  return n;
+}
+
+int TRT_GUEST_ABI shw_StrCSpnA(const char* s, const char* set) {
+  if (!s || !set) return 0;
+  return (int)strcspn(s, set);
+}
+
+int TRT_GUEST_ABI shw_StrCSpnIW(const u16* s, const u16* set) {
+  if (!s || !set) return 0;
+  int n = 0;
+  while (s[n]) {
+    const u16 c = ascii_lower_w(s[n]);
+    for (const u16* q = set; *q; ++q) {
+      if (c == ascii_lower_w(*q)) return n;
+    }
+    ++n;
+  }
+  return n;
+}
+
+int TRT_GUEST_ABI shw_StrCSpnIA(const char* s, const char* set) {
+  if (!s || !set) return 0;
+  int n = 0;
+  while (s[n]) {
+    const char c = ascii_lower_a(s[n]);
+    for (const char* q = set; *q; ++q) {
+      if (c == ascii_lower_a(*q)) return n;
+    }
+    ++n;
+  }
+  return n;
+}
+
+int TRT_GUEST_ABI shw_StrSpnW(const u16* s, const u16* set) {
+  if (!s || !set) return 0;
+  int n = 0;
+  while (s[n]) {
+    bool found = false;
+    for (const u16* q = set; *q; ++q) {
+      if (s[n] == *q) { found = true; break; }
+    }
+    if (!found) break;
+    ++n;
+  }
+  return n;
+}
+
+int TRT_GUEST_ABI shw_StrSpnA(const char* s, const char* set) {
+  if (!s || !set) return 0;
+  return (int)strspn(s, set);
+}
+
+u16* TRT_GUEST_ABI shw_StrPBrkW(const u16* s, const u16* set) {
+  if (!s || !set) return nullptr;
+  for (; *s; ++s) {
+    for (const u16* q = set; *q; ++q) {
+      if (*s == *q) return (u16*)s;
+    }
+  }
+  return nullptr;
+}
+
+char* TRT_GUEST_ABI shw_StrPBrkA(const char* s, const char* set) {
+  if (!s || !set) return nullptr;
+  return (char*)strpbrk(s, set);
+}
+
+int TRT_GUEST_ABI shw_StrCmpLogicalW(const u16* a, const u16* b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  while (*a && *b) {
+    const bool da = (*a >= '0' && *a <= '9');
+    const bool db = (*b >= '0' && *b <= '9');
+    if (da && db) {
+      const u16* a0 = a;
+      const u16* b0 = b;
+      while (*a == '0') ++a;
+      while (*b == '0') ++b;
+      const u16* ae = a;
+      const u16* be = b;
+      while (*ae >= '0' && *ae <= '9') ++ae;
+      while (*be >= '0' && *be <= '9') ++be;
+      const size_t la = (size_t)(ae - a);
+      const size_t lb = (size_t)(be - b);
+      if (la != lb) return la < lb ? -1 : 1;
+      for (size_t i = 0; i < la; ++i) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+      }
+      const size_t za = (size_t)(ae - a0);
+      const size_t zb = (size_t)(be - b0);
+      if (za != zb) return za < zb ? -1 : 1;
+      a = ae;
+      b = be;
+      continue;
+    }
+    const u16 ca = ascii_lower_w(*a);
+    const u16 cb = ascii_lower_w(*b);
+    if (ca != cb) return ca < cb ? -1 : 1;
+    ++a;
+    ++b;
+  }
+  if (*a == *b) return 0;
+  return *a < *b ? -1 : 1;
+}
+
+u16* TRT_GUEST_ABI shw_StrRStrIW(const u16* src, const u16* last, const u16* srch) {
+  if (!src || !srch || !*srch) return nullptr;
+  const u32 slen = wlen(srch);
+  const u16* end = last ? last : src + wlen(src);
+  if ((size_t)(end - src) < slen) return nullptr;
+  for (const u16* p = end - slen; p >= src; --p) {
+    u32 i = 0;
+    while (i < slen && ascii_lower_w(p[i]) == ascii_lower_w(srch[i])) ++i;
+    if (i == slen) return (u16*)p;
+    if (p == src) break;
+  }
+  return nullptr;
+}
+
+char* TRT_GUEST_ABI shw_StrRStrIA(const char* src, const char* last, const char* srch) {
+  if (!src || !srch || !*srch) return nullptr;
+  const size_t slen = strlen(srch);
+  const char* end = last ? last : src + strlen(src);
+  if ((size_t)(end - src) < slen) return nullptr;
+  for (const char* p = end - slen; p >= src; --p) {
+    size_t i = 0;
+    while (i < slen && ascii_lower_a(p[i]) == ascii_lower_a(srch[i])) ++i;
+    if (i == slen) return (char*)p;
+    if (p == src) break;
+  }
+  return nullptr;
+}
+
+int TRT_GUEST_ABI shw_ChrCmpIW(u16 a, u16 b) {
+  return ascii_lower_w(a) == ascii_lower_w(b) ? 0 : 1;
+}
+
+int TRT_GUEST_ABI shw_ChrCmpIA(u8 a, u8 b) {
+  return ascii_lower_a((char)a) == ascii_lower_a((char)b) ? 0 : 1;
+}
+
+int TRT_GUEST_ABI shw_StrRetToBufW(void* strret, const void* pidl, u16* buf, u32 cap) {
+  if (!strret || !buf || cap == 0) return (int)0x80070057;
+  buf[0] = 0;
+  u16* tmp = nullptr;
+  int hr = shw_StrRetToStrW(strret, pidl, &tmp);
+  if (hr != 0 || !tmp) return hr;
+  u32 n = wlen(tmp);
+  if (n >= cap) n = cap - 1;
+  memcpy(buf, tmp, (size_t)n * 2);
+  buf[n] = 0;
+  free(tmp);
+  return 0;
+}
+
+int TRT_GUEST_ABI shw_StrRetToBufA(void* strret, const void* pidl, char* buf, u32 cap) {
+  if (!strret || !buf || cap == 0) return (int)0x80070057;
+  u16 wbuf[1024];
+  int hr = shw_StrRetToBufW(strret, pidl, wbuf, 1024);
+  if (hr != 0) return hr;
+  shw_w2a(wbuf, buf, cap);
+  return 0;
+}
+
+int TRT_GUEST_ABI shw_StrRetToStrA(void* strret, const void* pidl, char** out) {
+  if (!strret || !out) return (int)0x80070057;
+  *out = nullptr;
+  u16* tmp = nullptr;
+  int hr = shw_StrRetToStrW(strret, pidl, &tmp);
+  if (hr != 0 || !tmp) return hr;
+  u32 n = wlen(tmp);
+  char* copy = (char*)malloc((size_t)n + 1);
+  if (!copy) { free(tmp); return (int)0x8007000E; }
+  shw_w2a(tmp, copy, n + 1);
+  free(tmp);
+  *out = copy;
+  return 0;
+}
+
+int TRT_GUEST_ABI shw_SHAnsiToUnicode(const char* src, u16* dst, int cap) {
+  if (!src || !dst || cap <= 0) return 0;
+  int i = 0;
+  for (; src[i] && i < cap - 1; ++i) dst[i] = (u16)(u8)src[i];
+  dst[i] = 0;
+  return i + 1;
+}
+
+int TRT_GUEST_ABI shw_SHUnicodeToAnsi(const u16* src, char* dst, int cap) {
+  if (!src || !dst || cap <= 0) return 0;
+  int i = 0;
+  for (; src[i] && i < cap - 1; ++i) dst[i] = (char)(src[i] & 0x7Fu);
+  dst[i] = 0;
+  return i + 1;
+}
+
+// -- URL, Hash, OS feature flags --
+
+int TRT_GUEST_ABI shw_UrlCompareW(const u16* u1, const u16* u2, int ignore_slash) {
+  if (!u1 && !u2) return 0;
+  if (!u1) return -1;
+  if (!u2) return 1;
+  u32 l1 = wlen(u1), l2 = wlen(u2);
+  if (ignore_slash) {
+    if (l1 > 0 && u1[l1 - 1] == '/') --l1;
+    if (l2 > 0 && u2[l2 - 1] == '/') --l2;
+  }
+  const u32 m = l1 < l2 ? l1 : l2;
+  for (u32 i = 0; i < m; ++i) {
+    if (u1[i] != u2[i]) return u1[i] < u2[i] ? -1 : 1;
+  }
+  if (l1 == l2) return 0;
+  return l1 < l2 ? -1 : 1;
+}
+
+int TRT_GUEST_ABI shw_UrlCompareA(const char* u1, const char* u2, int ignore_slash) {
+  if (!u1 && !u2) return 0;
+  if (!u1) return -1;
+  if (!u2) return 1;
+  size_t l1 = strlen(u1), l2 = strlen(u2);
+  if (ignore_slash) {
+    if (l1 > 0 && u1[l1 - 1] == '/') --l1;
+    if (l2 > 0 && u2[l2 - 1] == '/') --l2;
+  }
+  const size_t m = l1 < l2 ? l1 : l2;
+  for (size_t i = 0; i < m; ++i) {
+    if ((u8)u1[i] != (u8)u2[i]) return (u8)u1[i] < (u8)u2[i] ? -1 : 1;
+  }
+  if (l1 == l2) return 0;
+  return l1 < l2 ? -1 : 1;
+}
+
+const u16* TRT_GUEST_ABI shw_UrlGetLocationW(const u16* url) {
+  if (!url) return nullptr;
+  for (const u16* p = url; *p; ++p) {
+    if (*p == '#') return p;
+  }
+  return nullptr;
+}
+
+const char* TRT_GUEST_ABI shw_UrlGetLocationA(const char* url) {
+  if (!url) return nullptr;
+  return strchr(url, '#');
+}
+
+int TRT_GUEST_ABI shw_UrlApplySchemeW(const u16* in, u16* out, u32* len, u32 flags) {
+  if (!in || !out || !len) return (int)0x80070057;
+  // Already has scheme?
+  for (const u16* p = in; *p && *p != '/' && *p != '\\'; ++p) {
+    if (*p == ':' && p > in + 1) {
+      const u32 n = wlen(in);
+      if (*len <= n) { *len = n + 1; return (int)0x80004005; }
+      memcpy(out, in, (size_t)(n + 1) * 2);
+      *len = n;
+      return 1;  // S_FALSE (unchanged)
+    }
+  }
+  // Drive path -> file:///
+  if (in[0] && in[1] == ':') {
+    return shw_UrlCreateFromPathW(in, out, len, 0);
+  }
+  // Default http://
+  (void)flags;
+  static const u16 k_http[] = {'h', 't', 't', 'p', ':', '/', '/', 0};
+  const u32 n = 7 + wlen(in);
+  if (*len <= n) { *len = n + 1; return (int)0x80004005; }
+  memcpy(out, k_http, 7 * 2);
+  memcpy(out + 7, in, (size_t)(wlen(in) + 1) * 2);
+  *len = n;
+  return 0;  // S_OK
+}
+
+int TRT_GUEST_ABI shw_UrlApplySchemeA(const char* in, char* out, u32* len, u32 flags) {
+  if (!in || !out || !len) return (int)0x80070057;
+  u16 wi[1024], wo[1024];
+  shw_a2w(in, wi, 1024);
+  u32 wcap = *len < 1024 ? *len : 1024;
+  int hr = shw_UrlApplySchemeW(wi, wo, &wcap, flags);
+  *len = wcap;
+  if (hr == 0 || hr == 1) shw_w2a(wo, out, 1024);
+  return hr;
+}
+
+int TRT_GUEST_ABI shw_HashData(const u8* data, u32 data_len, u8* hash, u32 hash_len) {
+  if (!data || !hash) return (int)0x80070057;
+  // Standard Wine/Windows shlwapi HashData permutation table
+  static const u8 k_perm[256] = {
+      1, 14, 110, 25, 97, 174, 132, 119, 138, 170, 125, 118, 27, 233, 140, 51,
+      87, 197, 177, 107, 234, 169, 56, 68, 30, 7, 173, 73, 188, 40, 36, 65,
+      49, 213, 104, 190, 57, 211, 148, 223, 48, 115, 15, 2, 67, 186, 210, 28,
+      12, 181, 103, 70, 22, 58, 75, 78, 183, 167, 238, 157, 124, 147, 172, 144,
+      176, 161, 141, 86, 60, 66, 128, 83, 156, 241, 79, 46, 168, 198, 41, 254,
+      178, 85, 253, 237, 250, 154, 133, 88, 35, 206, 95, 116, 252, 192, 54, 221,
+      102, 218, 255, 240, 82, 106, 158, 201, 61, 3, 89, 9, 42, 155, 159, 93,
+      166, 80, 50, 34, 175, 195, 100, 99, 26, 150, 16, 145, 4, 33, 8, 189,
+      121, 64, 77, 72, 208, 245, 130, 122, 143, 55, 105, 134, 29, 164, 185, 194,
+      193, 239, 101, 242, 5, 171, 126, 11, 74, 59, 137, 228, 108, 191, 232, 139,
+      6, 24, 81, 20, 127, 17, 91, 92, 251, 151, 225, 207, 21, 98, 113, 112,
+      84, 226, 18, 214, 199, 187, 13, 32, 94, 220, 224, 212, 247, 204, 196, 43,
+      249, 236, 45, 244, 111, 182, 153, 136, 129, 90, 217, 202, 19, 165, 231, 71,
+      230, 142, 96, 227, 62, 179, 246, 114, 162, 53, 160, 215, 205, 180, 47, 109,
+      44, 38, 31, 149, 135, 0, 216, 52, 63, 23, 37, 69, 39, 117, 146, 184,
+      163, 200, 222, 235, 248, 243, 219, 10, 152, 131, 123, 229, 203, 76, 120, 209};
+  for (u32 i = 0; i < hash_len; ++i) {
+    u8 h = (u8)(i & 0xFFu);
+    for (u32 j = 0; j < data_len; ++j) {
+      h = k_perm[h ^ data[j]];
+    }
+    hash[i] = h;
+  }
+  return 0;  // S_OK
+}
+
+int TRT_GUEST_ABI shw_IsOS(u32 feature) {
+  switch (feature) {
+    case 0:   // OS_WINDOWS
+    case 1:   // OS_NT
+    case 6:   // OS_WIN2000ORGREATER
+    case 7:   // OS_WINXPORGREATER
+    case 29:  // OS_WIN2000PRO
+    case 30:  // OS_WINXPPRO
+    case 31:  // OS_PROFESSIONAL
+    case 38:  // OS_WOW6432 (false on x64, but safe)
+      return feature == 38 ? 0 : 1;
+    default:
+      return 0;
+  }
+}
+
+// -- Registry convenience wrappers backed by bridge_reg.cpp --
+
+int TRT_GUEST_ABI shw_SHGetValueW(u64 hkey, const u16* subkey, const u16* value,
+                                  u32* type, void* data, u32* cb) {
+  void* k = nullptr;
+  u64 target = hkey;
+  if (subkey && subkey[0]) {
+    int rc = trt_RegOpenKeyExW(hkey, subkey, 0, 1 /* KEY_QUERY_VALUE */, &k);
+    if (rc != 0) return rc;
+    target = (u64)(uintptr_t)k;
+  }
+  int rc = trt_RegQueryValueExW(target, value, nullptr, type, (u8*)data, cb);
+  if (k) trt_RegCloseKey(target);
+  return rc;
+}
+
+int TRT_GUEST_ABI shw_SHGetValueA(u64 hkey, const char* subkey, const char* value,
+                                  u32* type, void* data, u32* cb) {
+  void* k = nullptr;
+  u64 target = hkey;
+  if (subkey && subkey[0]) {
+    int rc = trt_RegOpenKeyExA(hkey, subkey, 0, 1, &k);
+    if (rc != 0) return rc;
+    target = (u64)(uintptr_t)k;
+  }
+  int rc = trt_RegQueryValueExA(target, value, nullptr, type, (u8*)data, cb);
+  if (k) trt_RegCloseKey(target);
+  return rc;
+}
+
+int TRT_GUEST_ABI shw_SHSetValueW(u64 hkey, const u16* subkey, const u16* value,
+                                  u32 type, const void* data, u32 cb) {
+  void* k = nullptr;
+  u64 target = hkey;
+  if (subkey && subkey[0]) {
+    u32 disp = 0;
+    int rc = trt_RegCreateKeyExW(hkey, subkey, 0, nullptr, 0, 0x20006u, nullptr, &k, &disp);
+    if (rc != 0) return rc;
+    target = (u64)(uintptr_t)k;
+  }
+  int rc = trt_RegSetValueExW(target, value, 0, type, (const u8*)data, cb);
+  if (k) trt_RegCloseKey(target);
+  return rc;
+}
+
+int TRT_GUEST_ABI shw_SHSetValueA(u64 hkey, const char* subkey, const char* value,
+                                  u32 type, const void* data, u32 cb) {
+  void* k = nullptr;
+  u64 target = hkey;
+  if (subkey && subkey[0]) {
+    u32 disp = 0;
+    int rc = trt_RegCreateKeyExA(hkey, subkey, 0, nullptr, 0, 0x20006u, nullptr, &k, &disp);
+    if (rc != 0) return rc;
+    target = (u64)(uintptr_t)k;
+  }
+  int rc = trt_RegSetValueExA(target, value, 0, type, (const u8*)data, cb);
+  if (k) trt_RegCloseKey(target);
+  return rc;
+}
+
+int TRT_GUEST_ABI shw_SHDeleteValueW(u64 hkey, const u16* subkey, const u16* value) {
+  void* k = nullptr;
+  u64 target = hkey;
+  if (subkey && subkey[0]) {
+    int rc = trt_RegOpenKeyExW(hkey, subkey, 0, 2 /* KEY_SET_VALUE */, &k);
+    if (rc != 0) return rc;
+    target = (u64)(uintptr_t)k;
+  }
+  int rc = trt_RegDeleteValueW(target, value);
+  if (k) trt_RegCloseKey(target);
+  return rc;
+}
+
+int TRT_GUEST_ABI shw_SHDeleteValueA(u64 hkey, const char* subkey, const char* value) {
+  void* k = nullptr;
+  u64 target = hkey;
+  if (subkey && subkey[0]) {
+    int rc = trt_RegOpenKeyExA(hkey, subkey, 0, 2, &k);
+    if (rc != 0) return rc;
+    target = (u64)(uintptr_t)k;
+  }
+  int rc = trt_RegDeleteValueA(target, value);
+  if (k) trt_RegCloseKey(target);
+  return rc;
+}
+
+int TRT_GUEST_ABI shw_SHQueryValueExW(u64 hkey, const u16* value, u32* reserved,
+                                      u32* type, void* data, u32* cb) {
+  return trt_RegQueryValueExW(hkey, value, reserved, type, (u8*)data, cb);
+}
+
+int TRT_GUEST_ABI shw_SHQueryValueExA(u64 hkey, const char* value, u32* reserved,
+                                      u32* type, void* data, u32* cb) {
+  return trt_RegQueryValueExA(hkey, value, reserved, type, (u8*)data, cb);
+}
+
+int TRT_GUEST_ABI shw_SHRegGetValueW(u64 hkey, const u16* subkey, const u16* value,
+                                     u32 flags, u32* type, void* data, u32* cb) {
+  return trt_RegGetValueW(hkey, subkey, value, flags, type, data, cb);
+}
+
+int TRT_GUEST_ABI shw_SHRegGetValueA(u64 hkey, const char* subkey, const char* value,
+                                     u32 flags, u32* type, void* data, u32* cb) {
+  return trt_RegGetValueA(hkey, subkey, value, flags, type, data, cb);
+}
+
+// -- VFS-backed File IStream (SHCreateStreamOnFileW/A/Ex) & IStream_* helpers --
+
+struct file_stream {
+  void** vtbl;
+  u32 ref;
+  FILE* fp;
+};
+
+static u32 TRT_GUEST_ABI fstr_QueryInterface(void* self, const void* riid, void** out) {
+  (void)riid;
+  if (!out) return (u32)0x80070057;
+  auto* s = (file_stream*)self;
+  ++s->ref;
+  *out = s;
+  return 0;
+}
+static u32 TRT_GUEST_ABI fstr_AddRef(void* self) {
+  return ++((file_stream*)self)->ref;
+}
+static u32 TRT_GUEST_ABI fstr_Release(void* self) {
+  auto* s = (file_stream*)self;
+  if (--s->ref == 0) {
+    if (s->fp) fclose(s->fp);
+    free(s);
+    return 0;
+  }
+  return s->ref;
+}
+static int TRT_GUEST_ABI fstr_Read(void* self, void* out, u32 n, u32* got) {
+  auto* s = (file_stream*)self;
+  if (!out && n) return (int)0x80070057;
+  const size_t r = n ? fread(out, 1, n, s->fp) : 0;
+  if (got) *got = (u32)r;
+  return r == n ? 0 : 1;  // S_OK : S_FALSE
+}
+static int TRT_GUEST_ABI fstr_Write(void* self, const void* in, u32 n, u32* put) {
+  auto* s = (file_stream*)self;
+  if (!in && n) return (int)0x80070057;
+  const size_t w = n ? fwrite(in, 1, n, s->fp) : 0;
+  if (put) *put = (u32)w;
+  return w == n ? 0 : (int)0x8003001D;  // STG_E_WRITEFAULT
+}
+static int TRT_GUEST_ABI fstr_Seek(void* self, i64 off, u32 origin, u64* newpos) {
+  auto* s = (file_stream*)self;
+  int whence = SEEK_SET;
+  if (origin == 1) whence = SEEK_CUR;
+  else if (origin == 2) whence = SEEK_END;
+  else if (origin != 0) return (int)0x80030001;
+  if (fseek(s->fp, (long)off, whence) != 0) return (int)0x80030019;
+  const long pos = ftell(s->fp);
+  if (newpos) *newpos = pos >= 0 ? (u64)pos : 0;
+  return 0;
+}
+static int TRT_GUEST_ABI fstr_SetSize(void* self, u64 n) {
+  (void)self; (void)n;
+  return 0;
+}
+static int TRT_GUEST_ABI fstr_Commit(void* self, u32 flags) {
+  (void)flags;
+  auto* s = (file_stream*)self;
+  if (s->fp) fflush(s->fp);
+  return 0;
+}
+static int TRT_GUEST_ABI fstr_Stat(void* self, void* statstg, u32 flags) {
+  (void)flags;
+  auto* s = (file_stream*)self;
+  if (!statstg) return (int)0x80070057;
+  memset(statstg, 0, 72);
+  const long cur = ftell(s->fp);
+  fseek(s->fp, 0, SEEK_END);
+  const long end = ftell(s->fp);
+  fseek(s->fp, cur, SEEK_SET);
+  const u64 sz = end >= 0 ? (u64)end : 0;
+  memcpy((u8*)statstg + 8, &sz, 8);
+  return 0;
+}
+static void* g_fstr_vtbl[14] = {
+    (void*)&fstr_QueryInterface, (void*)&fstr_AddRef, (void*)&fstr_Release,
+    (void*)&fstr_Read, (void*)&fstr_Write, (void*)&fstr_Seek,
+    (void*)&fstr_SetSize, (void*)&memstr_NotImpl, (void*)&fstr_Commit,
+    (void*)&memstr_NotImpl, (void*)&memstr_NotImpl, (void*)&memstr_NotImpl,
+    (void*)&fstr_Stat, (void*)&memstr_NotImpl};
+
+int TRT_GUEST_ABI shw_SHCreateStreamOnFileEx(const u16* file, u32 grf_mode,
+                                             u32 attrs, int create,
+                                             void* tmpl, void** ppstm) {
+  (void)attrs; (void)tmpl;
+  if (!file || !ppstm) return (int)0x80070057;
+  *ppstm = nullptr;
+  char host[1024];
+  if (trt_vfs_resolve_utf16(file, host, sizeof(host)) != 0)
+    return (int)0x80070002;  // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+  const bool want_create = create != 0 || (grf_mode & 0x1000u) != 0;  // STGM_CREATE
+  const u32 access = grf_mode & 3u;  // 0=READ, 1=WRITE, 2=READWRITE
+  const char* mode = "rb";
+  if (want_create) {
+    mode = (access == 1) ? "wb" : "w+b";
+  } else if (access == 1 || access == 2) {
+    mode = "r+b";
+  }
+  FILE* fp = fopen(host, mode);
+  if (!fp && !want_create && (access == 1 || access == 2)) {
+    fp = fopen(host, "w+b");
+  }
+  if (!fp) return (int)0x80070002;
+  auto* s = (file_stream*)malloc(sizeof(file_stream));
+  if (!s) { fclose(fp); return (int)0x8007000E; }
+  s->vtbl = g_fstr_vtbl;
+  s->ref = 1;
+  s->fp = fp;
+  *ppstm = s;
+  return 0;
+}
+
+int TRT_GUEST_ABI shw_SHCreateStreamOnFileW(const u16* file, u32 grf_mode,
+                                            void** ppstm) {
+  return shw_SHCreateStreamOnFileEx(file, grf_mode, 0,
+                                    (grf_mode & 0x1000u) ? 1 : 0, nullptr, ppstm);
+}
+
+int TRT_GUEST_ABI shw_SHCreateStreamOnFileA(const char* file, u32 grf_mode,
+                                            void** ppstm) {
+  if (!file || !ppstm) return (int)0x80070057;
+  u16 wf[k_max_path];
+  shw_a2w(file, wf, k_max_path);
+  return shw_SHCreateStreamOnFileW(wf, grf_mode, ppstm);
+}
+
+int TRT_GUEST_ABI shw_IStream_Read(void* pstm, void* pv, u32 cb) {
+  if (!pstm) return (int)0x80070057;
+  void** vt = *(void***)pstm;
+  typedef int (TRT_GUEST_ABI * fn_read)(void*, void*, u32, u32*);
+  u32 got = 0;
+  int hr = ((fn_read)vt[3])(pstm, pv, cb, &got);
+  if (hr < 0) return hr;
+  return got == cb ? 0 : (int)0x80004005;
+}
+
+int TRT_GUEST_ABI shw_IStream_Write(void* pstm, const void* pv, u32 cb) {
+  if (!pstm) return (int)0x80070057;
+  void** vt = *(void***)pstm;
+  typedef int (TRT_GUEST_ABI * fn_write)(void*, const void*, u32, u32*);
+  u32 put = 0;
+  int hr = ((fn_write)vt[4])(pstm, pv, cb, &put);
+  if (hr < 0) return hr;
+  return put == cb ? 0 : (int)0x80004005;
+}
+
+int TRT_GUEST_ABI shw_IStream_Reset(void* pstm) {
+  if (!pstm) return (int)0x80070057;
+  void** vt = *(void***)pstm;
+  typedef int (TRT_GUEST_ABI * fn_seek)(void*, i64, u32, u64*);
+  return ((fn_seek)vt[5])(pstm, 0, 0 /* STREAM_SEEK_SET */, nullptr);
+}
+
+int TRT_GUEST_ABI shw_IStream_Size(void* pstm, u64* out) {
+  if (!pstm || !out) return (int)0x80070057;
+  void** vt = *(void***)pstm;
+  typedef int (TRT_GUEST_ABI * fn_stat)(void*, void*, u32);
+  u8 statstg[80];
+  memset(statstg, 0, sizeof(statstg));
+  int hr = ((fn_stat)vt[12])(pstm, statstg, 1 /* STATFLAG_NONAME */);
+  if (hr < 0) return hr;
+  memcpy(out, statstg + 8, 8);
+  return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1837,6 +3030,92 @@ int trt_bridge_register_shlwapi(void) {
       {"#12", (void*)&shw_SHCreateMemStream},
       {"#219", (void*)&shw_QISearch},
       {"#487", (void*)&shw_SHLoadIndirectString},
+      {"PathCombineA", (void*)&shw_PathCombineA},
+      {"PathCanonicalizeA", (void*)&shw_PathCanonicalizeA},
+      {"PathRemoveExtensionA", (void*)&shw_PathRemoveExtensionA},
+      {"PathIsRelativeA", (void*)&shw_PathIsRelativeA},
+      {"PathStripPathA", (void*)&shw_PathStripPathA},
+      {"PathGetDriveNumberA", (void*)&shw_PathGetDriveNumberA},
+      {"PathAddExtensionW", (void*)&shw_PathAddExtensionW},
+      {"PathAddExtensionA", (void*)&shw_PathAddExtensionA},
+      {"PathRenameExtensionW", (void*)&shw_PathRenameExtensionW},
+      {"PathRenameExtensionA", (void*)&shw_PathRenameExtensionA},
+      {"PathBuildRootW", (void*)&shw_PathBuildRootW},
+      {"PathBuildRootA", (void*)&shw_PathBuildRootA},
+      {"PathCommonPrefixW", (void*)&shw_PathCommonPrefixW},
+      {"PathCommonPrefixA", (void*)&shw_PathCommonPrefixA},
+      {"PathFindNextComponentW", (void*)&shw_PathFindNextComponentW},
+      {"PathFindNextComponentA", (void*)&shw_PathFindNextComponentA},
+      {"PathIsDirectoryEmptyW", (void*)&shw_PathIsDirectoryEmptyW},
+      {"PathIsDirectoryEmptyA", (void*)&shw_PathIsDirectoryEmptyA},
+      {"PathIsFileSpecW", (void*)&shw_PathIsFileSpecW},
+      {"PathIsFileSpecA", (void*)&shw_PathIsFileSpecA},
+      {"PathIsPrefixW", (void*)&shw_PathIsPrefixW},
+      {"PathIsPrefixA", (void*)&shw_PathIsPrefixA},
+      {"PathRelativePathToW", (void*)&shw_PathRelativePathToW},
+      {"PathRelativePathToA", (void*)&shw_PathRelativePathToA},
+      {"PathRemoveArgsW", (void*)&shw_PathRemoveArgsW},
+      {"PathRemoveArgsA", (void*)&shw_PathRemoveArgsA},
+      {"PathRemoveBlanksW", (void*)&shw_PathRemoveBlanksW},
+      {"PathRemoveBlanksA", (void*)&shw_PathRemoveBlanksA},
+      {"PathSearchAndQualifyW", (void*)&shw_PathSearchAndQualifyW},
+      {"PathSearchAndQualifyA", (void*)&shw_PathSearchAndQualifyA},
+      {"PathCreateFromUrlW", (void*)&shw_PathCreateFromUrlW},
+      {"PathCreateFromUrlA", (void*)&shw_PathCreateFromUrlA},
+      {"PathIsValidCharA", (void*)&shw_PathIsValidCharA},
+      {"SHStrDupA", (void*)&shw_SHStrDupA},
+      {"StrToIntExW", (void*)&shw_StrToIntExW},
+      {"StrToIntExA", (void*)&shw_StrToIntExA},
+      {"StrToInt64ExW", (void*)&shw_StrToInt64ExW},
+      {"StrToInt64ExA", (void*)&shw_StrToInt64ExA},
+      {"StrFormatByteSizeW", (void*)&shw_StrFormatByteSizeW},
+      {"StrFormatByteSize64A", (void*)&shw_StrFormatByteSize64A},
+      {"StrFormatByteSizeA", (void*)&shw_StrFormatByteSizeA},
+      {"StrCatBuffW", (void*)&shw_StrCatBuffW},
+      {"StrCatBuffA", (void*)&shw_StrCatBuffA},
+      {"StrCSpnW", (void*)&shw_StrCSpnW},
+      {"StrCSpnA", (void*)&shw_StrCSpnA},
+      {"StrCSpnIW", (void*)&shw_StrCSpnIW},
+      {"StrCSpnIA", (void*)&shw_StrCSpnIA},
+      {"StrSpnW", (void*)&shw_StrSpnW},
+      {"StrSpnA", (void*)&shw_StrSpnA},
+      {"StrPBrkW", (void*)&shw_StrPBrkW},
+      {"StrPBrkA", (void*)&shw_StrPBrkA},
+      {"StrCmpLogicalW", (void*)&shw_StrCmpLogicalW},
+      {"StrRStrIW", (void*)&shw_StrRStrIW},
+      {"StrRStrIA", (void*)&shw_StrRStrIA},
+      {"ChrCmpIW", (void*)&shw_ChrCmpIW},
+      {"ChrCmpIA", (void*)&shw_ChrCmpIA},
+      {"StrRetToBufW", (void*)&shw_StrRetToBufW},
+      {"StrRetToBufA", (void*)&shw_StrRetToBufA},
+      {"StrRetToStrA", (void*)&shw_StrRetToStrA},
+      {"SHAnsiToUnicode", (void*)&shw_SHAnsiToUnicode},
+      {"SHUnicodeToAnsi", (void*)&shw_SHUnicodeToAnsi},
+      {"UrlCompareW", (void*)&shw_UrlCompareW},
+      {"UrlCompareA", (void*)&shw_UrlCompareA},
+      {"UrlGetLocationW", (void*)&shw_UrlGetLocationW},
+      {"UrlGetLocationA", (void*)&shw_UrlGetLocationA},
+      {"UrlApplySchemeW", (void*)&shw_UrlApplySchemeW},
+      {"UrlApplySchemeA", (void*)&shw_UrlApplySchemeA},
+      {"HashData", (void*)&shw_HashData},
+      {"IsOS", (void*)&shw_IsOS},
+      {"SHGetValueW", (void*)&shw_SHGetValueW},
+      {"SHGetValueA", (void*)&shw_SHGetValueA},
+      {"SHSetValueW", (void*)&shw_SHSetValueW},
+      {"SHSetValueA", (void*)&shw_SHSetValueA},
+      {"SHDeleteValueW", (void*)&shw_SHDeleteValueW},
+      {"SHDeleteValueA", (void*)&shw_SHDeleteValueA},
+      {"SHQueryValueExW", (void*)&shw_SHQueryValueExW},
+      {"SHQueryValueExA", (void*)&shw_SHQueryValueExA},
+      {"SHRegGetValueW", (void*)&shw_SHRegGetValueW},
+      {"SHRegGetValueA", (void*)&shw_SHRegGetValueA},
+      {"SHCreateStreamOnFileW", (void*)&shw_SHCreateStreamOnFileW},
+      {"SHCreateStreamOnFileA", (void*)&shw_SHCreateStreamOnFileA},
+      {"SHCreateStreamOnFileEx", (void*)&shw_SHCreateStreamOnFileEx},
+      {"IStream_Read", (void*)&shw_IStream_Read},
+      {"IStream_Write", (void*)&shw_IStream_Write},
+      {"IStream_Reset", (void*)&shw_IStream_Reset},
+      {"IStream_Size", (void*)&shw_IStream_Size},
   };
   trt_module_register("shlwapi.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

@@ -248,6 +248,106 @@ int main(int argc, char** argv) {
     }
   }
 
+
+  // Lane 6: Wine POSIX-to-MSIX shell32 export completion tests (31 exports)
+  {
+    const char* k_new_shell[] = {
+        "ILGetSize", "ILGetNext", "ILFindLastID", "ILRemoveLastID", "ILClone",
+        "ILCloneFirst", "ILCombine", "ILIsEqual", "ILIsParent", "ILFindChild",
+        "ILCreateFromPathW", "ILCreateFromPathA", "SHILCreateFromPath",
+        "SHGetKnownFolderIDList", "SHGetFolderPathAndSubDirW", "SHGetFolderPathAndSubDirA",
+        "SHGetPathFromIDListEx", "SHCreateDirectory", "SHGetDiskFreeSpaceExA",
+        "SHGetDiskFreeSpaceA", "SHAlloc", "SHFree", "SHFreeNameMappings",
+        "IsUserAnAdmin", "SHRestricted", "DoEnvironmentSubstW", "DoEnvironmentSubstA",
+        "FindExecutableW", "FindExecutableA", "SHQueryRecycleBinW", "SHQueryRecycleBinA",
+    };
+    int all_resolved = 1;
+    for (size_t i = 0; i < sizeof(k_new_shell) / sizeof(k_new_shell[0]); ++i) {
+      if (!trt_resolve_module(nullptr, "shell32.dll", k_new_shell[i], 0)) {
+        printf("  FAIL resolve shell32!%s\n", k_new_shell[i]);
+        all_resolved = 0;
+      }
+    }
+    CHECK(all_resolved == 1, "all 31 new shell32 exports resolve");
+
+    // PIDL round-trip & hierarchy ops
+    typedef void* (TRT_GUEST_ABI * fn_il_create_a)(const char*);
+    typedef void* (TRT_GUEST_ABI * fn_il_clone)(const void*);
+    typedef void* (TRT_GUEST_ABI * fn_il_combine)(const void*, const void*);
+    typedef u32 (TRT_GUEST_ABI * fn_il_size)(const void*);
+    typedef int (TRT_GUEST_ABI * fn_il_eq)(const void*, const void*);
+    typedef int (TRT_GUEST_ABI * fn_il_parent)(const void*, const void*, int);
+    typedef void* (TRT_GUEST_ABI * fn_il_child)(const void*, const void*);
+    typedef int (TRT_GUEST_ABI * fn_il_rmlast)(void*);
+    typedef void (TRT_GUEST_ABI * fn_il_free)(void*);
+    typedef int (TRT_GUEST_ABI * fn_path_ex)(const void*, u16*, u32, u32);
+    auto il_create = (fn_il_create_a)trt_resolve_module(nullptr, "shell32.dll", "ILCreateFromPathA", 0);
+    auto il_clone = (fn_il_clone)trt_resolve_module(nullptr, "shell32.dll", "ILClone", 0);
+    auto il_combine = (fn_il_combine)trt_resolve_module(nullptr, "shell32.dll", "ILCombine", 0);
+    auto il_size = (fn_il_size)trt_resolve_module(nullptr, "shell32.dll", "ILGetSize", 0);
+    auto il_eq = (fn_il_eq)trt_resolve_module(nullptr, "shell32.dll", "ILIsEqual", 0);
+    auto il_parent = (fn_il_parent)trt_resolve_module(nullptr, "shell32.dll", "ILIsParent", 0);
+    auto il_child = (fn_il_child)trt_resolve_module(nullptr, "shell32.dll", "ILFindChild", 0);
+    auto il_rmlast = (fn_il_rmlast)trt_resolve_module(nullptr, "shell32.dll", "ILRemoveLastID", 0);
+    auto il_free = (fn_il_free)trt_resolve_module(nullptr, "shell32.dll", "ILFree", 0);
+    auto path_ex = (fn_path_ex)trt_resolve_module(nullptr, "shell32.dll", "SHGetPathFromIDListEx", 0);
+
+    void* p1 = il_create("C:\\users\\player");
+    void* p2 = il_create("Documents");
+    void* c1 = il_clone(p1);
+    void* comb = il_combine(p1, p2);
+    CHECK(p1 && p2 && c1 && comb, "ILCreateFromPathA/ILClone/ILCombine succeed");
+    CHECK(il_eq(p1, c1) == 1 && il_eq(p1, p2) == 0, "ILIsEqual compares PIDLs");
+    CHECK(il_size(comb) == il_size(p1) + il_size(p2) - 2, "ILGetSize matches combined length");
+    CHECK(il_parent(p1, comb, 1) == 1 && il_child(p1, comb) != nullptr, "ILIsParent/ILFindChild match prefix");
+    CHECK(il_rmlast(comb) == 1 && il_eq(p1, comb) == 1, "ILRemoveLastID restores parent");
+    u16 wpath[260] = {};
+    CHECK(path_ex(p1, wpath, 260, 0) == 1 && wpath[0] == 'C' && wpath[1] == ':', "SHGetPathFromIDListEx decodes PIDL");
+    il_free(p1); il_free(p2); il_free(c1); il_free(comb);
+
+    // SHGetKnownFolderIDList + SHGetFolderPathAndSubDirA
+    typedef int (TRT_GUEST_ABI * fn_kf_idlist)(const u8*, u32, void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_subdir_a)(void*, u32, void*, u32, const char*, char*);
+    auto kf_idlist = (fn_kf_idlist)trt_resolve_module(nullptr, "shell32.dll", "SHGetKnownFolderIDList", 0);
+    auto subdir_a = (fn_subdir_a)trt_resolve_module(nullptr, "shell32.dll", "SHGetFolderPathAndSubDirA", 0);
+    const u8 k_docs_guid[16] = {0xD0, 0x9A, 0xD3, 0xFD, 0x8F, 0x23, 0xAF, 0x46,
+                                0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7};
+    void* kpidl = nullptr;
+    CHECK(kf_idlist(k_docs_guid, 0, nullptr, &kpidl) == 0 && kpidl != nullptr, "SHGetKnownFolderIDList(Documents) -> S_OK");
+    if (kpidl) il_free(kpidl);
+    char sbuf[260] = {};
+    CHECK(subdir_a(nullptr, 0x8005u /* CSIDL_PERSONAL|CREATE */, nullptr, 0, "MyGame\\Saves", sbuf) == 0 &&
+              strstr(sbuf, "Documents\\MyGame\\Saves") != nullptr,
+          "SHGetFolderPathAndSubDirA appends subdir and creates folder");
+
+    // DoEnvironmentSubstA / IsUserAnAdmin / SHRestricted / SHQueryRecycleBinA / SHAlloc
+    typedef u32 (TRT_GUEST_ABI * fn_env_a)(char*, u32);
+    typedef int (TRT_GUEST_ABI * fn_admin)(void);
+    typedef u32 (TRT_GUEST_ABI * fn_restr)(u32);
+    typedef void* (TRT_GUEST_ABI * fn_shalloc)(u64);
+    typedef void (TRT_GUEST_ABI * fn_shfree)(void*);
+    struct rb_info { u32 cbSize; i64 i64Size; i64 i64NumItems; };
+    typedef int (TRT_GUEST_ABI * fn_qrb_a)(const char*, rb_info*);
+    auto env_a = (fn_env_a)trt_resolve_module(nullptr, "shell32.dll", "DoEnvironmentSubstA", 0);
+    auto is_admin = (fn_admin)trt_resolve_module(nullptr, "shell32.dll", "IsUserAnAdmin", 0);
+    auto restr = (fn_restr)trt_resolve_module(nullptr, "shell32.dll", "SHRestricted", 0);
+    auto shalloc = (fn_shalloc)trt_resolve_module(nullptr, "shell32.dll", "SHAlloc", 0);
+    auto shfree = (fn_shfree)trt_resolve_module(nullptr, "shell32.dll", "SHFree", 0);
+    auto qrb_a = (fn_qrb_a)trt_resolve_module(nullptr, "shell32.dll", "SHQueryRecycleBinA", 0);
+    char ebuf[260];
+    snprintf(ebuf, sizeof(ebuf), "%%LOCALAPPDATA%%\\TestGame");
+    u32 er = env_a(ebuf, sizeof(ebuf));
+    CHECK((er >> 16) == 1 && strcmp(ebuf, "C:\\users\\player\\AppData\\Local\\TestGame") == 0,
+          "DoEnvironmentSubstA expands %LOCALAPPDATA% to MSIX C: path");
+    CHECK(is_admin() == 0 && restr(1) == 0, "IsUserAnAdmin=0 and SHRestricted=0 in MSIX");
+    void* m = shalloc(64);
+    CHECK(m != nullptr, "SHAlloc/SHFree work");
+    shfree(m);
+    rb_info rbi = {sizeof(rb_info), -1, -1};
+    CHECK(qrb_a("C:\\", &rbi) == 0 && rbi.i64Size == 0 && rbi.i64NumItems == 0,
+          "SHQueryRecycleBinA returns S_OK with empty bin");
+  }
+
   free(file);
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);

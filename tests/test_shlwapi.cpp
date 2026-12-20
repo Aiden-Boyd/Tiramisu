@@ -225,6 +225,119 @@ int main(int argc, char** argv) {
     }
   }
 
+
+  // Lane 6: Wine POSIX-to-MSIX shlwapi export completion tests (86 exports)
+  {
+    const char* k_new_shw[] = {
+        "PathCombineA", "PathCanonicalizeA", "PathRemoveExtensionA", "PathIsRelativeA",
+        "PathStripPathA", "PathGetDriveNumberA", "PathAddExtensionW", "PathAddExtensionA",
+        "PathRenameExtensionW", "PathRenameExtensionA", "PathBuildRootW", "PathBuildRootA",
+        "PathCommonPrefixW", "PathCommonPrefixA", "PathFindNextComponentW", "PathFindNextComponentA",
+        "PathIsDirectoryEmptyW", "PathIsDirectoryEmptyA", "PathIsFileSpecW", "PathIsFileSpecA",
+        "PathIsPrefixW", "PathIsPrefixA", "PathRelativePathToW", "PathRelativePathToA",
+        "PathRemoveArgsW", "PathRemoveArgsA", "PathRemoveBlanksW", "PathRemoveBlanksA",
+        "PathSearchAndQualifyW", "PathSearchAndQualifyA", "PathCreateFromUrlW", "PathCreateFromUrlA",
+        "PathIsValidCharA", "SHStrDupA", "StrToIntExW", "StrToIntExA",
+        "StrToInt64ExW", "StrToInt64ExA", "StrFormatByteSizeW", "StrFormatByteSize64A",
+        "StrFormatByteSizeA", "StrCatBuffW", "StrCatBuffA", "StrCSpnW", "StrCSpnA",
+        "StrCSpnIW", "StrCSpnIA", "StrSpnW", "StrSpnA", "StrPBrkW", "StrPBrkA",
+        "StrCmpLogicalW", "StrRStrIW", "StrRStrIA", "ChrCmpIW", "ChrCmpIA",
+        "StrRetToBufW", "StrRetToBufA", "StrRetToStrA", "SHAnsiToUnicode", "SHUnicodeToAnsi",
+        "UrlCompareW", "UrlCompareA", "UrlGetLocationW", "UrlGetLocationA",
+        "UrlApplySchemeW", "UrlApplySchemeA", "HashData", "IsOS",
+        "SHGetValueW", "SHGetValueA", "SHSetValueW", "SHSetValueA",
+        "SHDeleteValueW", "SHDeleteValueA", "SHQueryValueExW", "SHQueryValueExA",
+        "SHRegGetValueW", "SHRegGetValueA",
+        "SHCreateStreamOnFileW", "SHCreateStreamOnFileA", "SHCreateStreamOnFileEx",
+        "IStream_Read", "IStream_Write", "IStream_Reset", "IStream_Size",
+    };
+    int all_resolved = 1;
+    for (size_t i = 0; i < sizeof(k_new_shw) / sizeof(k_new_shw[0]); ++i) {
+      if (!trt_resolve_module(nullptr, "shlwapi.dll", k_new_shw[i], 0)) {
+        printf("  FAIL resolve shlwapi!%s\n", k_new_shw[i]);
+        all_resolved = 0;
+      }
+    }
+    CHECK(all_resolved == 1, "all 86 new shlwapi exports resolve");
+
+    // Path helpers
+    typedef char* (TRT_GUEST_ABI * fn_pcomb_a)(char*, const char*, const char*);
+    typedef int (TRT_GUEST_ABI * fn_paddext_a)(char*, const char*);
+    typedef int (TRT_GUEST_ABI * fn_prenext_a)(char*, const char*);
+    typedef char* (TRT_GUEST_ABI * fn_pbroot_a)(char*, int);
+    typedef int (TRT_GUEST_ABI * fn_pcomm_a)(const char*, const char*, char*);
+    typedef int (TRT_GUEST_ABI * fn_prel_a)(char*, const char*, u32, const char*, u32);
+    typedef int (TRT_GUEST_ABI * fn_pfromurl_a)(const char*, char*, u32*, u32);
+    auto pcomb = (fn_pcomb_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathCombineA", 0);
+    auto padd = (fn_paddext_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathAddExtensionA", 0);
+    auto pren = (fn_prenext_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathRenameExtensionA", 0);
+    auto pbroot = (fn_pbroot_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathBuildRootA", 0);
+    auto pcomm = (fn_pcomm_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathCommonPrefixA", 0);
+    auto prel = (fn_prel_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathRelativePathToA", 0);
+    auto pfromurl = (fn_pfromurl_a)trt_resolve_module(nullptr, "shlwapi.dll", "PathCreateFromUrlA", 0);
+
+    char pb[260] = {};
+    CHECK(pcomb(pb, "C:\\Games", "save") && strcmp(pb, "C:\\Games\\save") == 0, "PathCombineA");
+    CHECK(padd(pb, ".dat") == 1 && strcmp(pb, "C:\\Games\\save.dat") == 0, "PathAddExtensionA");
+    CHECK(pren(pb, ".bak") == 1 && strcmp(pb, "C:\\Games\\save.bak") == 0, "PathRenameExtensionA");
+    CHECK(pbroot(pb, 2) && strcmp(pb, "C:\\") == 0, "PathBuildRootA(2) -> C:\\");
+    CHECK(pcomm("C:\\Games\\A\\x", "C:\\Games\\B\\y", pb) == 8 && strcmp(pb, "C:\\Games") == 0, "PathCommonPrefixA");
+    CHECK(prel(pb, "C:\\Games\\A", 0x10u, "C:\\Games\\B\\f.txt", 0) == 1 && strcmp(pb, "..\\B\\f.txt") == 0, "PathRelativePathToA");
+    u32 ulen = sizeof(pb);
+    CHECK(pfromurl("file:///C:/Games/My%20Save.dat", pb, &ulen, 0) == 0 && strcmp(pb, "C:\\Games\\My Save.dat") == 0, "PathCreateFromUrlA");
+
+    // String & logical compare & HashData & IsOS
+    typedef int (TRT_GUEST_ABI * fn_logical_w)(const u16*, const u16*);
+    typedef int (TRT_GUEST_ABI * fn_s2i64_a)(const char*, u32, i64*);
+    typedef char* (TRT_GUEST_ABI * fn_fmt_bs_a)(i64, char*, u32);
+    typedef int (TRT_GUEST_ABI * fn_hash)(const u8*, u32, u8*, u32);
+    typedef int (TRT_GUEST_ABI * fn_isos)(u32);
+    auto logical_w = (fn_logical_w)trt_resolve_module(nullptr, "shlwapi.dll", "StrCmpLogicalW", 0);
+    auto s2i64 = (fn_s2i64_a)trt_resolve_module(nullptr, "shlwapi.dll", "StrToInt64ExA", 0);
+    auto fmt_bs = (fn_fmt_bs_a)trt_resolve_module(nullptr, "shlwapi.dll", "StrFormatByteSize64A", 0);
+    auto hash_fn = (fn_hash)trt_resolve_module(nullptr, "shlwapi.dll", "HashData", 0);
+    auto isos = (fn_isos)trt_resolve_module(nullptr, "shlwapi.dll", "IsOS", 0);
+    const u16 f2[] = {'f', 'i', 'l', 'e', '2', 0};
+    const u16 f10[] = {'f', 'i', 'l', 'e', '1', '0', 0};
+    CHECK(logical_w(f2, f10) < 0 && logical_w(f10, f2) > 0, "StrCmpLogicalW orders file2 < file10");
+    i64 hv = 0;
+    CHECK(s2i64("0x1A2B", 1, &hv) == 1 && hv == 0x1A2B, "StrToInt64ExA parses hex");
+    fmt_bs(2048, pb, sizeof(pb));
+    CHECK(strstr(pb, "2.0 KB") != nullptr, "StrFormatByteSize64A formats KB");
+    u8 h1[4] = {}, h2[4] = {};
+    const u8 msg1[] = {'a', 'b', 'c'}, msg2[] = {'a', 'b', 'd'};
+    CHECK(hash_fn(msg1, 3, h1, 4) == 0 && hash_fn(msg2, 3, h2, 4) == 0 && memcmp(h1, h2, 4) != 0,
+          "HashData produces deterministic distinct hashes");
+    CHECK(isos(0) == 1 && isos(1) == 1, "IsOS(OS_WINDOWS/OS_NT) -> TRUE");
+
+    // SHCreateStreamOnFileA + IStream_Write / Reset / Size / Read
+    typedef int (TRT_GUEST_ABI * fn_fstm_a)(const char*, u32, void**);
+    typedef int (TRT_GUEST_ABI * fn_is_w)(void*, const void*, u32);
+    typedef int (TRT_GUEST_ABI * fn_is_r)(void*, void*, u32);
+    typedef int (TRT_GUEST_ABI * fn_is_rst)(void*);
+    typedef int (TRT_GUEST_ABI * fn_is_sz)(void*, u64*);
+    auto fstm_a = (fn_fstm_a)trt_resolve_module(nullptr, "shlwapi.dll", "SHCreateStreamOnFileA", 0);
+    auto is_w = (fn_is_w)trt_resolve_module(nullptr, "shlwapi.dll", "IStream_Write", 0);
+    auto is_r = (fn_is_r)trt_resolve_module(nullptr, "shlwapi.dll", "IStream_Read", 0);
+    auto is_rst = (fn_is_rst)trt_resolve_module(nullptr, "shlwapi.dll", "IStream_Reset", 0);
+    auto is_sz = (fn_is_sz)trt_resolve_module(nullptr, "shlwapi.dll", "IStream_Size", 0);
+    void* stm = nullptr;
+    CHECK(fstm_a("C:\\lane6_stream.bin", 0x1002u /* STGM_CREATE|STGM_READWRITE */, &stm) == 0 && stm != nullptr,
+          "SHCreateStreamOnFileA creates VFS stream");
+    if (stm) {
+      const char payload[] = "MSIX_OK";
+      u64 sz = 0;
+      char rbuf[16] = {};
+      CHECK(is_w(stm, payload, 7) == 0 && is_sz(stm, &sz) == 0 && sz == 7,
+            "IStream_Write + IStream_Size -> 7");
+      CHECK(is_rst(stm) == 0 && is_r(stm, rbuf, 7) == 0 && memcmp(rbuf, "MSIX_OK", 7) == 0,
+            "IStream_Reset + IStream_Read round-trips payload");
+      void** vt = *(void***)stm;
+      typedef u32 (TRT_GUEST_ABI * fn_rel)(void*);
+      ((fn_rel)vt[2])(stm);
+    }
+  }
+
   free(file);
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);
