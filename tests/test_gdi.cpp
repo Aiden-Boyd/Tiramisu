@@ -1489,6 +1489,265 @@ int main(int argc, char** argv) {
       if (dispose && bmp) dispose(bmp);
     }
   }
+
+  // ---- Wine MSIX export completion (Lane 5: gdi32 + gdiplus) ----
+  {
+    // 1. Verify every new gdi32.dll export resolves
+    static const char* k_new_gdi32[] = {
+        "GetGraphicsMode", "ModifyWorldTransform", "CombineTransform",
+        "GetDCOrgEx", "GetCurrentPositionEx", "GetDCBrushColor", "GetDCPenColor",
+        "SetPixelV", "GetNearestColor", "CreateICA", "CreateICW",
+        "SetBrushOrgEx", "GetBrushOrgEx", "SetArcDirection", "GetArcDirection",
+        "SetMiterLimit", "GetMiterLimit", "GdiGetBatchLimit", "GdiSetBatchLimit",
+        "SetBoundsRect", "GetBoundsRect", "CreateRoundRectRgn", "CreatePolyPolygonRgn",
+        "EqualRgn", "OffsetClipRgn", "GetRegionData", "ExtCreateRegion",
+        "GetRandomRgn", "FillRgn", "FrameRgn", "PaintRgn", "InvertRgn",
+        "GdiTransparentBlt", "GdiGradientFill", "CreateBitmapIndirect",
+        "GetBitmapBits", "SetBitmapBits", "SetBitmapDimensionEx", "GetBitmapDimensionEx",
+        "AddFontMemResourceEx", "RemoveFontMemResourceEx",
+        "AddFontResourceExA", "RemoveFontResourceExA",
+        "EnumFontFamiliesA", "EnumFontFamiliesW", "EnumFontFamiliesExA",
+        "EnumFontsA", "EnumFontsW", "GetFontUnicodeRanges", "GetGlyphIndicesA",
+        "GetTextFaceW", "GetTextFaceA", "GetCharABCWidthsW", "GetCharABCWidthsA",
+        "GetCharWidthFloatW", "GetCharWidthFloatA", "GetKerningPairsA",
+        "GetTextCharset", "GetTextCharsetInfo",
+        "ResizePalette", "AnimatePalette", "GetSystemPaletteUse", "SetSystemPaletteUse",
+        "GetICMProfileA", "SetICMMode", "PolyPolygon", "PolyPolyline",
+    };
+    int gdi32_resolved = 0;
+    for (const char* name : k_new_gdi32) {
+      if (trt_resolve_module(nullptr, "gdi32.dll", name, 0)) ++gdi32_resolved;
+    }
+    CHECK(gdi32_resolved == (int)(sizeof(k_new_gdi32) / sizeof(k_new_gdi32[0])),
+          "all 67 new gdi32.dll exports resolve");
+
+    // 2. Verify every new gdiplus.dll export resolves
+    static const char* k_new_gdiplus[] = {
+        "GdipGraphicsClear", "GdipFlush",
+        "GdipGetCompositingMode", "GdipGetCompositingQuality",
+        "GdipGetInterpolationMode", "GdipGetPixelOffsetMode",
+        "GdipGetTextRenderingHint", "GdipGetPageUnit",
+        "GdipSetPageScale", "GdipGetPageScale",
+        "GdipScaleWorldTransform", "GdipResetWorldTransform", "GdipMultiplyWorldTransform",
+        "GdipSetClipRect", "GdipSetClipRegion",
+        "GdipGetClipBounds", "GdipGetClipBoundsI",
+        "GdipGetVisibleClipBounds", "GdipGetVisibleClipBoundsI", "GdipIsClipEmpty",
+        "GdipCreateRegion", "GdipCreateRegionRect", "GdipCreateRegionRectI",
+        "GdipDeleteRegion", "GdipCloneRegion",
+        "GdipCombineRegionRect", "GdipCombineRegionRectI", "GdipCombineRegionRegion",
+        "GdipIsVisibleRegionPoint", "GdipIsVisibleRegionPointI",
+        "GdipGetRegionBounds", "GdipGetRegionBoundsI",
+        "GdipSetEmpty", "GdipSetInfinite", "GdipTranslateRegion", "GdipTranslateRegionI",
+        "GdipDrawArc", "GdipDrawPie", "GdipDrawPolygon",
+        "GdipDrawRectangles", "GdipDrawRectanglesI",
+        "GdipFillPolygon", "GdipFillPolygon2", "GdipFillPolygon2I",
+        "GdipFillRectangles", "GdipFillRegion",
+        "GdipGetPenColor", "GdipGetPenWidth", "GdipGetPenDashStyle",
+        "GdipClonePen", "GdipSetPenMode", "GdipGetPenMode",
+        "GdipCreateHatchBrush", "GdipGetHatchStyle",
+        "GdipGetHatchForegroundColor", "GdipGetHatchBackgroundColor",
+        "GdipCreateLineBrush", "GdipCreateLineBrushI",
+        "GdipCreateLineBrushFromRect", "GdipCreateLineBrushFromRectI",
+        "GdipAddPathRectangleI", "GdipAddPathEllipseI", "GdipAddPathLineI",
+        "GdipAddPathArcI", "GdipAddPathPath", "GdipClonePath",
+        "GdipGetPointCount", "GdipGetPathFillMode", "GdipSetPathFillMode",
+        "GdipGetPathWorldBounds", "GdipGetPathWorldBoundsI",
+        "GdipIsMatrixIdentity", "GdipIsMatrixInvertible", "GdipIsMatrixEqual",
+        "GdipVectorTransformMatrixPoints", "GdipShearMatrix",
+        "GdipCreateFontFromLogfontW", "GdipCloneFont", "GdipGetFontUnit",
+        "GdipGetFontHeightGivenDPI", "GdipGetEmHeight",
+        "GdipGetGenericFontFamilySerif", "GdipGetGenericFontFamilyMonospace",
+        "GdipStringFormatGetGenericDefault", "GdipCloneStringFormat",
+        "GdipGetStringFormatAlign", "GdipGetStringFormatLineAlign",
+        "GdipSetStringFormatFlags", "GdipGetStringFormatFlags",
+        "GdipSetStringFormatTrimming", "GdipGetStringFormatTrimming",
+        "GdipNewPrivateFontCollection", "GdipDeletePrivateFontCollection",
+        "GdipPrivateAddFontFile", "GdipPrivateAddMemoryFont",
+        "GdipLoadImageFromFile", "GdipCreateBitmapFromGraphics",
+        "GdipCloneBitmapArea", "GdipCloneBitmapAreaI",
+        "GdipGetImageDimension", "GdipGetImageType", "GdipGetImageFlags",
+        "GdipGetImageHorizontalResolution", "GdipGetImageVerticalResolution",
+        "GdipGetImageBounds", "GdipGetImageDecodersSize", "GdipGetImageDecoders",
+        "GdipImageGetFrameDimensionsCount", "GdipImageGetFrameDimensionsList",
+        "GdipImageGetFrameCount", "GdipImageSelectActiveFrame",
+        "GdipCloneImageAttributes",
+    };
+    int gp_resolved = 0;
+    for (const char* name : k_new_gdiplus) {
+      if (resolve_gdiplus(name)) ++gp_resolved;
+    }
+    CHECK(gp_resolved == (int)(sizeof(k_new_gdiplus) / sizeof(k_new_gdiplus[0])),
+          "all 113 new gdiplus.dll exports resolve");
+
+    // 3. Functional tests for new gdi32.dll APIs
+    auto fn_CreateCompatDC = (void*(TRT_GUEST_ABI*)(void*))trt_resolve_module(nullptr, "gdi32.dll", "CreateCompatibleDC", 0);
+    auto fn_DeleteDC = (int(TRT_GUEST_ABI*)(void*))trt_resolve_module(nullptr, "gdi32.dll", "DeleteDC", 0);
+    auto fn_DeleteObject = (int(TRT_GUEST_ABI*)(void*))trt_resolve_module(nullptr, "gdi32.dll", "DeleteObject", 0);
+    auto fn_SetGraphicsMode = (int(TRT_GUEST_ABI*)(void*, int))trt_resolve_module(nullptr, "gdi32.dll", "SetGraphicsMode", 0);
+    auto fn_GetGraphicsMode = (int(TRT_GUEST_ABI*)(void*))trt_resolve_module(nullptr, "gdi32.dll", "GetGraphicsMode", 0);
+    auto fn_SetWorldTransform = (int(TRT_GUEST_ABI*)(void*, const float*))trt_resolve_module(nullptr, "gdi32.dll", "SetWorldTransform", 0);
+    auto fn_GetWorldTransform = (int(TRT_GUEST_ABI*)(void*, float*))trt_resolve_module(nullptr, "gdi32.dll", "GetWorldTransform", 0);
+    auto fn_ModifyWorldTransform = (int(TRT_GUEST_ABI*)(void*, const float*, u32))trt_resolve_module(nullptr, "gdi32.dll", "ModifyWorldTransform", 0);
+    auto fn_CombineTransform = (int(TRT_GUEST_ABI*)(float*, const float*, const float*))trt_resolve_module(nullptr, "gdi32.dll", "CombineTransform", 0);
+    auto fn_CreateRectRgn = (void*(TRT_GUEST_ABI*)(i32, i32, i32, i32))trt_resolve_module(nullptr, "gdi32.dll", "CreateRectRgn", 0);
+    auto fn_EqualRgn = (int(TRT_GUEST_ABI*)(void*, void*))trt_resolve_module(nullptr, "gdi32.dll", "EqualRgn", 0);
+    auto fn_GetRegionData = (u32(TRT_GUEST_ABI*)(void*, u32, void*))trt_resolve_module(nullptr, "gdi32.dll", "GetRegionData", 0);
+    auto fn_ExtCreateRegion = (void*(TRT_GUEST_ABI*)(const float*, u32, const void*))trt_resolve_module(nullptr, "gdi32.dll", "ExtCreateRegion", 0);
+    auto fn_GetRgnBox = (int(TRT_GUEST_ABI*)(void*, void*))trt_resolve_module(nullptr, "gdi32.dll", "GetRgnBox", 0);
+    auto fn_AddFontMem = (void*(TRT_GUEST_ABI*)(void*, u32, void*, u32*))trt_resolve_module(nullptr, "gdi32.dll", "AddFontMemResourceEx", 0);
+    auto fn_RemFontMem = (int(TRT_GUEST_ABI*)(void*))trt_resolve_module(nullptr, "gdi32.dll", "RemoveFontMemResourceEx", 0);
+    auto fn_GetUnicodeRanges = (u32(TRT_GUEST_ABI*)(void*, void*))trt_resolve_module(nullptr, "gdi32.dll", "GetFontUnicodeRanges", 0);
+    auto fn_GetTextFaceA = (int(TRT_GUEST_ABI*)(void*, int, char*))trt_resolve_module(nullptr, "gdi32.dll", "GetTextFaceA", 0);
+    auto fn_GetCharABCW = (int(TRT_GUEST_ABI*)(void*, u32, u32, void*))trt_resolve_module(nullptr, "gdi32.dll", "GetCharABCWidthsW", 0);
+    auto fn_SetBoundsRect = (u32(TRT_GUEST_ABI*)(void*, const void*, u32))trt_resolve_module(nullptr, "gdi32.dll", "SetBoundsRect", 0);
+    auto fn_GetBoundsRect = (u32(TRT_GUEST_ABI*)(void*, void*, u32))trt_resolve_module(nullptr, "gdi32.dll", "GetBoundsRect", 0);
+    auto fn_CreateDIB = (void*(TRT_GUEST_ABI*)(void*, const void*, u32, void**, void*, u32))trt_resolve_module(nullptr, "gdi32.dll", "CreateDIBSection", 0);
+    auto fn_SetBmBits = (i32(TRT_GUEST_ABI*)(void*, u32, const void*))trt_resolve_module(nullptr, "gdi32.dll", "SetBitmapBits", 0);
+    auto fn_GetBmBits = (i32(TRT_GUEST_ABI*)(void*, i32, void*))trt_resolve_module(nullptr, "gdi32.dll", "GetBitmapBits", 0);
+    auto fn_SetBmDim = (int(TRT_GUEST_ABI*)(void*, int, int, void*))trt_resolve_module(nullptr, "gdi32.dll", "SetBitmapDimensionEx", 0);
+    auto fn_GetBmDim = (int(TRT_GUEST_ABI*)(void*, void*))trt_resolve_module(nullptr, "gdi32.dll", "GetBitmapDimensionEx", 0);
+
+    void* dc = fn_CreateCompatDC(nullptr);
+    CHECK(dc != nullptr, "Lane5 gdi32: CreateCompatibleDC succeeds");
+    if (dc) {
+      CHECK(fn_GetGraphicsMode(dc) == 1, "default graphics mode is GM_COMPATIBLE");
+      CHECK(fn_SetGraphicsMode(dc, 2) == 1 && fn_GetGraphicsMode(dc) == 2, "SetGraphicsMode -> GM_ADVANCED");
+      float xf1[6] = {2.0f, 0.0f, 0.0f, 2.0f, 10.0f, 20.0f};
+      float xf2[6] = {1.0f, 0.0f, 0.0f, 1.0f, 5.0f, 7.0f};
+      float xfo[6] = {};
+      CHECK(fn_CombineTransform(xfo, xf1, xf2) == 1 && xfo[0] == 2.0f && xfo[4] == 15.0f && xfo[5] == 27.0f,
+            "CombineTransform multiplies 2x3 affine matrices");
+      CHECK(fn_SetWorldTransform(dc, xf1) == 1, "SetWorldTransform succeeds in GM_ADVANCED");
+      CHECK(fn_ModifyWorldTransform(dc, xf2, 3) == 1, "ModifyWorldTransform RIGHTMULTIPLY");
+      float cur[6] = {};
+      CHECK(fn_GetWorldTransform(dc, cur) == 1 && cur[4] == 15.0f && cur[5] == 27.0f,
+            "GetWorldTransform reflects ModifyWorldTransform");
+      CHECK(fn_ModifyWorldTransform(dc, nullptr, 1) == 1 && fn_GetWorldTransform(dc, cur) == 1 &&
+            cur[0] == 1.0f && cur[4] == 0.0f,
+            "ModifyWorldTransform MWT_IDENTITY resets to identity");
+
+      // Regions: EqualRgn, GetRegionData, ExtCreateRegion
+      void* r1 = fn_CreateRectRgn(10, 20, 50, 60);
+      void* r2 = fn_CreateRectRgn(10, 20, 50, 60);
+      CHECK(r1 && r2 && fn_EqualRgn(r1, r2) == 1, "EqualRgn returns TRUE for matching rects");
+      u32 rsz = fn_GetRegionData(r1, 0, nullptr);
+      CHECK(rsz == 48u, "GetRegionData queries 48 bytes for 1-rect region");
+      u8 rbuf[64] = {};
+      CHECK(fn_GetRegionData(r1, sizeof(rbuf), rbuf) == 48u, "GetRegionData fills RGNDATA");
+      float shift[6] = {1.0f, 0.0f, 0.0f, 1.0f, 5.0f, 10.0f};
+      void* r3 = fn_ExtCreateRegion(shift, rsz, rbuf);
+      i32 box[4] = {};
+      CHECK(r3 && fn_GetRgnBox(r3, box) == 2 && box[0] == 15 && box[1] == 30 && box[2] == 55 && box[3] == 70,
+            "ExtCreateRegion round-trips RGNDATA with XFORM");
+      fn_DeleteObject(r1); fn_DeleteObject(r2); fn_DeleteObject(r3);
+
+      // Fonts: AddFontMemResourceEx, GetFontUnicodeRanges, GetTextFaceA, GetCharABCWidthsW
+      u8 fake_ttf[16] = {0,1,0,0};
+      u32 nfonts = 0;
+      void* fh = fn_AddFontMem(fake_ttf, sizeof(fake_ttf), nullptr, &nfonts);
+      CHECK(fh != nullptr && nfonts == 1u && fn_RemFontMem(fh) == 1 && fn_RemFontMem(fh) == 0,
+            "AddFontMemResourceEx / RemoveFontMemResourceEx lifecycle");
+      u8 gs[24] = {};
+      CHECK(fn_GetUnicodeRanges(dc, nullptr) == 20u && fn_GetUnicodeRanges(dc, gs) == 20u &&
+            *(u32*)(gs + 8) == 95u && *(u32*)(gs + 12) == 1u,
+            "GetFontUnicodeRanges reports Basic Latin GLYPHSET");
+      char face[32] = {};
+      CHECK(fn_GetTextFaceA(dc, sizeof(face), face) > 1 && face[0] != 0,
+            "GetTextFaceA returns selected font face name");
+      i32 abc[6] = {};
+      CHECK(fn_GetCharABCW(dc, 'A', 'B', abc) == 1 && abc[1] > 0 && abc[4] > 0,
+            "GetCharABCWidthsW fills ABC widths");
+
+      // BoundsRect
+      i32 brc[4] = {5, 10, 40, 50}, out_brc[4] = {};
+      fn_SetBoundsRect(dc, brc, 0x0001u | 0x0004u | 0x0002u);
+      fn_GetBoundsRect(dc, out_brc, 0);
+      CHECK(out_brc[0] == 5 && out_brc[1] == 10 && out_brc[2] == 40 && out_brc[3] == 50,
+            "SetBoundsRect / GetBoundsRect accumulates bounds");
+
+      // Bitmap bits & dimension
+      u8 bmi[40] = {};
+      *(u32*)(bmi + 0) = 40; *(i32*)(bmi + 4) = 4; *(i32*)(bmi + 8) = 4;
+      *(u16*)(bmi + 12) = 1; *(u16*)(bmi + 14) = 32;
+      void* bits_ptr = nullptr;
+      void* hbm = fn_CreateDIB(dc, bmi, 0, &bits_ptr, nullptr, 0);
+      u32 pat[16]; for (int i = 0; i < 16; ++i) pat[i] = 0x11223300u + (u32)i;
+      u32 got[16] = {};
+      CHECK(hbm && fn_SetBmBits(hbm, sizeof(pat), pat) == (i32)sizeof(pat) &&
+            fn_GetBmBits(hbm, sizeof(got), got) == (i32)sizeof(got) && got[15] == 0x1122330Fu,
+            "SetBitmapBits / GetBitmapBits round-trip");
+      i32 dim[2] = {};
+      CHECK(fn_SetBmDim(hbm, 120, 80, nullptr) == 1 && fn_GetBmDim(hbm, dim) == 1 &&
+            dim[0] == 120 && dim[1] == 80,
+            "SetBitmapDimensionEx / GetBitmapDimensionEx round-trip");
+      fn_DeleteObject(hbm);
+
+      // 4. Functional tests for new gdiplus.dll APIs
+      auto gp_FromHDC = (i32(TRT_GUEST_ABI*)(void*, void**))resolve_gdiplus("GdipCreateFromHDC");
+      auto gp_DelGfx = (i32(TRT_GUEST_ABI*)(void*))resolve_gdiplus("GdipDeleteGraphics");
+      auto gp_SetPageScale = (i32(TRT_GUEST_ABI*)(void*, float))resolve_gdiplus("GdipSetPageScale");
+      auto gp_GetPageScale = (i32(TRT_GUEST_ABI*)(void*, float*))resolve_gdiplus("GdipGetPageScale");
+      auto gp_SetComp = (i32(TRT_GUEST_ABI*)(void*, i32))resolve_gdiplus("GdipSetCompositingMode");
+      auto gp_GetComp = (i32(TRT_GUEST_ABI*)(void*, i32*))resolve_gdiplus("GdipGetCompositingMode");
+      auto gp_CreateRgnRectI = (i32(TRT_GUEST_ABI*)(const i32*, void**))resolve_gdiplus("GdipCreateRegionRectI");
+      auto gp_CombineRgnRectI = (i32(TRT_GUEST_ABI*)(void*, const i32*, i32))resolve_gdiplus("GdipCombineRegionRectI");
+      auto gp_IsVisPtI = (i32(TRT_GUEST_ABI*)(void*, i32, i32, void*, i32*))resolve_gdiplus("GdipIsVisibleRegionPointI");
+      auto gp_GetRgnBoundsI = (i32(TRT_GUEST_ABI*)(void*, void*, i32*))resolve_gdiplus("GdipGetRegionBoundsI");
+      auto gp_DelRgn = (i32(TRT_GUEST_ABI*)(void*))resolve_gdiplus("GdipDeleteRegion");
+      auto gp_CreateMat = (i32(TRT_GUEST_ABI*)(void**))resolve_gdiplus("GdipCreateMatrix");
+      auto gp_IsMatId = (i32(TRT_GUEST_ABI*)(void*, i32*))resolve_gdiplus("GdipIsMatrixIdentity");
+      auto gp_IsMatInv = (i32(TRT_GUEST_ABI*)(void*, i32*))resolve_gdiplus("GdipIsMatrixInvertible");
+      auto gp_ShearMat = (i32(TRT_GUEST_ABI*)(void*, float, float, i32))resolve_gdiplus("GdipShearMatrix");
+      auto gp_DelMat = (i32(TRT_GUEST_ABI*)(void*))resolve_gdiplus("GdipDeleteMatrix");
+      auto gp_CreateBmpGfx = (i32(TRT_GUEST_ABI*)(i32, i32, void*, void**))resolve_gdiplus("GdipCreateBitmapFromGraphics");
+      auto gp_SetPx = (i32(TRT_GUEST_ABI*)(void*, i32, i32, u32))resolve_gdiplus("GdipBitmapSetPixel");
+      auto gp_GetPx = (i32(TRT_GUEST_ABI*)(void*, i32, i32, u32*))resolve_gdiplus("GdipBitmapGetPixel");
+      auto gp_CloneAreaI = (i32(TRT_GUEST_ABI*)(i32, i32, i32, i32, i32, void*, void**))resolve_gdiplus("GdipCloneBitmapAreaI");
+      auto gp_GetImgDim = (i32(TRT_GUEST_ABI*)(void*, float*, float*))resolve_gdiplus("GdipGetImageDimension");
+      auto gp_DispImg = (i32(TRT_GUEST_ABI*)(void*))resolve_gdiplus("GdipDisposeImage");
+
+      void* gfx = nullptr;
+      CHECK(gp_FromHDC(dc, &gfx) == 0 && gfx, "Lane5 gdiplus: GdipCreateFromHDC");
+      float sc = 0.0f; i32 cm = -1;
+      CHECK(gp_SetPageScale(gfx, 2.5f) == 0 && gp_GetPageScale(gfx, &sc) == 0 && sc == 2.5f,
+            "GdipSetPageScale / GdipGetPageScale round-trip");
+      CHECK(gp_SetComp(gfx, 1) == 0 && gp_GetComp(gfx, &cm) == 0 && cm == 1,
+            "GdipSetCompositingMode / GdipGetCompositingMode round-trip");
+
+      void* rgn = nullptr;
+      i32 rc1[4] = {10, 10, 50, 50}, rc2[4] = {30, 20, 40, 40}, rb[4] = {};
+      i32 vis1 = 0, vis2 = 0;
+      CHECK(gp_CreateRgnRectI(rc1, &rgn) == 0 && rgn, "GdipCreateRegionRectI");
+      CHECK(gp_CombineRgnRectI(rgn, rc2, 1) == 0, "GdipCombineRegionRectI Intersect");
+      CHECK(gp_GetRgnBoundsI(rgn, gfx, rb) == 0 && rb[0] == 30 && rb[1] == 20 && rb[2] == 30 && rb[3] == 40,
+            "GdipGetRegionBoundsI returns intersected rect");
+      CHECK(gp_IsVisPtI(rgn, 35, 25, gfx, &vis1) == 0 && vis1 == 1 &&
+            gp_IsVisPtI(rgn, 5, 5, gfx, &vis2) == 0 && vis2 == 0,
+            "GdipIsVisibleRegionPointI tests region membership");
+      gp_DelRgn(rgn);
+
+      void* mat = nullptr; i32 is_id = 0, is_inv = 0;
+      CHECK(gp_CreateMat(&mat) == 0 && gp_IsMatId(mat, &is_id) == 0 && is_id == 1 &&
+            gp_IsMatInv(mat, &is_inv) == 0 && is_inv == 1,
+            "GdipIsMatrixIdentity / GdipIsMatrixInvertible on identity");
+      CHECK(gp_ShearMat(mat, 1.0f, 0.0f, 0) == 0 && gp_IsMatId(mat, &is_id) == 0 && is_id == 0,
+            "GdipShearMatrix mutates matrix away from identity");
+      gp_DelMat(mat);
+
+      void* bmp1 = nullptr; void* bmp2 = nullptr;
+      CHECK(gp_CreateBmpGfx(8, 8, gfx, &bmp1) == 0 && bmp1, "GdipCreateBitmapFromGraphics");
+      gp_SetPx(bmp1, 3, 4, 0xFFAABBCCu);
+      CHECK(gp_CloneAreaI(2, 2, 4, 4, 0x26200Au, bmp1, &bmp2) == 0 && bmp2, "GdipCloneBitmapAreaI");
+      u32 cpx = 0; float iw = 0, ih = 0;
+      CHECK(gp_GetPx(bmp2, 1, 2, &cpx) == 0 && cpx == 0xFFAABBCCu &&
+            gp_GetImgDim(bmp2, &iw, &ih) == 0 && iw == 4.0f && ih == 4.0f,
+            "GdipCloneBitmapAreaI preserves sub-rectangle pixels and dimensions");
+      gp_DispImg(bmp2); gp_DispImg(bmp1);
+      gp_DelGfx(gfx);
+      fn_DeleteDC(dc);
+    }
+  }
+
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);
     return 1;

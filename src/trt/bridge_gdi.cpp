@@ -3672,18 +3672,48 @@ int TRT_GUEST_ABI trt_GetOutlineTextMetricsA(void* hdc, u32 cb_size,
 }
 
 
-// ---- GDI extras (Brawlhalla, OpenTTD, VacuumTube, ps3 emulator) ----
+// ---- GDI extras & Wine MSIX export completion ----
 struct gdi_xform_state {
   int graphics_mode = 1;  // GM_COMPATIBLE
   int char_extra = 0;
   float xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+  i32 brush_org_x = 0;
+  i32 brush_org_y = 0;
+  int arc_direction = 1;  // AD_COUNTERCLOCKWISE
+  float miter_limit = 10.0f;
+  u32 sys_pal_use = 1;    // SYSPAL_STATIC
+  int icm_mode = 1;       // ICM_OFF
+  bool bounds_enabled = false;
+  bool bounds_empty = true;
+  i32 bounds_rect[4] = {0, 0, 0, 0};
 };
 static std::mutex g_gdi_xform_mu;
 static std::unordered_map<uintptr_t, gdi_xform_state> g_gdi_xform;
+static std::unordered_map<uintptr_t, std::pair<i32, i32>> g_gdi_bm_dim;
+static std::unordered_map<u32, u32> g_gdi_mem_fonts;
+static u32 g_gdi_mem_font_next = 0x664D0001u;
+static u32 g_gdi_batch_limit = 1u;
+
+static void gdi_xform_mul(const float* a, const float* b, float* out) {
+  float r[6];
+  r[0] = a[0] * b[0] + a[1] * b[2];
+  r[1] = a[0] * b[1] + a[1] * b[3];
+  r[2] = a[2] * b[0] + a[3] * b[2];
+  r[3] = a[2] * b[1] + a[3] * b[3];
+  r[4] = a[4] * b[0] + a[5] * b[2] + b[4];
+  r[5] = a[4] * b[1] + a[5] * b[3] + b[5];
+  memcpy(out, r, sizeof(r));
+}
 
 static u32 TRT_GUEST_ABI trt_GetFontData(void* /*hdc*/, u32 /*table*/, u32 /*offset*/,
                                          void* /*buf*/, u32 /*cb*/) {
   return 0xFFFFFFFFu;  // GDI_ERROR (honest: no raw TTF table available)
+}
+static int TRT_GUEST_ABI trt_GetGraphicsMode(void* hdc) {
+  if (!hdc) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  return it != g_gdi_xform.end() ? it->second.graphics_mode : 1;
 }
 static int TRT_GUEST_ABI trt_SetGraphicsMode(void* hdc, int mode) {
   if (!hdc || (mode != 1 && mode != 2)) return 0;
@@ -3713,11 +3743,652 @@ static int TRT_GUEST_ABI trt_GetWorldTransform(void* hdc, float* xf) {
   }
   return 1;
 }
+static int TRT_GUEST_ABI trt_ModifyWorldTransform(void* hdc, const float* xf, u32 mode) {
+  if (!hdc) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  if (st.graphics_mode != 2) return 0;  // GM_ADVANCED required
+  if (mode == 1u) {  // MWT_IDENTITY
+    const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    memcpy(st.xform, id, sizeof(id));
+    return 1;
+  }
+  if (!xf) return 0;
+  if (mode == 2u) {  // MWT_LEFTMULTIPLY: xf * cur
+    gdi_xform_mul(xf, st.xform, st.xform);
+    return 1;
+  }
+  if (mode == 3u) {  // MWT_RIGHTMULTIPLY: cur * xf
+    gdi_xform_mul(st.xform, xf, st.xform);
+    return 1;
+  }
+  return 0;
+}
+static int TRT_GUEST_ABI trt_CombineTransform(float* out, const float* xf1, const float* xf2) {
+  if (!out || !xf1 || !xf2) return 0;
+  gdi_xform_mul(xf1, xf2, out);
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetDCOrgEx(void* hdc, void* lppt) {
+  if (!trt_user32_dc_is_valid(hdc) || !lppt) return 0;
+  i32* pt = (i32*)lppt;
+  pt[0] = 0;
+  pt[1] = 0;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetCurrentPositionEx(void* hdc, void* lppt) {
+  if (!trt_user32_dc_is_valid(hdc) || !lppt) return 0;
+  std::lock_guard<std::mutex> lk(g_sel_mu);
+  dc_selection* s = dc_sel(hdc, false);
+  i32* pt = (i32*)lppt;
+  pt[0] = s ? s->cur_x : 0;
+  pt[1] = s ? s->cur_y : 0;
+  return 1;
+}
+static u32 TRT_GUEST_ABI trt_GetDCBrushColor(void* hdc) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0xFFFFFFFFu;  // CLR_INVALID
+  std::lock_guard<std::mutex> lk(g_sel_mu);
+  dc_selection* s = dc_sel(hdc, false);
+  return s ? s->brush_color : 0x00FFFFFFu;
+}
+static u32 TRT_GUEST_ABI trt_GetDCPenColor(void* hdc) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0xFFFFFFFFu;  // CLR_INVALID
+  std::lock_guard<std::mutex> lk(g_sel_mu);
+  dc_selection* s = dc_sel(hdc, false);
+  return s ? s->pen_color : 0x00000000u;
+}
+static int TRT_GUEST_ABI trt_SetPixelV(void* hdc, int x, int y, u32 color) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0;
+  return trt_raster::set_pixel(hdc, x, y, color) ? 1 : 0;
+}
+static u32 TRT_GUEST_ABI trt_GetNearestColor(void* hdc, u32 color) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0xFFFFFFFFu;
+  return color & 0x00FFFFFFu;
+}
+static void* TRT_GUEST_ABI trt_CreateICA(const char* drv, const char* dev,
+                                         const char* port, const void* dm) {
+  return trt_CreateDCA(drv, dev, port, dm);
+}
+static void* TRT_GUEST_ABI trt_CreateICW(const u16* drv, const u16* dev,
+                                         const u16* port, const void* dm) {
+  return trt_CreateDCW(drv, dev, port, dm);
+}
+static int TRT_GUEST_ABI trt_SetBrushOrgEx(void* hdc, int x, int y, void* lppt) {
+  if (!hdc) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  if (lppt) {
+    ((i32*)lppt)[0] = st.brush_org_x;
+    ((i32*)lppt)[1] = st.brush_org_y;
+  }
+  st.brush_org_x = x;
+  st.brush_org_y = y;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetBrushOrgEx(void* hdc, void* lppt) {
+  if (!hdc || !lppt) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  ((i32*)lppt)[0] = it != g_gdi_xform.end() ? it->second.brush_org_x : 0;
+  ((i32*)lppt)[1] = it != g_gdi_xform.end() ? it->second.brush_org_y : 0;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_SetArcDirection(void* hdc, int dir) {
+  if (!hdc || (dir != 1 && dir != 2)) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  int prev = st.arc_direction;
+  st.arc_direction = dir;
+  return prev;
+}
+static int TRT_GUEST_ABI trt_GetArcDirection(void* hdc) {
+  if (!hdc) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  return it != g_gdi_xform.end() ? it->second.arc_direction : 1;
+}
+static int TRT_GUEST_ABI trt_SetMiterLimit(void* hdc, float limit, float* old_limit) {
+  if (!hdc || limit < 1.0f) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  if (old_limit) *old_limit = st.miter_limit;
+  st.miter_limit = limit;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetMiterLimit(void* hdc, float* limit) {
+  if (!hdc || !limit) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  *limit = it != g_gdi_xform.end() ? it->second.miter_limit : 10.0f;
+  return 1;
+}
+static u32 TRT_GUEST_ABI trt_GdiGetBatchLimit(void) {
+  return g_gdi_batch_limit;
+}
+static u32 TRT_GUEST_ABI trt_GdiSetBatchLimit(u32 limit) {
+  u32 prev = g_gdi_batch_limit;
+  g_gdi_batch_limit = limit ? limit : 1u;
+  return prev;
+}
+static u32 TRT_GUEST_ABI trt_SetBoundsRect(void* hdc, const void* lprc, u32 flags) {
+  if (!hdc) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  u32 prev = (st.bounds_enabled ? 0x0004u : 0x0008u) | (st.bounds_empty ? 0x0001u : 0x0002u);
+  if (flags & 0x0001u) {  // DCB_RESET
+    st.bounds_empty = true;
+    memset(st.bounds_rect, 0, sizeof(st.bounds_rect));
+  }
+  if (flags & 0x0004u) st.bounds_enabled = true;   // DCB_ENABLE
+  if (flags & 0x0008u) st.bounds_enabled = false;  // DCB_DISABLE
+  if ((flags & 0x0002u) && lprc) {  // DCB_ACCUMULATE
+    const i32* r = (const i32*)lprc;
+    if (st.bounds_empty) {
+      memcpy(st.bounds_rect, r, 16);
+      st.bounds_empty = (r[2] <= r[0] || r[3] <= r[1]);
+    } else {
+      if (r[0] < st.bounds_rect[0]) st.bounds_rect[0] = r[0];
+      if (r[1] < st.bounds_rect[1]) st.bounds_rect[1] = r[1];
+      if (r[2] > st.bounds_rect[2]) st.bounds_rect[2] = r[2];
+      if (r[3] > st.bounds_rect[3]) st.bounds_rect[3] = r[3];
+    }
+  }
+  return prev;
+}
+static u32 TRT_GUEST_ABI trt_GetBoundsRect(void* hdc, void* lprc, u32 flags) {
+  if (!hdc || !lprc) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  memcpy(lprc, st.bounds_rect, 16);
+  u32 ret = (st.bounds_enabled ? 0x0004u : 0x0008u) | (st.bounds_empty ? 0x0001u : 0x0002u);
+  if (flags & 0x0001u) {  // DCB_RESET
+    st.bounds_empty = true;
+    memset(st.bounds_rect, 0, sizeof(st.bounds_rect));
+  }
+  return ret;
+}
+
+// ---- Clipping & Regions ----
+static void* TRT_GUEST_ABI trt_CreateRoundRectRgn(int x1, int y1, int x2, int y2,
+                                                  int /*w*/, int /*h*/) {
+  return trt_CreateRectRgn(x1, y1, x2, y2);
+}
+static void* TRT_GUEST_ABI trt_CreatePolyPolygonRgn(const void* pptl, const int* pc,
+                                                    int cPoly, int /*iMode*/) {
+  if (!pptl || !pc || cPoly <= 0) return trt_CreateRectRgn(0, 0, 0, 0);
+  const i32* pts = (const i32*)pptl;
+  int total = 0;
+  for (int i = 0; i < cPoly; ++i) {
+    if (pc[i] > 0) total += pc[i];
+  }
+  if (total <= 0) return trt_CreateRectRgn(0, 0, 0, 0);
+  i32 min_x = pts[0], max_x = pts[0], min_y = pts[1], max_y = pts[1];
+  for (int i = 1; i < total; ++i) {
+    i32 x = pts[i * 2], y = pts[i * 2 + 1];
+    if (x < min_x) min_x = x;
+    if (x > max_x) max_x = x;
+    if (y < min_y) min_y = y;
+    if (y > max_y) max_y = y;
+  }
+  return trt_CreateRectRgn(min_x, min_y, max_x, max_y);
+}
+static int TRT_GUEST_ABI trt_EqualRgn(void* hrgn1, void* hrgn2) {
+  gdi_obj* o1 = obj_by_handle((u32)(uintptr_t)hrgn1);
+  gdi_obj* o2 = obj_by_handle((u32)(uintptr_t)hrgn2);
+  if (!o1 || o1->type != TRT_GDI_OBJ_REGION || !o2 || o2->type != TRT_GDI_OBJ_REGION) return 0;
+  bool e1 = (o1->rg_r <= o1->rg_l || o1->rg_b <= o1->rg_t);
+  bool e2 = (o2->rg_r <= o2->rg_l || o2->rg_b <= o2->rg_t);
+  if (e1 && e2) return 1;
+  if (e1 != e2) return 0;
+  return (o1->rg_l == o2->rg_l && o1->rg_t == o2->rg_t &&
+          o1->rg_r == o2->rg_r && o1->rg_b == o2->rg_b) ? 1 : 0;
+}
+static int TRT_GUEST_ABI trt_OffsetClipRgn(void* hdc, int x, int y) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
+  i32 l = 0, t = 0, r = 0, b = 0;
+  if (!trt_raster::clip_box(hdc, &l, &t, &r, &b)) return 1;  // NULLREGION
+  trt_raster::set_clip(hdc, l + x, t + y, r + x, b + y);
+  return (r <= l || b <= t) ? 1 : 2;
+}
+static u32 TRT_GUEST_ABI trt_GetRegionData(void* hrgn, u32 nCount, void* lpRgnData) {
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
+  bool empty = (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t);
+  u32 nRects = empty ? 0u : 1u;
+  u32 needed = 32u + nRects * 16u;
+  if (!lpRgnData) return needed;
+  if (nCount < needed) return 0;
+  u8* p = (u8*)lpRgnData;
+  memset(p, 0, needed);
+  *(u32*)(p + 0) = 32u;          // dwSize = sizeof(RGNDATAHEADER)
+  *(u32*)(p + 4) = 1u;           // iType = RDH_RECTANGLES
+  *(u32*)(p + 8) = nRects;       // nCount
+  *(u32*)(p + 12) = nRects * 16u;// nRgnSize
+  if (!empty) {
+    *(i32*)(p + 16) = o->rg_l;
+    *(i32*)(p + 20) = o->rg_t;
+    *(i32*)(p + 24) = o->rg_r;
+    *(i32*)(p + 28) = o->rg_b;
+    *(i32*)(p + 32) = o->rg_l;
+    *(i32*)(p + 36) = o->rg_t;
+    *(i32*)(p + 40) = o->rg_r;
+    *(i32*)(p + 44) = o->rg_b;
+  }
+  return needed;
+}
+static void* TRT_GUEST_ABI trt_ExtCreateRegion(const float* lpx, u32 nCount, const void* lpData) {
+  if (!lpData || nCount < 32u) return nullptr;
+  const u8* p = (const u8*)lpData;
+  u32 hdr_sz = *(const u32*)(p + 0);
+  u32 rcnt = *(const u32*)(p + 8);
+  if (hdr_sz < 32u || nCount < hdr_sz + rcnt * 16u) return nullptr;
+  if (rcnt == 0) return trt_CreateRectRgn(0, 0, 0, 0);
+  const i32* rects = (const i32*)(p + hdr_sz);
+  i32 l = rects[0], t = rects[1], r = rects[2], b = rects[3];
+  for (u32 i = 1; i < rcnt; ++i) {
+    const i32* rc = rects + i * 4;
+    if (rc[0] < l) l = rc[0];
+    if (rc[1] < t) t = rc[1];
+    if (rc[2] > r) r = rc[2];
+    if (rc[3] > b) b = rc[3];
+  }
+  if (lpx) {
+    auto tx = [&](i32 x, i32 y) -> i32 { return (i32)lroundf(x * lpx[0] + y * lpx[2] + lpx[4]); };
+    auto ty = [&](i32 x, i32 y) -> i32 { return (i32)lroundf(x * lpx[1] + y * lpx[3] + lpx[5]); };
+    i32 xs[4] = {tx(l, t), tx(r, t), tx(l, b), tx(r, b)};
+    i32 ys[4] = {ty(l, t), ty(r, t), ty(l, b), ty(r, b)};
+    l = r = xs[0]; t = b = ys[0];
+    for (int i = 1; i < 4; ++i) {
+      if (xs[i] < l) l = xs[i];
+      if (xs[i] > r) r = xs[i];
+      if (ys[i] < t) t = ys[i];
+      if (ys[i] > b) b = ys[i];
+    }
+  }
+  return trt_CreateRectRgn(l, t, r, b);
+}
+static int TRT_GUEST_ABI trt_GetRandomRgn(void* hdc, void* hrgn, int iNum) {
+  if (!trt_user32_dc_is_valid(hdc)) return -1;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) return -1;
+  if (iNum == 1) return trt_GetClipRgn(hdc, hrgn);  // CLIPRGN
+  if (iNum == 4) {  // SYSRGN
+    o->rg_l = 0;
+    o->rg_t = 0;
+    o->rg_r = trt_raster::width(hdc);
+    o->rg_b = trt_raster::height(hdc);
+    if (o->rg_r <= 0) o->rg_r = 1920;
+    if (o->rg_b <= 0) o->rg_b = 1080;
+    return 1;
+  }
+  return 0;
+}
+static int TRT_GUEST_ABI trt_FillRgn(void* hdc, void* hrgn, void* hbr) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
+  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
+    trt_raster::fill(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, trt_gdi_brush_color(hbr));
+  }
+  return 1;
+}
+static int TRT_GUEST_ABI trt_FrameRgn(void* hdc, void* hrgn, void* hbr, int w, int h) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
+  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
+    int pw = w > h ? w : h;
+    if (pw < 1) pw = 1;
+    trt_raster::frame(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, trt_gdi_brush_color(hbr), pw);
+  }
+  return 1;
+}
+static int TRT_GUEST_ABI trt_PaintRgn(void* hdc, void* hrgn) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0;
+  void* hbr = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_sel_mu);
+    dc_selection* s = dc_sel(hdc, false);
+    hbr = s ? s->brush : (void*)(uintptr_t)STOCK_BRUSH_WHITE;
+  }
+  return trt_FillRgn(hdc, hrgn, hbr);
+}
+static int TRT_GUEST_ABI trt_InvertRgn(void* hdc, void* hrgn) {
+  if (!trt_user32_dc_is_valid(hdc)) return 0;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
+  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
+    trt_raster::blit(hdc, o->rg_l, o->rg_t, o->rg_r - o->rg_l, o->rg_b - o->rg_t,
+                     hdc, o->rg_l, o->rg_t, 0x00550009u /* DSTINVERT */, 0);
+  }
+  return 1;
+}
+
+// ---- DIB / Bitmap / Blit ----
 static int TRT_GUEST_ABI trt_GdiAlphaBlend(void* dst, int dx, int dy, int dw, int dh,
                                            void* src, int sx, int sy, int sw, int sh,
-                                           u32 /*blend_fn*/) {
+                                           u32 blend_fn) {
+  u8 blend_op = (u8)(blend_fn & 0xFFu);
+  u8 const_alpha = (u8)((blend_fn >> 16) & 0xFFu);
+  if (blend_op != 0) return 0;  // only AC_SRC_OVER (0) is defined
+  if (trt_raster::alpha_blend(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, const_alpha)) {
+    return 1;
+  }
   return trt_StretchBlt(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, 0x00CC0020u);
 }
+static int TRT_GUEST_ABI trt_GdiTransparentBlt(void* dst, int dx, int dy, int dw, int dh,
+                                               void* src, int sx, int sy, int sw, int sh,
+                                               u32 cr_transparent) {
+  u32 r = cr_transparent & 0xFFu;
+  u32 g = (cr_transparent >> 8) & 0xFFu;
+  u32 b = (cr_transparent >> 16) & 0xFFu;
+  u32 key_argb = 0xFF000000u | (r << 16) | (g << 8) | b;
+  if (trt_raster::key_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, key_argb)) {
+    return 1;
+  }
+  return 0;
+}
+static int TRT_GUEST_ABI trt_GdiGradientFill(void* hdc, const void* pVertex, u32 nVertex,
+                                             const void* pMesh, u32 nMesh, u32 ulMode) {
+  if (!trt_user32_dc_is_valid(hdc) || !pVertex || !pMesh || nVertex == 0 || nMesh == 0) return 0;
+  if (ulMode != 0u && ulMode != 1u) return 0;  // GRADIENT_FILL_RECT_H=0, V=1
+  const u8* verts = (const u8*)pVertex;
+  const u32* rects = (const u32*)pMesh;
+  for (u32 i = 0; i < nMesh; ++i) {
+    u32 i0 = rects[i * 2 + 0];
+    u32 i1 = rects[i * 2 + 1];
+    if (i0 >= nVertex || i1 >= nVertex) return 0;
+    const u8* v0 = verts + i0 * 16;
+    const u8* v1 = verts + i1 * 16;
+    i32 x0 = *(const i32*)(v0 + 0), y0 = *(const i32*)(v0 + 4);
+    i32 x1 = *(const i32*)(v1 + 0), y1 = *(const i32*)(v1 + 4);
+    u32 c0 = ((u32)(*(const u16*)(v0 + 14) >> 8) << 24) |
+             ((u32)(*(const u16*)(v0 + 8) >> 8) << 16) |
+             ((u32)(*(const u16*)(v0 + 10) >> 8) << 8) |
+             ((u32)(*(const u16*)(v0 + 12) >> 8));
+    u32 c1 = ((u32)(*(const u16*)(v1 + 14) >> 8) << 24) |
+             ((u32)(*(const u16*)(v1 + 8) >> 8) << 16) |
+             ((u32)(*(const u16*)(v1 + 10) >> 8) << 8) |
+             ((u32)(*(const u16*)(v1 + 12) >> 8));
+    if ((c0 >> 24) == 0) c0 |= 0xFF000000u;
+    if ((c1 >> 24) == 0) c1 |= 0xFF000000u;
+    trt_raster::gradient(hdc, x0, y0, x1, y1, c0, c1, ulMode == 1u);
+  }
+  return 1;
+}
+static void* TRT_GUEST_ABI trt_CreateBitmapIndirect(const void* pbm) {
+  if (!pbm) return nullptr;
+  const u8* b = (const u8*)pbm;
+  i32 w = *(const i32*)(b + 4);
+  i32 h = *(const i32*)(b + 8);
+  u16 planes = *(const u16*)(b + 16);
+  u16 bpp = *(const u16*)(b + 18);
+  const void* bits = *(const void* const*)(b + 24);
+  return trt_CreateBitmap(w, h, planes ? planes : 1u, bpp ? bpp : 1u, bits);
+}
+static i32 TRT_GUEST_ABI trt_GetBitmapBits(void* hbm, i32 cb, void* lpvBits) {
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hbm);
+  if (!o || o->type != TRT_GDI_OBJ_BITMAP) return 0;
+  size_t stride = (((size_t)o->bm_w * o->bm_bpp + 15) / 16) * 2;
+  size_t total = stride * (size_t)o->bm_h;
+  if (!lpvBits) return (i32)total;
+  if (cb <= 0 || !o->bm_bits) return 0;
+  size_t to_copy = (size_t)cb < total ? (size_t)cb : total;
+  memcpy(lpvBits, o->bm_bits, to_copy);
+  return (i32)to_copy;
+}
+static i32 TRT_GUEST_ABI trt_SetBitmapBits(void* hbm, u32 cb, const void* pvBits) {
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hbm);
+  if (!o || o->type != TRT_GDI_OBJ_BITMAP || !pvBits || !o->bm_bits) return 0;
+  size_t stride = (((size_t)o->bm_w * o->bm_bpp + 15) / 16) * 2;
+  size_t total = stride * (size_t)o->bm_h;
+  size_t to_copy = (size_t)cb < total ? (size_t)cb : total;
+  memcpy(o->bm_bits, pvBits, to_copy);
+  return (i32)to_copy;
+}
+static int TRT_GUEST_ABI trt_SetBitmapDimensionEx(void* hbm, int w, int h, void* lpsz) {
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hbm);
+  if (!o || o->type != TRT_GDI_OBJ_BITMAP) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& d = g_gdi_bm_dim[(uintptr_t)hbm];
+  if (lpsz) {
+    ((i32*)lpsz)[0] = d.first;
+    ((i32*)lpsz)[1] = d.second;
+  }
+  d.first = w;
+  d.second = h;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetBitmapDimensionEx(void* hbm, void* lpsz) {
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hbm);
+  if (!o || o->type != TRT_GDI_OBJ_BITMAP || !lpsz) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_bm_dim.find((uintptr_t)hbm);
+  ((i32*)lpsz)[0] = it != g_gdi_bm_dim.end() ? it->second.first : 0;
+  ((i32*)lpsz)[1] = it != g_gdi_bm_dim.end() ? it->second.second : 0;
+  return 1;
+}
+
+// ---- Fonts & Metrics ----
+static void* TRT_GUEST_ABI trt_AddFontMemResourceEx(void* pFileView, u32 cjSize,
+                                                    void* /*pvResrved*/, u32* pNumFonts) {
+  if (!pFileView || cjSize == 0) return nullptr;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  u32 h = g_gdi_mem_font_next++;
+  g_gdi_mem_fonts[h] = cjSize;
+  if (pNumFonts) *pNumFonts = 1u;
+  return (void*)(uintptr_t)h;
+}
+static int TRT_GUEST_ABI trt_RemoveFontMemResourceEx(void* h) {
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  return g_gdi_mem_fonts.erase((u32)(uintptr_t)h) > 0 ? 1 : 0;
+}
+static int TRT_GUEST_ABI trt_AddFontResourceExA(const char* name, u32 /*fl*/, void* /*res*/) {
+  return (name && name[0]) ? 1 : 0;
+}
+static int TRT_GUEST_ABI trt_RemoveFontResourceExA(const char* name, u32 /*fl*/, void* /*res*/) {
+  return (name && name[0]) ? 1 : 0;
+}
+static int TRT_GUEST_ABI trt_EnumFontFamiliesA(void* /*hdc*/, const char* /*fam*/,
+                                               void* /*proc*/, i64 /*lparam*/) {
+  return 1;
+}
+static int TRT_GUEST_ABI trt_EnumFontFamiliesW(void* /*hdc*/, const u16* /*fam*/,
+                                               void* /*proc*/, i64 /*lparam*/) {
+  return 1;
+}
+static int TRT_GUEST_ABI trt_EnumFontFamiliesExA(void* /*hdc*/, void* /*lf*/,
+                                                 void* /*proc*/, i64 /*lparam*/, u32 /*fl*/) {
+  return 1;
+}
+static int TRT_GUEST_ABI trt_EnumFontsA(void* /*hdc*/, const char* /*face*/,
+                                        void* /*proc*/, i64 /*lparam*/) {
+  return 1;
+}
+static int TRT_GUEST_ABI trt_EnumFontsW(void* /*hdc*/, const u16* /*face*/,
+                                        void* /*proc*/, i64 /*lparam*/) {
+  return 1;
+}
+static u32 TRT_GUEST_ABI trt_GetFontUnicodeRanges(void* hdc, void* lpgs) {
+  if (!hdc) return 0;
+  // GLYPHSET: cbThis(4), flAccel(4), cGlyphsSupported(4), cRanges(4), WCRANGE[1](4) = 20 bytes
+  if (!lpgs) return 20u;
+  u8* p = (u8*)lpgs;
+  *(u32*)(p + 0) = 20u;   // cbThis
+  *(u32*)(p + 4) = 0u;    // flAccel
+  *(u32*)(p + 8) = 95u;   // cGlyphsSupported (printable ASCII 0x20..0x7E)
+  *(u32*)(p + 12) = 1u;   // cRanges
+  *(u16*)(p + 16) = 0x20u;// wcLow
+  *(u16*)(p + 18) = 95u;  // cGlyphs
+  return 20u;
+}
+static u32 TRT_GUEST_ABI trt_GetGlyphIndicesA(void* hdc, const char* lpstr, int c,
+                                              u16* pgi, u32 fl) {
+  if (!hdc || !lpstr || c <= 0 || !pgi) return 0xFFFFFFFFu;
+  std::vector<u16> wide((size_t)c);
+  for (int i = 0; i < c; ++i) wide[i] = (u16)(u8)lpstr[i];
+  return trt_GetGlyphIndicesW(hdc, wide.data(), c, pgi, fl);
+}
+static int TRT_GUEST_ABI trt_GetTextFaceW(void* hdc, int c, u16* lpName) {
+  if (!hdc) return 0;
+  u16 face[32] = {'S','y','s','t','e','m',0};
+  {
+    std::lock_guard<std::mutex> lk(g_sel_mu);
+    dc_selection* s = dc_sel(hdc, false);
+    if (s && s->font) {
+      gdi_obj* fo = obj_by_handle((u32)(uintptr_t)s->font);
+      if (fo && fo->type == TRT_GDI_OBJ_FONT) {
+        const u16* lf_face = (const u16*)(fo->data + 28);
+        if (lf_face[0] != 0) {
+          memcpy(face, lf_face, 32 * sizeof(u16));
+          face[31] = 0;
+        }
+      }
+    }
+  }
+  int len = 0;
+  while (len < 31 && face[len]) ++len;
+  int needed = len + 1;
+  if (!lpName || c <= 0) return needed;
+  int copy = c < needed ? c : needed;
+  for (int i = 0; i < copy - 1; ++i) lpName[i] = face[i];
+  lpName[copy - 1] = 0;
+  return copy;
+}
+static int TRT_GUEST_ABI trt_GetTextFaceA(void* hdc, int c, char* lpName) {
+  u16 wbuf[32] = {};
+  int wlen = trt_GetTextFaceW(hdc, 32, wbuf);
+  if (wlen <= 0) return 0;
+  if (!lpName || c <= 0) return wlen;
+  int copy = c < wlen ? c : wlen;
+  for (int i = 0; i < copy - 1; ++i) lpName[i] = (char)(wbuf[i] & 0x7Fu);
+  lpName[copy - 1] = 0;
+  return copy;
+}
+static int TRT_GUEST_ABI trt_GetCharABCWidthsW(void* hdc, u32 wFirst, u32 wLast, void* lpABC) {
+  if (!hdc || !lpABC || wLast < wFirst) return 0;
+  i32 adv = 8;
+  i32 w0 = 0;
+  if (trt_GetCharWidth32W(hdc, wFirst, wFirst, &w0) && w0 > 0) adv = w0;
+  i32* out = (i32*)lpABC;
+  u32 count = wLast - wFirst + 1u;
+  for (u32 i = 0; i < count; ++i) {
+    out[i * 3 + 0] = 0;    // abcA
+    out[i * 3 + 1] = adv;  // abcB
+    out[i * 3 + 2] = 0;    // abcC
+  }
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetCharABCWidthsA(void* hdc, u32 wFirst, u32 wLast, void* lpABC) {
+  return trt_GetCharABCWidthsW(hdc, wFirst, wLast, lpABC);
+}
+static int TRT_GUEST_ABI trt_GetCharWidthFloatW(void* hdc, u32 iFirst, u32 iLast, float* lpBuf) {
+  if (!hdc || !lpBuf || iLast < iFirst) return 0;
+  i32 adv = 8;
+  i32 w0 = 0;
+  if (trt_GetCharWidth32W(hdc, iFirst, iFirst, &w0) && w0 > 0) adv = w0;
+  u32 count = iLast - iFirst + 1u;
+  for (u32 i = 0; i < count; ++i) lpBuf[i] = (float)adv;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_GetCharWidthFloatA(void* hdc, u32 iFirst, u32 iLast, float* lpBuf) {
+  return trt_GetCharWidthFloatW(hdc, iFirst, iLast, lpBuf);
+}
+static u32 TRT_GUEST_ABI trt_GetKerningPairsA(void* /*hdc*/, u32 /*nPairs*/, void* /*lpKern*/) {
+  return 0u;
+}
+static int TRT_GUEST_ABI trt_GetTextCharset(void* hdc) {
+  if (!hdc) return 0;
+  std::lock_guard<std::mutex> lk(g_sel_mu);
+  dc_selection* s = dc_sel(hdc, false);
+  if (s && s->font) {
+    gdi_obj* fo = obj_by_handle((u32)(uintptr_t)s->font);
+    if (fo && fo->type == TRT_GDI_OBJ_FONT) return (int)fo->data[23];  // lfCharSet
+  }
+  return 0;  // ANSI_CHARSET
+}
+static int TRT_GUEST_ABI trt_GetTextCharsetInfo(void* hdc, void* lpSig, u32 /*dwFlags*/) {
+  if (!hdc) return -1;
+  if (lpSig) {
+    u32* sig = (u32*)lpSig;
+    sig[0] = 1u; sig[1] = 0u; sig[2] = 0u; sig[3] = 0u;  // fsUsb[4] (Basic Latin)
+    sig[4] = 1u; sig[5] = 0u;                            // fsCsb[2] (CP1252)
+  }
+  return trt_GetTextCharset(hdc);
+}
+
+// ---- Palette & Color Management ----
+static int TRT_GUEST_ABI trt_ResizePalette(void* hpal, u32 n) {
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hpal);
+  if (!o || o->type != TRT_GDI_OBJ_PALETTE || n == 0) return 0;
+  o->pal_count = (u16)(n > 256u ? 256u : n);
+  return 1;
+}
+static int TRT_GUEST_ABI trt_AnimatePalette(void* hpal, u32 start, u32 count, const void* ppe) {
+  return trt_SetPaletteEntries(hpal, start, count, ppe) > 0 ? 1 : 0;
+}
+static u32 TRT_GUEST_ABI trt_GetSystemPaletteUse(void* hdc) {
+  if (!hdc) return 0u;  // SYSPAL_ERROR
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto it = g_gdi_xform.find((uintptr_t)hdc);
+  return it != g_gdi_xform.end() ? it->second.sys_pal_use : 1u;  // SYSPAL_STATIC
+}
+static u32 TRT_GUEST_ABI trt_SetSystemPaletteUse(void* hdc, u32 use) {
+  if (!hdc || (use != 1u && use != 2u && use != 3u)) return 0u;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  u32 prev = st.sys_pal_use;
+  st.sys_pal_use = use;
+  return prev;
+}
+static int TRT_GUEST_ABI trt_GetICMProfileA(void* hdc, u32* pBufSize, char* pszFilename) {
+  if (!hdc || !pBufSize) return 0;
+  u16 wbuf[260] = {};
+  u32 wlen = 260;
+  int ok = gdi_GetICMProfileW(hdc, &wlen, wbuf);
+  if (!ok) {
+    *pBufSize = wlen;
+    return 0;
+  }
+  if (!pszFilename || *pBufSize < wlen) {
+    *pBufSize = wlen;
+    return 0;
+  }
+  for (u32 i = 0; i < wlen; ++i) pszFilename[i] = (char)(wbuf[i] & 0x7Fu);
+  *pBufSize = wlen;
+  return 1;
+}
+static int TRT_GUEST_ABI trt_SetICMMode(void* hdc, int mode) {
+  if (!hdc || (mode != 1 && mode != 2 && mode != 3 && mode != 4)) return 0;
+  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+  auto& st = g_gdi_xform[(uintptr_t)hdc];
+  int prev = st.icm_mode;
+  if (mode != 3) st.icm_mode = mode;  // ICM_QUERY=3 does not change mode
+  return prev;
+}
+
+// ---- Poly drawing ----
+static int TRT_GUEST_ABI trt_PolyPolygon(void* hdc, const void* apt, const int* asz, int csz) {
+  if (!trt_user32_dc_is_valid(hdc) || !apt || !asz || csz <= 0) return 0;
+  const i32* pts = (const i32*)apt;
+  int off = 0;
+  for (int i = 0; i < csz; ++i) {
+    if (asz[i] >= 2) trt_Polygon(hdc, pts + off * 2, asz[i]);
+    if (asz[i] > 0) off += asz[i];
+  }
+  return 1;
+}
+static int TRT_GUEST_ABI trt_PolyPolyline(void* hdc, const void* apt, const u32* asz, u32 csz) {
+  if (!trt_user32_dc_is_valid(hdc) || !apt || !asz || csz == 0) return 0;
+  const i32* pts = (const i32*)apt;
+  u32 off = 0;
+  for (u32 i = 0; i < csz; ++i) {
+    if (asz[i] >= 2) trt_Polyline(hdc, pts + off * 2, (int)asz[i]);
+    off += asz[i];
+  }
+  return 1;
+}
+
 static int TRT_GUEST_ABI trt_GetTextCharacterExtra(void* hdc) {
   if (!hdc) return (int)0x80000000u;
   std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
@@ -3926,6 +4597,73 @@ int trt_bridge_register_gdi(void) {
       {"GdiAlphaBlend", (void*)&trt_GdiAlphaBlend},
       {"GetTextCharacterExtra", (void*)&trt_GetTextCharacterExtra},
       {"SetTextCharacterExtra", (void*)&trt_SetTextCharacterExtra},
+      {"GetGraphicsMode", (void*)&trt_GetGraphicsMode},
+      {"ModifyWorldTransform", (void*)&trt_ModifyWorldTransform},
+      {"CombineTransform", (void*)&trt_CombineTransform},
+      {"GetDCOrgEx", (void*)&trt_GetDCOrgEx},
+      {"GetCurrentPositionEx", (void*)&trt_GetCurrentPositionEx},
+      {"GetDCBrushColor", (void*)&trt_GetDCBrushColor},
+      {"GetDCPenColor", (void*)&trt_GetDCPenColor},
+      {"SetPixelV", (void*)&trt_SetPixelV},
+      {"GetNearestColor", (void*)&trt_GetNearestColor},
+      {"CreateICA", (void*)&trt_CreateICA},
+      {"CreateICW", (void*)&trt_CreateICW},
+      {"SetBrushOrgEx", (void*)&trt_SetBrushOrgEx},
+      {"GetBrushOrgEx", (void*)&trt_GetBrushOrgEx},
+      {"SetArcDirection", (void*)&trt_SetArcDirection},
+      {"GetArcDirection", (void*)&trt_GetArcDirection},
+      {"SetMiterLimit", (void*)&trt_SetMiterLimit},
+      {"GetMiterLimit", (void*)&trt_GetMiterLimit},
+      {"GdiGetBatchLimit", (void*)&trt_GdiGetBatchLimit},
+      {"GdiSetBatchLimit", (void*)&trt_GdiSetBatchLimit},
+      {"SetBoundsRect", (void*)&trt_SetBoundsRect},
+      {"GetBoundsRect", (void*)&trt_GetBoundsRect},
+      {"CreateRoundRectRgn", (void*)&trt_CreateRoundRectRgn},
+      {"CreatePolyPolygonRgn", (void*)&trt_CreatePolyPolygonRgn},
+      {"EqualRgn", (void*)&trt_EqualRgn},
+      {"OffsetClipRgn", (void*)&trt_OffsetClipRgn},
+      {"GetRegionData", (void*)&trt_GetRegionData},
+      {"ExtCreateRegion", (void*)&trt_ExtCreateRegion},
+      {"GetRandomRgn", (void*)&trt_GetRandomRgn},
+      {"FillRgn", (void*)&trt_FillRgn},
+      {"FrameRgn", (void*)&trt_FrameRgn},
+      {"PaintRgn", (void*)&trt_PaintRgn},
+      {"InvertRgn", (void*)&trt_InvertRgn},
+      {"GdiTransparentBlt", (void*)&trt_GdiTransparentBlt},
+      {"GdiGradientFill", (void*)&trt_GdiGradientFill},
+      {"CreateBitmapIndirect", (void*)&trt_CreateBitmapIndirect},
+      {"GetBitmapBits", (void*)&trt_GetBitmapBits},
+      {"SetBitmapBits", (void*)&trt_SetBitmapBits},
+      {"SetBitmapDimensionEx", (void*)&trt_SetBitmapDimensionEx},
+      {"GetBitmapDimensionEx", (void*)&trt_GetBitmapDimensionEx},
+      {"AddFontMemResourceEx", (void*)&trt_AddFontMemResourceEx},
+      {"RemoveFontMemResourceEx", (void*)&trt_RemoveFontMemResourceEx},
+      {"AddFontResourceExA", (void*)&trt_AddFontResourceExA},
+      {"RemoveFontResourceExA", (void*)&trt_RemoveFontResourceExA},
+      {"EnumFontFamiliesA", (void*)&trt_EnumFontFamiliesA},
+      {"EnumFontFamiliesW", (void*)&trt_EnumFontFamiliesW},
+      {"EnumFontFamiliesExA", (void*)&trt_EnumFontFamiliesExA},
+      {"EnumFontsA", (void*)&trt_EnumFontsA},
+      {"EnumFontsW", (void*)&trt_EnumFontsW},
+      {"GetFontUnicodeRanges", (void*)&trt_GetFontUnicodeRanges},
+      {"GetGlyphIndicesA", (void*)&trt_GetGlyphIndicesA},
+      {"GetTextFaceW", (void*)&trt_GetTextFaceW},
+      {"GetTextFaceA", (void*)&trt_GetTextFaceA},
+      {"GetCharABCWidthsW", (void*)&trt_GetCharABCWidthsW},
+      {"GetCharABCWidthsA", (void*)&trt_GetCharABCWidthsA},
+      {"GetCharWidthFloatW", (void*)&trt_GetCharWidthFloatW},
+      {"GetCharWidthFloatA", (void*)&trt_GetCharWidthFloatA},
+      {"GetKerningPairsA", (void*)&trt_GetKerningPairsA},
+      {"GetTextCharset", (void*)&trt_GetTextCharset},
+      {"GetTextCharsetInfo", (void*)&trt_GetTextCharsetInfo},
+      {"ResizePalette", (void*)&trt_ResizePalette},
+      {"AnimatePalette", (void*)&trt_AnimatePalette},
+      {"GetSystemPaletteUse", (void*)&trt_GetSystemPaletteUse},
+      {"SetSystemPaletteUse", (void*)&trt_SetSystemPaletteUse},
+      {"GetICMProfileA", (void*)&trt_GetICMProfileA},
+      {"SetICMMode", (void*)&trt_SetICMMode},
+      {"PolyPolygon", (void*)&trt_PolyPolygon},
+      {"PolyPolyline", (void*)&trt_PolyPolyline},
   };
   trt_module_register("gdi32.dll", TRT_ROUTE_BUILTIN, k_gdi32_fns,
                       (int)(sizeof(k_gdi32_fns) / sizeof(k_gdi32_fns[0])));

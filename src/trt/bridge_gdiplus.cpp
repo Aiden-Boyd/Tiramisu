@@ -72,6 +72,7 @@ enum gp_type {
   GP_FORMAT,
   GP_MATRIX,
   GP_PALETTE,
+  GP_REGION,
 };
 
 struct gp_op {
@@ -110,6 +111,22 @@ struct gp_obj {
   bool has_color_matrix = false;
   i32 wrap_mode = 4;    // image attrs: WrapMode (default Clamp)
   u32 wrap_color = 0;
+  i32 page_unit = 0;    // UnitWorld=0, UnitPixel=2
+  float page_scale = 1.0f;
+  i32 pixel_offset = 0;
+  i32 compositing_mode = 0;
+  i32 compositing_quality = 0;
+  i32 text_hint = 0;
+  i32 pen_mode = 0;
+  i32 hatch_style = 0;
+  i32 path_fill_mode = 0;  // FillModeAlternate=0, FillModeWinding=1
+  i32 fmt_flags = 0;
+  i32 fmt_trimming = 0;
+  i32 font_style = 0;
+  i32 font_unit = 2;       // UnitPixel
+  bool rgn_empty = false;
+  bool rgn_infinite = true;
+  float rgn_rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // x, y, w, h
 };
 
 constexpr size_t kMaxObjects = 512;
@@ -906,9 +923,10 @@ i32 TRT_GUEST_ABI gdiplus_GdipTransformPoints(void* graphics, i32 dest_space,
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetPageUnit(void* graphics, i32 unit) {
-  (void)graphics;
-  (void)unit;
-  return 0;  // everything is device pixels here
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  g->page_unit = unit;
+  return 0;
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetSmoothingMode(void* graphics, i32 mode) {
@@ -921,33 +939,36 @@ i32 TRT_GUEST_ABI gdiplus_GdipSetSmoothingMode(void* graphics, i32 mode) {
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetInterpolationMode(void* graphics, i32 mode) {
   gp_obj* g = obj_get(graphics, GP_GRAPHICS);
-  if (g) g->interp = mode;
-  (void)graphics;
-  (void)mode;
+  if (!g) return 2;
+  g->interp = mode;
   return 0;
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetPixelOffsetMode(void* graphics, i32 mode) {
-  (void)graphics;
-  (void)mode;
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  g->pixel_offset = mode;
   return 0;
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetCompositingMode(void* graphics, i32 mode) {
-  (void)graphics;
-  (void)mode;
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  g->compositing_mode = mode;
   return 0;
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetCompositingQuality(void* graphics, i32 mode) {
-  (void)graphics;
-  (void)mode;
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  g->compositing_quality = mode;
   return 0;
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetTextRenderingHint(void* graphics, i32 hint) {
-  (void)graphics;
-  (void)hint;
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  g->text_hint = hint;
   return 0;
 }
 
@@ -2270,6 +2291,879 @@ static i32 TRT_GUEST_ABI gdiplus_GdipSaveImageToFile(void* /*image*/, const u16*
   return 1;  // GenericError
 }
 
+
+// ---- Wine MSIX GDI+ flat API completion ----------------------------------
+
+// Graphics state, transforms & clipping
+static i32 TRT_GUEST_ABI gdiplus_GdipGraphicsClear(void* graphics, u32 color) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  if (g->hdc) {
+    i32 w = trt_raster::width(g->hdc);
+    i32 h = trt_raster::height(g->hdc);
+    if (w > 0 && h > 0) trt_raster::fill_argb(g->hdc, 0, 0, w, h, color);
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipFlush(void* graphics, i32 /*intention*/) {
+  return obj_get(graphics, GP_GRAPHICS) ? 0 : 2;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetCompositingMode(void* graphics, i32* mode) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !mode) return 2;
+  *mode = g->compositing_mode;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetCompositingQuality(void* graphics, i32* quality) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !quality) return 2;
+  *quality = g->compositing_quality;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetInterpolationMode(void* graphics, i32* mode) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !mode) return 2;
+  *mode = g->interp;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPixelOffsetMode(void* graphics, i32* mode) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !mode) return 2;
+  *mode = g->pixel_offset;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetTextRenderingHint(void* graphics, i32* hint) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !hint) return 2;
+  *hint = g->text_hint;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPageUnit(void* graphics, i32* unit) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !unit) return 2;
+  *unit = g->page_unit;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetPageScale(void* graphics, float scale) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || scale <= 0.0f) return 2;
+  g->page_scale = scale;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPageScale(void* graphics, float* scale) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !scale) return 2;
+  *scale = g->page_scale;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipScaleWorldTransform(void* graphics, float sx, float sy, i32 order) {
+  return gdiplus_GdipScaleTransform(graphics, sx, sy, order);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipResetWorldTransform(void* graphics) {
+  return gdiplus_GdipResetTransform(graphics);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipMultiplyWorldTransform(void* graphics, void* matrix, i32 order) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  gp_obj* m = obj_get(matrix, GP_MATRIX);
+  if (!g || !m) return 2;
+  float out[6];
+  if (order == 0) mat_mul(m->m, g->m, out);
+  else mat_mul(g->m, m->m, out);
+  memcpy(g->m, out, sizeof(out));
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetClipRect(void* graphics, float x, float y, float w, float h, i32 mode) {
+  return gdiplus_GdipSetClipRectI(graphics, f2i(x), f2i(y), f2i(w), f2i(h), mode);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetClipRegion(void* graphics, void* region, i32 mode) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!g || !r) return 2;
+  if (r->rgn_infinite) return gdiplus_GdipResetClip(graphics);
+  if (r->rgn_empty) return gdiplus_GdipSetClipRectI(graphics, 0, 0, 0, 0, mode);
+  return gdiplus_GdipSetClipRect(graphics, r->rgn_rect[0], r->rgn_rect[1],
+                                 r->rgn_rect[2], r->rgn_rect[3], mode);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetClipBounds(void* graphics, float* rect) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !rect) return 2;
+  i32 l = 0, t = 0, r = 0, b = 0;
+  if (g->hdc && trt_raster::clip_box(g->hdc, &l, &t, &r, &b)) {
+    rect[0] = (float)l; rect[1] = (float)t;
+    rect[2] = (float)(r - l); rect[3] = (float)(b - t);
+  } else if (g->has_clip) {
+    memcpy(rect, g->clip, 16);
+  } else {
+    rect[0] = 0.0f; rect[1] = 0.0f; rect[2] = 1920.0f; rect[3] = 1080.0f;
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetClipBoundsI(void* graphics, i32* rect) {
+  if (!rect) return 2;
+  float rf[4];
+  i32 st = gdiplus_GdipGetClipBounds(graphics, rf);
+  if (st != 0) return st;
+  rect[0] = f2i(rf[0]); rect[1] = f2i(rf[1]);
+  rect[2] = f2i(rf[2]); rect[3] = f2i(rf[3]);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetVisibleClipBounds(void* graphics, float* rect) {
+  return gdiplus_GdipGetClipBounds(graphics, rect);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetVisibleClipBoundsI(void* graphics, i32* rect) {
+  return gdiplus_GdipGetClipBoundsI(graphics, rect);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipIsClipEmpty(void* graphics, i32* result) {
+  if (!result) return 2;
+  float rf[4];
+  i32 st = gdiplus_GdipGetClipBounds(graphics, rf);
+  if (st != 0) return st;
+  *result = (rf[2] <= 0.0f || rf[3] <= 0.0f) ? 1 : 0;
+  return 0;
+}
+
+// Regions
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateRegion(void** region) {
+  if (!region) return 2;
+  gp_obj* r = obj_new(GP_REGION);
+  if (!r) return 3;
+  r->rgn_infinite = true;
+  r->rgn_empty = false;
+  *region = r;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateRegionRect(const float* rect, void** region) {
+  if (!rect || !region) return 2;
+  gp_obj* r = obj_new(GP_REGION);
+  if (!r) return 3;
+  r->rgn_infinite = false;
+  r->rgn_empty = (rect[2] <= 0.0f || rect[3] <= 0.0f);
+  memcpy(r->rgn_rect, rect, 16);
+  *region = r;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateRegionRectI(const i32* rect, void** region) {
+  if (!rect || !region) return 2;
+  float rf[4] = {(float)rect[0], (float)rect[1], (float)rect[2], (float)rect[3]};
+  return gdiplus_GdipCreateRegionRect(rf, region);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipDeleteRegion(void* region) {
+  if (!obj_get(region, GP_REGION)) return 2;
+  obj_delete(region);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneRegion(void* region, void** clone) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r || !clone) return 2;
+  gp_obj* c = obj_new(GP_REGION);
+  if (!c) return 3;
+  c->rgn_infinite = r->rgn_infinite;
+  c->rgn_empty = r->rgn_empty;
+  memcpy(c->rgn_rect, r->rgn_rect, 16);
+  *clone = c;
+  return 0;
+}
+static void gp_rgn_combine_rect(gp_obj* r, float x, float y, float w, float h, i32 mode) {
+  bool in_empty = (w <= 0.0f || h <= 0.0f);
+  if (mode == 0) {  // CombineModeReplace
+    r->rgn_infinite = false;
+    r->rgn_empty = in_empty;
+    r->rgn_rect[0] = x; r->rgn_rect[1] = y; r->rgn_rect[2] = w; r->rgn_rect[3] = h;
+    return;
+  }
+  if (mode == 1) {  // CombineModeIntersect
+    if (in_empty || r->rgn_empty) { r->rgn_infinite = false; r->rgn_empty = true; return; }
+    if (r->rgn_infinite) {
+      r->rgn_infinite = false;
+      r->rgn_rect[0] = x; r->rgn_rect[1] = y; r->rgn_rect[2] = w; r->rgn_rect[3] = h;
+      return;
+    }
+    float l = r->rgn_rect[0] > x ? r->rgn_rect[0] : x;
+    float t = r->rgn_rect[1] > y ? r->rgn_rect[1] : y;
+    float r1 = r->rgn_rect[0] + r->rgn_rect[2], r2 = x + w;
+    float b1 = r->rgn_rect[1] + r->rgn_rect[3], b2 = y + h;
+    float rr = r1 < r2 ? r1 : r2;
+    float bb = b1 < b2 ? b1 : b2;
+    if (rr <= l || bb <= t) { r->rgn_empty = true; r->rgn_rect[2] = r->rgn_rect[3] = 0; }
+    else { r->rgn_rect[0] = l; r->rgn_rect[1] = t; r->rgn_rect[2] = rr - l; r->rgn_rect[3] = bb - t; }
+    return;
+  }
+  if (mode == 2) {  // CombineModeUnion
+    if (in_empty || r->rgn_infinite) return;
+    if (r->rgn_empty) {
+      r->rgn_empty = false;
+      r->rgn_rect[0] = x; r->rgn_rect[1] = y; r->rgn_rect[2] = w; r->rgn_rect[3] = h;
+      return;
+    }
+    float l = r->rgn_rect[0] < x ? r->rgn_rect[0] : x;
+    float t = r->rgn_rect[1] < y ? r->rgn_rect[1] : y;
+    float r1 = r->rgn_rect[0] + r->rgn_rect[2], r2 = x + w;
+    float b1 = r->rgn_rect[1] + r->rgn_rect[3], b2 = y + h;
+    float rr = r1 > r2 ? r1 : r2;
+    float bb = b1 > b2 ? b1 : b2;
+    r->rgn_rect[0] = l; r->rgn_rect[1] = t; r->rgn_rect[2] = rr - l; r->rgn_rect[3] = bb - t;
+    return;
+  }
+  if (mode == 4) {  // CombineModeExclude
+    if (!in_empty && !r->rgn_empty && !r->rgn_infinite) {
+      if (x <= r->rgn_rect[0] && y <= r->rgn_rect[1] &&
+          x + w >= r->rgn_rect[0] + r->rgn_rect[2] &&
+          y + h >= r->rgn_rect[1] + r->rgn_rect[3]) {
+        r->rgn_empty = true;
+      }
+    }
+  }
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCombineRegionRect(void* region, const float* rect, i32 mode) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r || !rect) return 2;
+  gp_rgn_combine_rect(r, rect[0], rect[1], rect[2], rect[3], mode);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCombineRegionRectI(void* region, const i32* rect, i32 mode) {
+  if (!rect) return 2;
+  float rf[4] = {(float)rect[0], (float)rect[1], (float)rect[2], (float)rect[3]};
+  return gdiplus_GdipCombineRegionRect(region, rf, mode);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCombineRegionRegion(void* region, void* region2, i32 mode) {
+  gp_obj* r1 = obj_get(region, GP_REGION);
+  gp_obj* r2 = obj_get(region2, GP_REGION);
+  if (!r1 || !r2) return 2;
+  if (r2->rgn_infinite) {
+    if (mode == 0 || mode == 2) { r1->rgn_infinite = true; r1->rgn_empty = false; }
+    else if (mode == 4) { r1->rgn_infinite = false; r1->rgn_empty = true; }
+    return 0;
+  }
+  if (r2->rgn_empty) {
+    if (mode == 0 || mode == 1) { r1->rgn_infinite = false; r1->rgn_empty = true; }
+    return 0;
+  }
+  gp_rgn_combine_rect(r1, r2->rgn_rect[0], r2->rgn_rect[1], r2->rgn_rect[2], r2->rgn_rect[3], mode);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipIsVisibleRegionPoint(void* region, float x, float y,
+                                                          void* /*graphics*/, i32* result) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r || !result) return 2;
+  if (r->rgn_infinite) { *result = 1; return 0; }
+  if (r->rgn_empty) { *result = 0; return 0; }
+  *result = (x >= r->rgn_rect[0] && x < r->rgn_rect[0] + r->rgn_rect[2] &&
+             y >= r->rgn_rect[1] && y < r->rgn_rect[1] + r->rgn_rect[3]) ? 1 : 0;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipIsVisibleRegionPointI(void* region, i32 x, i32 y,
+                                                           void* graphics, i32* result) {
+  return gdiplus_GdipIsVisibleRegionPoint(region, (float)x, (float)y, graphics, result);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetRegionBounds(void* region, void* /*graphics*/, float* rect) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r || !rect) return 2;
+  if (r->rgn_empty) { rect[0] = rect[1] = rect[2] = rect[3] = 0.0f; }
+  else if (r->rgn_infinite) { rect[0] = -4194304.0f; rect[1] = -4194304.0f; rect[2] = 8388608.0f; rect[3] = 8388608.0f; }
+  else { memcpy(rect, r->rgn_rect, 16); }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetRegionBoundsI(void* region, void* graphics, i32* rect) {
+  if (!rect) return 2;
+  float rf[4];
+  i32 st = gdiplus_GdipGetRegionBounds(region, graphics, rf);
+  if (st != 0) return st;
+  rect[0] = f2i(rf[0]); rect[1] = f2i(rf[1]);
+  rect[2] = f2i(rf[2]); rect[3] = f2i(rf[3]);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetEmpty(void* region) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r) return 2;
+  r->rgn_infinite = false;
+  r->rgn_empty = true;
+  memset(r->rgn_rect, 0, 16);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetInfinite(void* region) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r) return 2;
+  r->rgn_infinite = true;
+  r->rgn_empty = false;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipTranslateRegion(void* region, float dx, float dy) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r) return 2;
+  if (!r->rgn_infinite && !r->rgn_empty) {
+    r->rgn_rect[0] += dx;
+    r->rgn_rect[1] += dy;
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipTranslateRegionI(void* region, i32 dx, i32 dy) {
+  return gdiplus_GdipTranslateRegion(region, (float)dx, (float)dy);
+}
+
+// Drawing & Filling
+static i32 TRT_GUEST_ABI gdiplus_GdipDrawArc(void* g, void* pen, float x, float y, float w, float h,
+                                             float startAngle, float sweepAngle) {
+  return gdiplus_GdipDrawArcI(g, pen, f2i(x), f2i(y), f2i(w), f2i(h), startAngle, sweepAngle);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipDrawPie(void* g, void* pen, float x, float y, float w, float h,
+                                             float startAngle, float sweepAngle) {
+  return gdiplus_GdipDrawPieI(g, pen, f2i(x), f2i(y), f2i(w), f2i(h), startAngle, sweepAngle);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipDrawPolygon(void* graphics, void* pen, const float* points, i32 count) {
+  if (!points || count < 2) return 2;
+  std::vector<i32> ipt((size_t)count * 2);
+  for (i32 i = 0; i < count * 2; ++i) ipt[i] = f2i(points[i]);
+  return gdiplus_GdipDrawPolygonI(graphics, pen, ipt.data(), count);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipDrawRectangles(void* g, void* pen, const float* rects, i32 count) {
+  if (!rects || count <= 0) return 2;
+  for (i32 i = 0; i < count; ++i) {
+    i32 st = gdiplus_GdipDrawRectangle(g, pen, rects[i*4], rects[i*4+1], rects[i*4+2], rects[i*4+3]);
+    if (st != 0) return st;
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipDrawRectanglesI(void* g, void* pen, const i32* rects, i32 count) {
+  if (!rects || count <= 0) return 2;
+  for (i32 i = 0; i < count; ++i) {
+    i32 st = gdiplus_GdipDrawRectangleI(g, pen, rects[i*4], rects[i*4+1], rects[i*4+2], rects[i*4+3]);
+    if (st != 0) return st;
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipFillPolygon(void* graphics, void* brush, const float* points,
+                                                 i32 count, i32 fillMode) {
+  if (!points || count < 3) return 2;
+  std::vector<i32> ipt((size_t)count * 2);
+  for (i32 i = 0; i < count * 2; ++i) ipt[i] = f2i(points[i]);
+  return gdiplus_GdipFillPolygonI(graphics, brush, ipt.data(), count, fillMode);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipFillPolygon2(void* graphics, void* brush, const float* points, i32 count) {
+  return gdiplus_GdipFillPolygon(graphics, brush, points, count, 0);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipFillPolygon2I(void* graphics, void* brush, const i32* points, i32 count) {
+  return gdiplus_GdipFillPolygonI(graphics, brush, points, count, 0);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipFillRectangles(void* g, void* brush, const float* rects, i32 count) {
+  if (!rects || count <= 0) return 2;
+  for (i32 i = 0; i < count; ++i) {
+    i32 st = gdiplus_GdipFillRectangle(g, brush, rects[i*4], rects[i*4+1], rects[i*4+2], rects[i*4+3]);
+    if (st != 0) return st;
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipFillRegion(void* g, void* brush, void* region) {
+  gp_obj* r = obj_get(region, GP_REGION);
+  if (!r) return 2;
+  if (r->rgn_empty) return 0;
+  if (r->rgn_infinite) return gdiplus_GdipFillRectangle(g, brush, 0, 0, 1920, 1080);
+  return gdiplus_GdipFillRectangle(g, brush, r->rgn_rect[0], r->rgn_rect[1],
+                                   r->rgn_rect[2], r->rgn_rect[3]);
+}
+
+// Pens & Brushes
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPenColor(void* pen, u32* argb) {
+  gp_obj* p = obj_get(pen, GP_PEN);
+  if (!p || !argb) return 2;
+  *argb = p->argb;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPenWidth(void* pen, float* width) {
+  gp_obj* p = obj_get(pen, GP_PEN);
+  if (!p || !width) return 2;
+  *width = p->width;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPenDashStyle(void* pen, i32* style) {
+  gp_obj* p = obj_get(pen, GP_PEN);
+  if (!p || !style) return 2;
+  *style = p->dash_style;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipClonePen(void* pen, void** clone) {
+  gp_obj* p = obj_get(pen, GP_PEN);
+  if (!p || !clone) return 2;
+  gp_obj* c = obj_new(GP_PEN);
+  if (!c) return 3;
+  c->argb = p->argb;
+  c->width = p->width;
+  c->dash_style = p->dash_style;
+  c->pen_mode = p->pen_mode;
+  *clone = c;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetPenMode(void* pen, i32 mode) {
+  gp_obj* p = obj_get(pen, GP_PEN);
+  if (!p) return 2;
+  p->pen_mode = mode;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPenMode(void* pen, i32* mode) {
+  gp_obj* p = obj_get(pen, GP_PEN);
+  if (!p || !mode) return 2;
+  *mode = p->pen_mode;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateHatchBrush(i32 style, u32 forecol, u32 backcol, void** brush) {
+  if (!brush) return 2;
+  gp_obj* b = obj_new(GP_BRUSH);
+  if (!b) return 3;
+  b->hatch_style = style;
+  b->argb = forecol;
+  b->argb2 = backcol;
+  *brush = b;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetHatchStyle(void* brush, i32* style) {
+  gp_obj* b = obj_get(brush, GP_BRUSH);
+  if (!b || !style) return 2;
+  *style = b->hatch_style;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetHatchForegroundColor(void* brush, u32* forecol) {
+  gp_obj* b = obj_get(brush, GP_BRUSH);
+  if (!b || !forecol) return 2;
+  *forecol = b->argb;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetHatchBackgroundColor(void* brush, u32* backcol) {
+  gp_obj* b = obj_get(brush, GP_BRUSH);
+  if (!b || !backcol) return 2;
+  *backcol = b->argb2;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateLineBrush(const float* pt1, const float* pt2,
+                                                     u32 col1, u32 col2, i32 /*wrapMode*/, void** brush) {
+  if (!pt1 || !pt2 || !brush) return 2;
+  gp_obj* b = obj_new(GP_BRUSH);
+  if (!b) return 3;
+  b->argb = col1;
+  b->argb2 = col2;
+  b->brush_gradient = true;
+  float dx = pt2[0] - pt1[0], dy = pt2[1] - pt1[1];
+  b->brush_angle = atan2f(dy, dx) * (180.0f / 3.14159265f);
+  b->brush_rect[0] = f2i(pt1[0] < pt2[0] ? pt1[0] : pt2[0]);
+  b->brush_rect[1] = f2i(pt1[1] < pt2[1] ? pt1[1] : pt2[1]);
+  b->brush_rect[2] = f2i(fabsf(dx));
+  b->brush_rect[3] = f2i(fabsf(dy));
+  *brush = b;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateLineBrushI(const i32* pt1, const i32* pt2,
+                                                      u32 col1, u32 col2, i32 wrapMode, void** brush) {
+  if (!pt1 || !pt2) return 2;
+  float f1[2] = {(float)pt1[0], (float)pt1[1]};
+  float f2[2] = {(float)pt2[0], (float)pt2[1]};
+  return gdiplus_GdipCreateLineBrush(f1, f2, col1, col2, wrapMode, brush);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateLineBrushFromRect(const float* rect, u32 col1, u32 col2,
+                                                             i32 mode, i32 wrapMode, void** brush) {
+  if (!rect || !brush) return 2;
+  i32 ri[4] = {f2i(rect[0]), f2i(rect[1]), f2i(rect[2]), f2i(rect[3])};
+  float angle = (mode == 1) ? 90.0f : (mode == 2) ? 45.0f : (mode == 3) ? 135.0f : 0.0f;
+  return gdiplus_GdipCreateLineBrushFromRectWithAngleI(ri, col1, col2, angle, 0, wrapMode, brush);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateLineBrushFromRectI(const i32* rect, u32 col1, u32 col2,
+                                                              i32 mode, i32 wrapMode, void** brush) {
+  if (!rect || !brush) return 2;
+  float angle = (mode == 1) ? 90.0f : (mode == 2) ? 45.0f : (mode == 3) ? 135.0f : 0.0f;
+  return gdiplus_GdipCreateLineBrushFromRectWithAngleI(rect, col1, col2, angle, 0, wrapMode, brush);
+}
+
+// Paths
+static i32 TRT_GUEST_ABI gdiplus_GdipAddPathRectangleI(void* path, i32 x, i32 y, i32 w, i32 h) {
+  return gdiplus_GdipAddPathRectangle(path, (float)x, (float)y, (float)w, (float)h);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipAddPathEllipseI(void* path, i32 x, i32 y, i32 w, i32 h) {
+  return gdiplus_GdipAddPathEllipse(path, (float)x, (float)y, (float)w, (float)h);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipAddPathLineI(void* path, i32 x1, i32 y1, i32 x2, i32 y2) {
+  return gdiplus_GdipAddPathLine(path, (float)x1, (float)y1, (float)x2, (float)y2);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipAddPathArcI(void* path, i32 x, i32 y, i32 w, i32 h,
+                                                 float startAngle, float sweepAngle) {
+  return gdiplus_GdipAddPathArc(path, (float)x, (float)y, (float)w, (float)h, startAngle, sweepAngle);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipAddPathPath(void* path, void* addingPath, i32 /*connect*/) {
+  gp_obj* dst = obj_get(path, GP_PATH);
+  gp_obj* src = obj_get(addingPath, GP_PATH);
+  if (!dst || !src) return 2;
+  for (const auto& op : src->ops) dst->ops.push_back(op);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipClonePath(void* path, void** clone) {
+  gp_obj* p = obj_get(path, GP_PATH);
+  if (!p || !clone) return 2;
+  gp_obj* c = obj_new(GP_PATH);
+  if (!c) return 3;
+  c->ops = p->ops;
+  c->path_fill_mode = p->path_fill_mode;
+  *clone = c;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPointCount(void* path, i32* count) {
+  gp_obj* p = obj_get(path, GP_PATH);
+  if (!p || !count) return 2;
+  i32 total = 0;
+  for (const auto& op : p->ops) {
+    if (op.kind == 4) total += (i32)(op.pts.size() / 2);
+    else if (op.kind == 2) total += 2;
+    else total += 4;
+  }
+  *count = total;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPathFillMode(void* path, i32* fillMode) {
+  gp_obj* p = obj_get(path, GP_PATH);
+  if (!p || !fillMode) return 2;
+  *fillMode = p->path_fill_mode;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetPathFillMode(void* path, i32 fillMode) {
+  gp_obj* p = obj_get(path, GP_PATH);
+  if (!p) return 2;
+  p->path_fill_mode = fillMode;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPathWorldBounds(void* path, float* bounds, void* /*matrix*/, void* /*pen*/) {
+  gp_obj* p = obj_get(path, GP_PATH);
+  if (!p || !bounds) return 2;
+  if (p->ops.empty()) { bounds[0] = bounds[1] = bounds[2] = bounds[3] = 0.0f; return 0; }
+  bool first = true;
+  i32 l = 0, t = 0, r = 0, b = 0;
+  auto add_pt = [&](i32 x, i32 y) {
+    if (first) { l = r = x; t = b = y; first = false; }
+    else { if (x < l) l = x; if (x > r) r = x; if (y < t) t = y; if (y > b) b = y; }
+  };
+  for (const auto& op : p->ops) {
+    if (op.kind == 4) {
+      for (size_t i = 0; i + 1 < op.pts.size(); i += 2) add_pt(op.pts[i], op.pts[i + 1]);
+    } else if (op.kind == 2) {
+      add_pt(op.i[0], op.i[1]); add_pt(op.i[2], op.i[3]);
+    } else {
+      add_pt(op.i[0], op.i[1]); add_pt(op.i[0] + op.i[2], op.i[1] + op.i[3]);
+    }
+  }
+  bounds[0] = (float)l; bounds[1] = (float)t;
+  bounds[2] = (float)(r - l); bounds[3] = (float)(b - t);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetPathWorldBoundsI(void* path, i32* bounds, void* matrix, void* pen) {
+  if (!bounds) return 2;
+  float bf[4];
+  i32 st = gdiplus_GdipGetPathWorldBounds(path, bf, matrix, pen);
+  if (st != 0) return st;
+  bounds[0] = f2i(bf[0]); bounds[1] = f2i(bf[1]);
+  bounds[2] = f2i(bf[2]); bounds[3] = f2i(bf[3]);
+  return 0;
+}
+
+// Matrix
+static i32 TRT_GUEST_ABI gdiplus_GdipIsMatrixIdentity(void* matrix, i32* result) {
+  gp_obj* m = obj_get(matrix, GP_MATRIX);
+  if (!m || !result) return 2;
+  const float eps = 1e-5f;
+  *result = (fabsf(m->m[0] - 1.0f) < eps && fabsf(m->m[1]) < eps &&
+             fabsf(m->m[2]) < eps && fabsf(m->m[3] - 1.0f) < eps &&
+             fabsf(m->m[4]) < eps && fabsf(m->m[5]) < eps) ? 1 : 0;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipIsMatrixInvertible(void* matrix, i32* result) {
+  gp_obj* m = obj_get(matrix, GP_MATRIX);
+  if (!m || !result) return 2;
+  float det = m->m[0] * m->m[3] - m->m[1] * m->m[2];
+  *result = (fabsf(det) > 1e-6f) ? 1 : 0;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipIsMatrixEqual(void* m1, void* m2, i32* result) {
+  gp_obj* a = obj_get(m1, GP_MATRIX);
+  gp_obj* b = obj_get(m2, GP_MATRIX);
+  if (!a || !b || !result) return 2;
+  const float eps = 1e-5f;
+  for (int i = 0; i < 6; ++i) {
+    if (fabsf(a->m[i] - b->m[i]) >= eps) { *result = 0; return 0; }
+  }
+  *result = 1;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipVectorTransformMatrixPoints(void* matrix, float* pts, i32 count) {
+  gp_obj* m = obj_get(matrix, GP_MATRIX);
+  if (!m || !pts || count <= 0) return 2;
+  for (i32 i = 0; i < count; ++i) {
+    float x = pts[i * 2], y = pts[i * 2 + 1];
+    pts[i * 2]     = x * m->m[0] + y * m->m[2];
+    pts[i * 2 + 1] = x * m->m[1] + y * m->m[3];
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipShearMatrix(void* matrix, float shearX, float shearY, i32 order) {
+  gp_obj* m = obj_get(matrix, GP_MATRIX);
+  if (!m) return 2;
+  float sh[6] = {1.0f, shearY, shearX, 1.0f, 0.0f, 0.0f};
+  float out[6];
+  if (order == 0) mat_mul(sh, m->m, out);
+  else mat_mul(m->m, sh, out);
+  memcpy(m->m, out, sizeof(out));
+  return 0;
+}
+
+// Fonts, StringFormat & FontCollection
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateFontFromLogfontW(void* /*hdc*/, const void* lf, void** font) {
+  if (!lf || !font) return 2;
+  gp_obj* f = obj_new(GP_FONT);
+  if (!f) return 3;
+  i32 h = *(const i32*)lf;
+  f->width = h ? (float)(h < 0 ? -h : h) : 13.0f;
+  i32 weight = *(const i32*)((const u8*)lf + 16);
+  u8 italic = *((const u8*)lf + 20);
+  f->font_style = (weight >= 700 ? 1 : 0) | (italic ? 2 : 0);
+  *font = f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneFont(void* font, void** cloneFont) {
+  gp_obj* f = obj_get(font, GP_FONT);
+  if (!f || !cloneFont) return 2;
+  gp_obj* c = obj_new(GP_FONT);
+  if (!c) return 3;
+  c->width = f->width;
+  c->font_style = f->font_style;
+  c->font_unit = f->font_unit;
+  *cloneFont = c;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFontUnit(void* font, i32* unit) {
+  gp_obj* f = obj_get(font, GP_FONT);
+  if (!f || !unit) return 2;
+  *unit = f->font_unit;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetFontHeightGivenDPI(void* font, float dpi, float* height) {
+  gp_obj* f = obj_get(font, GP_FONT);
+  if (!f || !height || dpi <= 0.0f) return 2;
+  float em = f->width > 0.0f ? f->width : 13.0f;
+  *height = em * (dpi / 96.0f) * 1.15f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetEmHeight(void* fam, i32 /*style*/, u16* emHeight) {
+  if (!fam || !emHeight) return 2;
+  *emHeight = 2048;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetGenericFontFamilySerif(void** nativeFamily) {
+  if (!nativeFamily) return 2;
+  gp_obj* f = obj_new(GP_FONT);
+  if (!f) return 3;
+  f->width = 13.0f;
+  *nativeFamily = f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetGenericFontFamilyMonospace(void** nativeFamily) {
+  return gdiplus_GdipGetGenericFontFamilySerif(nativeFamily);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipStringFormatGetGenericDefault(void** format) {
+  if (!format) return 2;
+  gp_obj* f = obj_new(GP_FORMAT);
+  if (!f) return 3;
+  *format = f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneStringFormat(void* format, void** newFormat) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f || !newFormat) return 2;
+  gp_obj* c = obj_new(GP_FORMAT);
+  if (!c) return 3;
+  c->align = f->align;
+  c->line_align = f->line_align;
+  c->fmt_flags = f->fmt_flags;
+  c->fmt_trimming = f->fmt_trimming;
+  *newFormat = c;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetStringFormatAlign(void* format, i32* align) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f || !align) return 2;
+  *align = f->align;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetStringFormatLineAlign(void* format, i32* align) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f || !align) return 2;
+  *align = f->line_align;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetStringFormatFlags(void* format, i32 flags) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f) return 2;
+  f->fmt_flags = flags;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetStringFormatFlags(void* format, i32* flags) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f || !flags) return 2;
+  *flags = f->fmt_flags;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipSetStringFormatTrimming(void* format, i32 trimming) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f) return 2;
+  f->fmt_trimming = trimming;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetStringFormatTrimming(void* format, i32* trimming) {
+  gp_obj* f = obj_get(format, GP_FORMAT);
+  if (!f || !trimming) return 2;
+  *trimming = f->fmt_trimming;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipNewPrivateFontCollection(void** col) {
+  return gdiplus_GdipNewInstalledFontCollection(col);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipDeletePrivateFontCollection(void** col) {
+  if (!col || !*col) return 2;
+  obj_delete(*col);
+  *col = nullptr;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipPrivateAddFontFile(void* col, const u16* filename) {
+  return (col && filename && filename[0]) ? 0 : 2;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipPrivateAddMemoryFont(void* col, const void* mem, i32 len) {
+  return (col && mem && len > 0) ? 0 : 2;
+}
+
+// Image, Bitmap, Decoders & Attributes
+static i32 TRT_GUEST_ABI gdiplus_GdipLoadImageFromFile(const u16* filename, void** image) {
+  return gdiplus_GdipCreateBitmapFromFile(filename, image);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCreateBitmapFromGraphics(i32 w, i32 h, void* /*target*/, void** bitmap) {
+  if (w <= 0 || h <= 0 || !bitmap) return 2;
+  gp_obj* b = obj_new(GP_IMAGE);
+  if (!b) return 3;
+  b->w = w; b->h = h; b->stride = w * 4;
+  b->bits = (u32*)calloc((size_t)w * (size_t)h, sizeof(u32));
+  b->owns_bits = true;
+  if (!b->bits) { obj_delete(b); return 3; }
+  *bitmap = b;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneBitmapAreaI(i32 x, i32 y, i32 w, i32 h, i32 /*format*/,
+                                                      void* srcBitmap, void** dstBitmap) {
+  gp_obj* s = obj_get(srcBitmap, GP_IMAGE);
+  if (!s || !dstBitmap || w <= 0 || h <= 0) return 2;
+  gp_obj* d = obj_new(GP_IMAGE);
+  if (!d) return 3;
+  d->w = w; d->h = h; d->stride = w * 4;
+  d->bits = (u32*)calloc((size_t)w * (size_t)h, sizeof(u32));
+  d->owns_bits = true;
+  if (!d->bits) { obj_delete(d); return 3; }
+  if (s->bits) {
+    i32 sstride_px = s->stride ? (s->stride / 4) : s->w;
+    for (i32 row = 0; row < h; ++row) {
+      i32 sy = y + row;
+      if (sy < 0 || sy >= s->h) continue;
+      for (i32 col = 0; col < w; ++col) {
+        i32 sx = x + col;
+        if (sx < 0 || sx >= s->w) continue;
+        d->bits[row * w + col] = s->bits[sy * sstride_px + sx];
+      }
+    }
+  }
+  *dstBitmap = d;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneBitmapArea(float x, float y, float w, float h, i32 format,
+                                                     void* srcBitmap, void** dstBitmap) {
+  return gdiplus_GdipCloneBitmapAreaI(f2i(x), f2i(y), f2i(w), f2i(h), format, srcBitmap, dstBitmap);
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageDimension(void* image, float* w, float* h) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !w || !h) return 2;
+  *w = (float)b->w;
+  *h = (float)b->h;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageType(void* image, i32* type) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !type) return 2;
+  *type = 1;  // ImageTypeBitmap
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageFlags(void* image, u32* flags) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !flags) return 2;
+  *flags = 0x12u;  // ImageFlagsHasAlpha | ImageFlagsColorSpaceRGB
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageHorizontalResolution(void* image, float* res) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !res) return 2;
+  *res = 96.0f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageVerticalResolution(void* image, float* res) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !res) return 2;
+  *res = 96.0f;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageBounds(void* image, float* srcRect, i32* srcUnit) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !srcRect || !srcUnit) return 2;
+  srcRect[0] = 0.0f; srcRect[1] = 0.0f;
+  srcRect[2] = (float)b->w; srcRect[3] = (float)b->h;
+  *srcUnit = 2;  // UnitPixel
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageDecodersSize(u32* numDecoders, u32* size) {
+  if (!numDecoders || !size) return 2;
+  *numDecoders = 0;
+  *size = 0;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipGetImageDecoders(u32 /*num*/, u32 /*size*/, void* /*decoders*/) {
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipImageGetFrameDimensionsCount(void* image, u32* count) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !count) return 2;
+  *count = 1u;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipImageGetFrameDimensionsList(void* image, void* dimIDs, u32 count) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !dimIDs || count == 0) return 2;
+  // FrameDimensionPage GUID {7462DC86-6180-4C7E-8E3F-EE7333A7A483}
+  static const u8 k_page_guid[16] = {
+    0x86,0xDC,0x62,0x74, 0x80,0x61, 0x7E,0x4C,
+    0x8E,0x3F, 0xEE,0x73,0x33,0xA7,0xA4,0x83
+  };
+  memcpy(dimIDs, k_page_guid, 16);
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipImageGetFrameCount(void* image, const void* /*dimID*/, u32* count) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !count) return 2;
+  *count = 1u;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipImageSelectActiveFrame(void* image, const void* /*dimID*/, u32 frameIdx) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || frameIdx != 0) return 2;
+  return 0;
+}
+static i32 TRT_GUEST_ABI gdiplus_GdipCloneImageAttributes(void* attrs, void** clone) {
+  gp_obj* a = obj_get(attrs, GP_ATTRS);
+  if (!a || !clone) return 2;
+  gp_obj* c = obj_new(GP_ATTRS);
+  if (!c) return 3;
+  memcpy(c->color_matrix, a->color_matrix, sizeof(a->color_matrix));
+  c->has_color_matrix = a->has_color_matrix;
+  c->wrap_mode = a->wrap_mode;
+  c->wrap_color = a->wrap_color;
+  *clone = c;
+  return 0;
+}
+
 int trt_bridge_register_gdiplus(void) {
   static const trt_named_fn k_gdiplus_fns[] = {
       {"GdiplusStartup", (void*)&gdiplus_GdiplusStartup},
@@ -2440,6 +3334,118 @@ int trt_bridge_register_gdiplus(void) {
       {"GdipGetImageEncoders", (void*)&gdiplus_GdipGetImageEncoders},
       {"GdipLoadImageFromStream", (void*)&gdiplus_GdipLoadImageFromStream},
       {"GdipSaveImageToFile", (void*)&gdiplus_GdipSaveImageToFile},
+      {"GdipGraphicsClear", (void*)&gdiplus_GdipGraphicsClear},
+      {"GdipFlush", (void*)&gdiplus_GdipFlush},
+      {"GdipGetCompositingMode", (void*)&gdiplus_GdipGetCompositingMode},
+      {"GdipGetCompositingQuality", (void*)&gdiplus_GdipGetCompositingQuality},
+      {"GdipGetInterpolationMode", (void*)&gdiplus_GdipGetInterpolationMode},
+      {"GdipGetPixelOffsetMode", (void*)&gdiplus_GdipGetPixelOffsetMode},
+      {"GdipGetTextRenderingHint", (void*)&gdiplus_GdipGetTextRenderingHint},
+      {"GdipGetPageUnit", (void*)&gdiplus_GdipGetPageUnit},
+      {"GdipSetPageScale", (void*)&gdiplus_GdipSetPageScale},
+      {"GdipGetPageScale", (void*)&gdiplus_GdipGetPageScale},
+      {"GdipScaleWorldTransform", (void*)&gdiplus_GdipScaleWorldTransform},
+      {"GdipResetWorldTransform", (void*)&gdiplus_GdipResetWorldTransform},
+      {"GdipMultiplyWorldTransform", (void*)&gdiplus_GdipMultiplyWorldTransform},
+      {"GdipSetClipRect", (void*)&gdiplus_GdipSetClipRect},
+      {"GdipSetClipRegion", (void*)&gdiplus_GdipSetClipRegion},
+      {"GdipGetClipBounds", (void*)&gdiplus_GdipGetClipBounds},
+      {"GdipGetClipBoundsI", (void*)&gdiplus_GdipGetClipBoundsI},
+      {"GdipGetVisibleClipBounds", (void*)&gdiplus_GdipGetVisibleClipBounds},
+      {"GdipGetVisibleClipBoundsI", (void*)&gdiplus_GdipGetVisibleClipBoundsI},
+      {"GdipIsClipEmpty", (void*)&gdiplus_GdipIsClipEmpty},
+      {"GdipCreateRegion", (void*)&gdiplus_GdipCreateRegion},
+      {"GdipCreateRegionRect", (void*)&gdiplus_GdipCreateRegionRect},
+      {"GdipCreateRegionRectI", (void*)&gdiplus_GdipCreateRegionRectI},
+      {"GdipDeleteRegion", (void*)&gdiplus_GdipDeleteRegion},
+      {"GdipCloneRegion", (void*)&gdiplus_GdipCloneRegion},
+      {"GdipCombineRegionRect", (void*)&gdiplus_GdipCombineRegionRect},
+      {"GdipCombineRegionRectI", (void*)&gdiplus_GdipCombineRegionRectI},
+      {"GdipCombineRegionRegion", (void*)&gdiplus_GdipCombineRegionRegion},
+      {"GdipIsVisibleRegionPoint", (void*)&gdiplus_GdipIsVisibleRegionPoint},
+      {"GdipIsVisibleRegionPointI", (void*)&gdiplus_GdipIsVisibleRegionPointI},
+      {"GdipGetRegionBounds", (void*)&gdiplus_GdipGetRegionBounds},
+      {"GdipGetRegionBoundsI", (void*)&gdiplus_GdipGetRegionBoundsI},
+      {"GdipSetEmpty", (void*)&gdiplus_GdipSetEmpty},
+      {"GdipSetInfinite", (void*)&gdiplus_GdipSetInfinite},
+      {"GdipTranslateRegion", (void*)&gdiplus_GdipTranslateRegion},
+      {"GdipTranslateRegionI", (void*)&gdiplus_GdipTranslateRegionI},
+      {"GdipDrawArc", (void*)&gdiplus_GdipDrawArc},
+      {"GdipDrawPie", (void*)&gdiplus_GdipDrawPie},
+      {"GdipDrawPolygon", (void*)&gdiplus_GdipDrawPolygon},
+      {"GdipDrawRectangles", (void*)&gdiplus_GdipDrawRectangles},
+      {"GdipDrawRectanglesI", (void*)&gdiplus_GdipDrawRectanglesI},
+      {"GdipFillPolygon", (void*)&gdiplus_GdipFillPolygon},
+      {"GdipFillPolygon2", (void*)&gdiplus_GdipFillPolygon2},
+      {"GdipFillPolygon2I", (void*)&gdiplus_GdipFillPolygon2I},
+      {"GdipFillRectangles", (void*)&gdiplus_GdipFillRectangles},
+      {"GdipFillRegion", (void*)&gdiplus_GdipFillRegion},
+      {"GdipGetPenColor", (void*)&gdiplus_GdipGetPenColor},
+      {"GdipGetPenWidth", (void*)&gdiplus_GdipGetPenWidth},
+      {"GdipGetPenDashStyle", (void*)&gdiplus_GdipGetPenDashStyle},
+      {"GdipClonePen", (void*)&gdiplus_GdipClonePen},
+      {"GdipSetPenMode", (void*)&gdiplus_GdipSetPenMode},
+      {"GdipGetPenMode", (void*)&gdiplus_GdipGetPenMode},
+      {"GdipCreateHatchBrush", (void*)&gdiplus_GdipCreateHatchBrush},
+      {"GdipGetHatchStyle", (void*)&gdiplus_GdipGetHatchStyle},
+      {"GdipGetHatchForegroundColor", (void*)&gdiplus_GdipGetHatchForegroundColor},
+      {"GdipGetHatchBackgroundColor", (void*)&gdiplus_GdipGetHatchBackgroundColor},
+      {"GdipCreateLineBrush", (void*)&gdiplus_GdipCreateLineBrush},
+      {"GdipCreateLineBrushI", (void*)&gdiplus_GdipCreateLineBrushI},
+      {"GdipCreateLineBrushFromRect", (void*)&gdiplus_GdipCreateLineBrushFromRect},
+      {"GdipCreateLineBrushFromRectI", (void*)&gdiplus_GdipCreateLineBrushFromRectI},
+      {"GdipAddPathRectangleI", (void*)&gdiplus_GdipAddPathRectangleI},
+      {"GdipAddPathEllipseI", (void*)&gdiplus_GdipAddPathEllipseI},
+      {"GdipAddPathLineI", (void*)&gdiplus_GdipAddPathLineI},
+      {"GdipAddPathArcI", (void*)&gdiplus_GdipAddPathArcI},
+      {"GdipAddPathPath", (void*)&gdiplus_GdipAddPathPath},
+      {"GdipClonePath", (void*)&gdiplus_GdipClonePath},
+      {"GdipGetPointCount", (void*)&gdiplus_GdipGetPointCount},
+      {"GdipGetPathFillMode", (void*)&gdiplus_GdipGetPathFillMode},
+      {"GdipSetPathFillMode", (void*)&gdiplus_GdipSetPathFillMode},
+      {"GdipGetPathWorldBounds", (void*)&gdiplus_GdipGetPathWorldBounds},
+      {"GdipGetPathWorldBoundsI", (void*)&gdiplus_GdipGetPathWorldBoundsI},
+      {"GdipIsMatrixIdentity", (void*)&gdiplus_GdipIsMatrixIdentity},
+      {"GdipIsMatrixInvertible", (void*)&gdiplus_GdipIsMatrixInvertible},
+      {"GdipIsMatrixEqual", (void*)&gdiplus_GdipIsMatrixEqual},
+      {"GdipVectorTransformMatrixPoints", (void*)&gdiplus_GdipVectorTransformMatrixPoints},
+      {"GdipShearMatrix", (void*)&gdiplus_GdipShearMatrix},
+      {"GdipCreateFontFromLogfontW", (void*)&gdiplus_GdipCreateFontFromLogfontW},
+      {"GdipCloneFont", (void*)&gdiplus_GdipCloneFont},
+      {"GdipGetFontUnit", (void*)&gdiplus_GdipGetFontUnit},
+      {"GdipGetFontHeightGivenDPI", (void*)&gdiplus_GdipGetFontHeightGivenDPI},
+      {"GdipGetEmHeight", (void*)&gdiplus_GdipGetEmHeight},
+      {"GdipGetGenericFontFamilySerif", (void*)&gdiplus_GdipGetGenericFontFamilySerif},
+      {"GdipGetGenericFontFamilyMonospace", (void*)&gdiplus_GdipGetGenericFontFamilyMonospace},
+      {"GdipStringFormatGetGenericDefault", (void*)&gdiplus_GdipStringFormatGetGenericDefault},
+      {"GdipCloneStringFormat", (void*)&gdiplus_GdipCloneStringFormat},
+      {"GdipGetStringFormatAlign", (void*)&gdiplus_GdipGetStringFormatAlign},
+      {"GdipGetStringFormatLineAlign", (void*)&gdiplus_GdipGetStringFormatLineAlign},
+      {"GdipSetStringFormatFlags", (void*)&gdiplus_GdipSetStringFormatFlags},
+      {"GdipGetStringFormatFlags", (void*)&gdiplus_GdipGetStringFormatFlags},
+      {"GdipSetStringFormatTrimming", (void*)&gdiplus_GdipSetStringFormatTrimming},
+      {"GdipGetStringFormatTrimming", (void*)&gdiplus_GdipGetStringFormatTrimming},
+      {"GdipNewPrivateFontCollection", (void*)&gdiplus_GdipNewPrivateFontCollection},
+      {"GdipDeletePrivateFontCollection", (void*)&gdiplus_GdipDeletePrivateFontCollection},
+      {"GdipPrivateAddFontFile", (void*)&gdiplus_GdipPrivateAddFontFile},
+      {"GdipPrivateAddMemoryFont", (void*)&gdiplus_GdipPrivateAddMemoryFont},
+      {"GdipLoadImageFromFile", (void*)&gdiplus_GdipLoadImageFromFile},
+      {"GdipCreateBitmapFromGraphics", (void*)&gdiplus_GdipCreateBitmapFromGraphics},
+      {"GdipCloneBitmapArea", (void*)&gdiplus_GdipCloneBitmapArea},
+      {"GdipCloneBitmapAreaI", (void*)&gdiplus_GdipCloneBitmapAreaI},
+      {"GdipGetImageDimension", (void*)&gdiplus_GdipGetImageDimension},
+      {"GdipGetImageType", (void*)&gdiplus_GdipGetImageType},
+      {"GdipGetImageFlags", (void*)&gdiplus_GdipGetImageFlags},
+      {"GdipGetImageHorizontalResolution", (void*)&gdiplus_GdipGetImageHorizontalResolution},
+      {"GdipGetImageVerticalResolution", (void*)&gdiplus_GdipGetImageVerticalResolution},
+      {"GdipGetImageBounds", (void*)&gdiplus_GdipGetImageBounds},
+      {"GdipGetImageDecodersSize", (void*)&gdiplus_GdipGetImageDecodersSize},
+      {"GdipGetImageDecoders", (void*)&gdiplus_GdipGetImageDecoders},
+      {"GdipImageGetFrameDimensionsCount", (void*)&gdiplus_GdipImageGetFrameDimensionsCount},
+      {"GdipImageGetFrameDimensionsList", (void*)&gdiplus_GdipImageGetFrameDimensionsList},
+      {"GdipImageGetFrameCount", (void*)&gdiplus_GdipImageGetFrameCount},
+      {"GdipImageSelectActiveFrame", (void*)&gdiplus_GdipImageSelectActiveFrame},
+      {"GdipCloneImageAttributes", (void*)&gdiplus_GdipCloneImageAttributes},
   };
   trt_module_register("gdiplus.dll", TRT_ROUTE_BUILTIN, k_gdiplus_fns,
                       (int)(sizeof(k_gdiplus_fns) / sizeof(k_gdiplus_fns[0])));
