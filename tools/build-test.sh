@@ -1508,6 +1508,12 @@ clang++ -std=c++17 -O2 -Wall -no-pie -Isrc/trt tests/test_actctx.cpp \
   -o "$out/test_actctx"
 "$out/test_actctx"
 
+# --- Wine POSIX-to-MSIX API-set, WinRT/combase, actctx ntdll, sys_extras -----
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_wine_apiset_winrt.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_wine_apiset_winrt"
+"$out/test_wine_apiset_winrt"
+
 # --- version.dll bridge (GetFileVersionInfo*/VerQueryValue*; mapped from
 #     DesktopMode_uwp VersionShims, MIT) --------------------------------------
 clang++ -std=c++17 -O2 -Wall -no-pie -Isrc/trt tests/test_version.cpp \

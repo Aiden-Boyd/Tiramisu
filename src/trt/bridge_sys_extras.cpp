@@ -4001,7 +4001,288 @@ i32 TRT_STDCALL sysx_WICConvertBitmapSource(const void* /*dst_fmt*/, void* /*src
 }
 
 
-extern "C" int trt_bridge_register_sys_extras(void) {
+extern "C" namespace {
+
+static std::atomic<u64> g_sysx_lane10_handle_seq{0x51000ull};
+
+// ---- powrprof.dll MSIX/Wine additions ----
+int TRT_GUEST_ABI pwr_GetPwrCapabilities(void* lpspc) {
+  if (!lpspc) { trt_SetLastError(87); return 0; }
+  // SYSTEM_POWER_CAPABILITIES is 76 bytes on both x86 and x64.
+  u8* b = (u8*)lpspc;
+  memset(b, 0, 76);
+  b[0] = 1;    // PowerButtonPresent
+  b[5] = 1;    // SystemS3
+  b[7] = 1;    // SystemS5
+  b[69] = 1;   // ProcessorThrottle
+  b[70] = 100; // ProcessorMinThrottle
+  b[71] = 100; // ProcessorMaxThrottle
+  trt_SetLastError(0);
+  return 1;
+}
+u8 TRT_GUEST_ABI pwr_IsPwrSuspendAllowed(void) { return 1; }
+u8 TRT_GUEST_ABI pwr_IsPwrHibernateAllowed(void) { return 0; }
+u8 TRT_GUEST_ABI pwr_IsPwrShutdownAllowed(void) { return 1; }
+u32 TRT_GUEST_ABI pwr_PowerSetActiveScheme(void* root, const void* scheme) {
+  (void)root; (void)scheme;
+  return 0;  // ERROR_SUCCESS
+}
+u32 TRT_GUEST_ABI pwr_PowerReadACValueIndex(void* root, const void* scheme,
+                                            const void* sub, const void* setting,
+                                            u32* out) {
+  (void)root; (void)scheme; (void)sub; (void)setting;
+  if (!out) return 87;  // ERROR_INVALID_PARAMETER
+  *out = 0;
+  return 0;
+}
+u32 TRT_GUEST_ABI pwr_PowerReadDCValueIndex(void* root, const void* scheme,
+                                            const void* sub, const void* setting,
+                                            u32* out) {
+  (void)root; (void)scheme; (void)sub; (void)setting;
+  if (!out) return 87;
+  *out = 0;
+  return 0;
+}
+u32 TRT_GUEST_ABI pwr_PowerSettingRegisterNotification(const void* setting,
+                                                       u32 flags,
+                                                       void* recipient,
+                                                       void** out_handle) {
+  (void)setting; (void)flags; (void)recipient;
+  if (!out_handle) return 87;
+  *out_handle = (void*)(uintptr_t)g_sysx_lane10_handle_seq.fetch_add(
+      1, std::memory_order_relaxed);
+  return 0;
+}
+u32 TRT_GUEST_ABI pwr_PowerSettingUnregisterNotification(void* handle) {
+  (void)handle;
+  return 0;
+}
+
+// ---- wtsapi32.dll MSIX/Wine additions ----
+int TRT_GUEST_ABI wts_WTSEnumerateSessionsW(void* hServer, u32 reserved,
+                                            u32 version, void** ppSessionInfo,
+                                            u32* pCount) {
+  (void)hServer;
+  if (reserved != 0 || version != 1 || !ppSessionInfo || !pCount) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  struct wts_session_w {
+    u32 SessionId;
+    u16* pWinStationName;
+    u32 State;  // 0 = WTSActive
+  };
+  static const u16 k_console_w[] = {'C','o','n','s','o','l','e',0};
+  const size_t total = sizeof(wts_session_w) + sizeof(k_console_w);
+  u8* mem = (u8*)trt_LocalAlloc(0x0040u, total);
+  if (!mem) { trt_SetLastError(8); return 0; }
+  wts_session_w* info = (wts_session_w*)mem;
+  u16* name = (u16*)(mem + sizeof(wts_session_w));
+  memcpy(name, k_console_w, sizeof(k_console_w));
+  info->SessionId = 1;
+  info->pWinStationName = name;
+  info->State = 0;  // WTSActive
+  *ppSessionInfo = info;
+  *pCount = 1;
+  trt_SetLastError(0);
+  return 1;
+}
+
+int TRT_GUEST_ABI wts_WTSEnumerateSessionsA(void* hServer, u32 reserved,
+                                            u32 version, void** ppSessionInfo,
+                                            u32* pCount) {
+  (void)hServer;
+  if (reserved != 0 || version != 1 || !ppSessionInfo || !pCount) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  struct wts_session_a {
+    u32 SessionId;
+    char* pWinStationName;
+    u32 State;
+  };
+  static const char k_console_a[] = "Console";
+  const size_t total = sizeof(wts_session_a) + sizeof(k_console_a);
+  u8* mem = (u8*)trt_LocalAlloc(0x0040u, total);
+  if (!mem) { trt_SetLastError(8); return 0; }
+  wts_session_a* info = (wts_session_a*)mem;
+  char* name = (char*)(mem + sizeof(wts_session_a));
+  memcpy(name, k_console_a, sizeof(k_console_a));
+  info->SessionId = 1;
+  info->pWinStationName = name;
+  info->State = 0;
+  *ppSessionInfo = info;
+  *pCount = 1;
+  trt_SetLastError(0);
+  return 1;
+}
+
+int TRT_GUEST_ABI wts_WTSQueryUserToken(u32 session_id, void** phToken) {
+  (void)session_id;
+  if (phToken) *phToken = nullptr;
+  trt_SetLastError(1314);  // ERROR_PRIVILEGE_NOT_HELD
+  return 0;
+}
+
+// ---- userenv.dll MSIX/Wine additions ----
+static int sysx_copy_dir_w(const char* ascii, u16* out, u32* cch) {
+  if (!cch) { trt_SetLastError(87); return 0; }
+  const u32 req = (u32)strlen(ascii) + 1;
+  if (!out || *cch < req) {
+    *cch = req;
+    trt_SetLastError(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  for (u32 i = 0; i < req; ++i) out[i] = (u16)(unsigned char)ascii[i];
+  *cch = req;
+  trt_SetLastError(0);
+  return 1;
+}
+
+static int sysx_copy_dir_a(const char* ascii, char* out, u32* cch) {
+  if (!cch) { trt_SetLastError(87); return 0; }
+  const u32 req = (u32)strlen(ascii) + 1;
+  if (!out || *cch < req) {
+    *cch = req;
+    trt_SetLastError(122);
+    return 0;
+  }
+  memcpy(out, ascii, req);
+  *cch = req;
+  trt_SetLastError(0);
+  return 1;
+}
+
+int TRT_GUEST_ABI uenv_GetDefaultUserProfileDirectoryW(u16* buf, u32* cch) {
+  return sysx_copy_dir_w("C:\\Users\\Default", buf, cch);
+}
+int TRT_GUEST_ABI uenv_GetDefaultUserProfileDirectoryA(char* buf, u32* cch) {
+  return sysx_copy_dir_a("C:\\Users\\Default", buf, cch);
+}
+int TRT_GUEST_ABI uenv_GetAllUsersProfileDirectoryA(char* buf, u32* cch) {
+  return sysx_copy_dir_a("C:\\ProgramData", buf, cch);
+}
+int TRT_GUEST_ABI uenv_ExpandEnvironmentStringsForUserW(void* hToken,
+                                                        const u16* src,
+                                                        u16* dst, u32 size) {
+  (void)hToken;
+  if (!src || !dst || size == 0) { trt_SetLastError(87); return 0; }
+  u32 len = 0;
+  while (src[len]) ++len;
+  if (len + 1 > size) { trt_SetLastError(122); return 0; }
+  memcpy(dst, src, ((size_t)len + 1) * sizeof(u16));
+  trt_SetLastError(0);
+  return 1;
+}
+int TRT_GUEST_ABI uenv_ExpandEnvironmentStringsForUserA(void* hToken,
+                                                        const char* src,
+                                                        char* dst, u32 size) {
+  (void)hToken;
+  if (!src || !dst || size == 0) { trt_SetLastError(87); return 0; }
+  const size_t len = strlen(src);
+  if (len + 1 > size) { trt_SetLastError(122); return 0; }
+  memcpy(dst, src, len + 1);
+  trt_SetLastError(0);
+  return 1;
+}
+
+// ---- propsys.dll MSIX/Wine additions ----
+const u16* TRT_GUEST_ABI ps_PropVariantToStringWithDefault(const void* pv,
+                                                           const u16* def) {
+  if (!pv) return def;
+  const u16 vt = *(const u16*)pv;
+  if (vt == 31u || vt == 8u) {  // VT_LPWSTR or VT_BSTR
+    const u16* s = *(const u16* const*)((const u8*)pv + 8);
+    if (s) return s;
+  }
+  return def;
+}
+u32 TRT_GUEST_ABI ps_PropVariantToUInt32WithDefault(const void* pv, u32 def) {
+  u32 v = def;
+  if (pv && ole_PropVariantToUInt32(pv, &v) >= 0) return v;
+  return def;
+}
+i32 TRT_GUEST_ABI ps_PropVariantToInt32WithDefault(const void* pv, i32 def) {
+  i32 v = def;
+  if (pv && ole_PropVariantToInt32(pv, &v) >= 0) return v;
+  return def;
+}
+i32 TRT_GUEST_ABI ps_PropVariantToBooleanWithDefault(const void* pv, i32 def) {
+  i32 v = def;
+  if (pv && ole_PropVariantToBoolean(pv, &v) >= 0) return v;
+  return def;
+}
+i32 TRT_GUEST_ABI ps_InitPropVariantFromString(const u16* psz, void* pv) {
+  if (!pv) return (i32)0x80070057;
+  memset(pv, 0, 24);
+  if (!psz) return (i32)0x80070057;
+  size_t len = 0;
+  while (psz[len]) ++len;
+  u16* copy = (u16*)ole_CoTaskMemAlloc((u32)((len + 1) * sizeof(u16)));
+  if (!copy) return (i32)0x8007000E;
+  memcpy(copy, psz, (len + 1) * sizeof(u16));
+  *(u16*)pv = 31u;  // VT_LPWSTR
+  *(u16**)((u8*)pv + 8) = copy;
+  return 0;
+}
+i32 TRT_GUEST_ABI ps_InitPropVariantFromUInt32(u32 val, void* pv) {
+  if (!pv) return (i32)0x80070057;
+  memset(pv, 0, 24);
+  *(u16*)pv = 19u;  // VT_UI4
+  *(u32*)((u8*)pv + 8) = val;
+  return 0;
+}
+i32 TRT_GUEST_ABI ps_InitPropVariantFromInt32(i32 val, void* pv) {
+  if (!pv) return (i32)0x80070057;
+  memset(pv, 0, 24);
+  *(u16*)pv = 3u;  // VT_I4
+  *(i32*)((u8*)pv + 8) = val;
+  return 0;
+}
+i32 TRT_GUEST_ABI ps_InitPropVariantFromBoolean(i32 val, void* pv) {
+  if (!pv) return (i32)0x80070057;
+  memset(pv, 0, 24);
+  *(u16*)pv = 11u;  // VT_BOOL
+  *(i16*)((u8*)pv + 8) = val ? (i16)-1 : (i16)0;
+  return 0;
+}
+
+// ---- wer.dll MSIX/Wine additions ----
+i32 TRT_GUEST_ABI wer_UnregisterFile(const u16* path) {
+  if (!path || !path[0]) return (i32)0x80070057;
+  return 0;
+}
+i32 TRT_GUEST_ABI wer_RegisterCustomMetadata(const u16* key, const u16* val) {
+  if (!key || !key[0] || !val) return (i32)0x80070057;
+  return 0;
+}
+i32 TRT_GUEST_ABI wer_UnregisterCustomMetadata(const u16* key) {
+  if (!key || !key[0]) return (i32)0x80070057;
+  return 0;
+}
+i32 TRT_GUEST_ABI wer_ReportCreate(const u16* event_type, u32 rep_type,
+                                   const void* rep_info, void** out_handle) {
+  (void)rep_type; (void)rep_info;
+  if (!event_type || !event_type[0] || !out_handle) return (i32)0x80070057;
+  *out_handle = (void*)(uintptr_t)g_sysx_lane10_handle_seq.fetch_add(
+      1, std::memory_order_relaxed);
+  return 0;
+}
+i32 TRT_GUEST_ABI wer_ReportCloseHandle(void* handle) {
+  if (!handle) return (i32)0x80070057;
+  return 0;
+}
+i32 TRT_GUEST_ABI wer_ReportSubmit(void* handle, u32 consent, u32 flags,
+                                   u32* out_result) {
+  (void)consent; (void)flags;
+  if (!handle) return (i32)0x80070057;
+  if (out_result) *out_result = 1u;  // WerReportQueued
+  return 0;
+}
+
+}  // namespace
+
+int trt_bridge_register_sys_extras(void) {
   static const trt_named_fn k_pwr[] = {
       {"PowerCreateRequest", (void*)&pwr_PowerCreateRequest},
       {"PowerSetRequest", (void*)&pwr_PowerSetRequest},
@@ -4015,6 +4296,17 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"PowerUnregisterSuspendResumeNotification",
        (void*)&pwr_PowerUnregisterSuspendResumeNotification},
       {"PowerGetActiveScheme", (void*)&pwr_PowerGetActiveScheme},
+      {"GetPwrCapabilities", (void*)&pwr_GetPwrCapabilities},
+      {"IsPwrSuspendAllowed", (void*)&pwr_IsPwrSuspendAllowed},
+      {"IsPwrHibernateAllowed", (void*)&pwr_IsPwrHibernateAllowed},
+      {"IsPwrShutdownAllowed", (void*)&pwr_IsPwrShutdownAllowed},
+      {"PowerSetActiveScheme", (void*)&pwr_PowerSetActiveScheme},
+      {"PowerReadACValueIndex", (void*)&pwr_PowerReadACValueIndex},
+      {"PowerReadDCValueIndex", (void*)&pwr_PowerReadDCValueIndex},
+      {"PowerSettingRegisterNotification",
+       (void*)&pwr_PowerSettingRegisterNotification},
+      {"PowerSettingUnregisterNotification",
+       (void*)&pwr_PowerSettingUnregisterNotification},
   };
   trt_module_register("powrprof.dll", TRT_ROUTE_BUILTIN, k_pwr,
                       (int)(sizeof(k_pwr) / sizeof(k_pwr[0])));
@@ -4068,6 +4360,12 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"WerSetFlags", (void*)&wer_SetFlags},
       {"WerGetFlags", (void*)&wer_GetFlags},
       {"WerRegisterFile", (void*)&wer_RegisterFile},
+      {"WerUnregisterFile", (void*)&wer_UnregisterFile},
+      {"WerRegisterCustomMetadata", (void*)&wer_RegisterCustomMetadata},
+      {"WerUnregisterCustomMetadata", (void*)&wer_UnregisterCustomMetadata},
+      {"WerReportCreate", (void*)&wer_ReportCreate},
+      {"WerReportCloseHandle", (void*)&wer_ReportCloseHandle},
+      {"WerReportSubmit", (void*)&wer_ReportSubmit},
   };
   trt_module_register("wer.dll", TRT_ROUTE_BUILTIN, k_wer,
                       (int)(sizeof(k_wer) / sizeof(k_wer[0])));
@@ -4110,6 +4408,18 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"PropVariantToInt64", (void*)&ole_PropVariantToInt64},
       {"PropVariantToDouble", (void*)&ole_PropVariantToDouble},
       {"PropVariantToBoolean", (void*)&ole_PropVariantToBoolean},
+      {"PropVariantToStringWithDefault",
+       (void*)&ps_PropVariantToStringWithDefault},
+      {"PropVariantToUInt32WithDefault",
+       (void*)&ps_PropVariantToUInt32WithDefault},
+      {"PropVariantToInt32WithDefault",
+       (void*)&ps_PropVariantToInt32WithDefault},
+      {"PropVariantToBooleanWithDefault",
+       (void*)&ps_PropVariantToBooleanWithDefault},
+      {"InitPropVariantFromString", (void*)&ps_InitPropVariantFromString},
+      {"InitPropVariantFromUInt32", (void*)&ps_InitPropVariantFromUInt32},
+      {"InitPropVariantFromInt32", (void*)&ps_InitPropVariantFromInt32},
+      {"InitPropVariantFromBoolean", (void*)&ps_InitPropVariantFromBoolean},
   };
   trt_module_register("propsys.dll", TRT_ROUTE_BUILTIN, k_propsys,
                       (int)(sizeof(k_propsys) / sizeof(k_propsys[0])));
@@ -4123,6 +4433,16 @@ extern "C" int trt_bridge_register_sys_extras(void) {
        (void*)&uenv_GetAllUsersProfileDirectoryW},
       {"CreateEnvironmentBlock", (void*)&uenv_CreateEnvironmentBlock},
       {"DestroyEnvironmentBlock", (void*)&uenv_DestroyEnvironmentBlock},
+      {"GetDefaultUserProfileDirectoryW",
+       (void*)&uenv_GetDefaultUserProfileDirectoryW},
+      {"GetDefaultUserProfileDirectoryA",
+       (void*)&uenv_GetDefaultUserProfileDirectoryA},
+      {"GetAllUsersProfileDirectoryA",
+       (void*)&uenv_GetAllUsersProfileDirectoryA},
+      {"ExpandEnvironmentStringsForUserW",
+       (void*)&uenv_ExpandEnvironmentStringsForUserW},
+      {"ExpandEnvironmentStringsForUserA",
+       (void*)&uenv_ExpandEnvironmentStringsForUserA},
   };
   trt_module_register("userenv.dll", TRT_ROUTE_BUILTIN, k_userenv,
                       (int)(sizeof(k_userenv) / sizeof(k_userenv[0])));
@@ -4139,6 +4459,9 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"WTSQuerySessionInformationW", (void*)&wts_WTSQuerySessionInformationW},
       {"WTSQuerySessionInformationA", (void*)&wts_WTSQuerySessionInformationA},
       {"WTSFreeMemory", (void*)&wts_WTSFreeMemory},
+      {"WTSEnumerateSessionsW", (void*)&wts_WTSEnumerateSessionsW},
+      {"WTSEnumerateSessionsA", (void*)&wts_WTSEnumerateSessionsA},
+      {"WTSQueryUserToken", (void*)&wts_WTSQueryUserToken},
   };
   trt_module_register("wtsapi32.dll", TRT_ROUTE_BUILTIN, k_wts,
                       (int)(sizeof(k_wts) / sizeof(k_wts[0])));

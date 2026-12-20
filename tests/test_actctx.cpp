@@ -97,7 +97,17 @@ static std::vector<u8> make_lnk() {
 
 int main() {
   trt_bridge_register_actctx();
-  CHECK(g_registered.size() == 26);  // 13 fns x (kernel32 + kernelbase)
+  // 14 actctx fns (the original 13 + QueryActCtxSettingsA) x (kernel32 +
+  // kernelbase + api-ms-win-core-sidebyside-l1-1-0) + 12 ntdll Rtl*ActivationContext.
+  CHECK(g_registered.size() == 14 * 3 + 12);
+  auto registered = [&](const char* s) {
+    for (const auto& r : g_registered) if (r == s) return true;
+    return false;
+  };
+  CHECK(registered("kernel32.dll!QueryActCtxSettingsA"));
+  CHECK(registered("kernelbase.dll!QueryActCtxSettingsA"));
+  CHECK(registered("api-ms-win-core-sidebyside-l1-1-0.dll!CreateActCtxW"));
+  CHECK(registered("ntdll.dll!RtlActivateActivationContext"));
 
   // resource-backed context via HMODULE
   ActCtxW w{}; w.cbSize = sizeof(w); w.dwFlags = kFlagModule | kFlagResName;

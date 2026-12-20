@@ -45,6 +45,9 @@ constexpr i32 E_POINTER_ = (i32)0x80004003;
 constexpr i32 E_OUTOFMEMORY_ = (i32)0x8007000E;
 constexpr i32 E_NOINTERFACE_ = (i32)0x80004002;
 constexpr i32 REGDB_E_CLASSNOTREG_ = (i32)0x80040154;
+constexpr i32 E_BOUNDS_ = (i32)0x8000000B;
+constexpr i32 E_NOTIMPL_ = (i32)0x80004001;
+constexpr i32 RO_E_METADATA_NAME_NOT_FOUND_ = (i32)0x8000000F;
 
 // ============================================================================
 // 1. combase.dll — WinRT Ro* + HSTRING + shared COM base
@@ -223,6 +226,191 @@ i32 TRT_GUEST_ABI wrt_WindowsConcatString(void* s1, void* s2, void** out) {
   return hr;
 }
 
+constexpr u32 HSTR_BUF_MAGIC = 0x48425546u;  // 'HBUF'
+
+static const u16* hstr_raw_portable(void* s, u32* len);
+static i32 hstr_create_portable(const u16* src, u32 len, void** out);
+
+i32 TRT_GUEST_ABI wrt_WindowsSubstring(void* s, u32 start_index, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  u32 len = 0;
+  const u16* raw = hstr_raw_portable(s, &len);
+  if (start_index > len) return E_BOUNDS_;
+  const u32 rem = len - start_index;
+  if (rem == 0) return S_OK_;
+  return hstr_create_portable(raw + start_index, rem, out);
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsSubstringWithSpecifiedLength(void* s,
+                                                          u32 start_index,
+                                                          u32 length,
+                                                          void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  u32 len = 0;
+  const u16* raw = hstr_raw_portable(s, &len);
+  if (start_index > len || length > len - start_index) return E_BOUNDS_;
+  if (length == 0) return S_OK_;
+  return hstr_create_portable(raw + start_index, length, out);
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsTrimStringStart(void* s, void* trim_s,
+                                             void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  u32 tlen = 0;
+  const u16* traw = hstr_raw_portable(trim_s, &tlen);
+  if (tlen == 0) return E_INVALIDARG_;
+  u32 len = 0;
+  const u16* raw = hstr_raw_portable(s, &len);
+  u32 start = 0;
+  while (start + tlen <= len &&
+         memcmp(raw + start, traw, (size_t)tlen * sizeof(u16)) == 0) {
+    start += tlen;
+  }
+  if (start == len) return S_OK_;
+  return hstr_create_portable(raw + start, len - start, out);
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsTrimStringEnd(void* s, void* trim_s, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  u32 tlen = 0;
+  const u16* traw = hstr_raw_portable(trim_s, &tlen);
+  if (tlen == 0) return E_INVALIDARG_;
+  u32 len = 0;
+  const u16* raw = hstr_raw_portable(s, &len);
+  u32 end = len;
+  while (end >= tlen &&
+         memcmp(raw + (end - tlen), traw, (size_t)tlen * sizeof(u16)) == 0) {
+    end -= tlen;
+  }
+  if (end == 0) return S_OK_;
+  return hstr_create_portable(raw, end, out);
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsStringHasEmbeddedNull(void* s, i32* has_null) {
+  if (!has_null) return E_INVALIDARG_;
+  *has_null = 0;
+  u32 len = 0;
+  const u16* raw = hstr_raw_portable(s, &len);
+  for (u32 i = 0; i < len; ++i) {
+    if (raw[i] == 0) {
+      *has_null = 1;
+      return S_OK_;
+    }
+  }
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsPreallocateStringBuffer(u32 length,
+                                                     u16** char_buf,
+                                                     void** buf_handle) {
+  if (!char_buf || !buf_handle) return E_INVALIDARG_;
+  *char_buf = nullptr;
+  *buf_handle = nullptr;
+  trt_hstring* h =
+      (trt_hstring*)malloc(sizeof(trt_hstring) + (size_t)length * sizeof(u16));
+  if (!h) return E_OUTOFMEMORY_;
+  h->magic = HSTR_BUF_MAGIC;
+  h->refs = 1;
+  h->len = length;
+  memset(h->buf, 0, ((size_t)length + 1) * sizeof(u16));
+  h->ptr = h->buf;
+  *char_buf = h->buf;
+  *buf_handle = (void*)h;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsPromoteStringBuffer(void* buf_handle,
+                                                 void** out_hstr) {
+  if (!out_hstr) return E_INVALIDARG_;
+  *out_hstr = nullptr;
+  if (!buf_handle) return S_OK_;
+  trt_hstring* h = (trt_hstring*)buf_handle;
+  if (h->magic != HSTR_BUF_MAGIC) return E_INVALIDARG_;
+  if (h->len == 0) {
+    h->magic = 0;
+    free(h);
+    return S_OK_;
+  }
+  h->buf[h->len] = 0;
+  h->magic = HSTR_HEAP_MAGIC;
+  *out_hstr = (void*)h;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsDeleteStringBuffer(void* buf_handle) {
+  if (!buf_handle) return S_OK_;
+  trt_hstring* h = (trt_hstring*)buf_handle;
+  if (h->magic == HSTR_BUF_MAGIC) {
+    h->magic = 0;
+    free(h);
+  }
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsReplaceString(void* s, void* replaced,
+                                           void* replace_with, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  u32 rlen = 0;
+  const u16* rraw = hstr_raw_portable(replaced, &rlen);
+  if (rlen == 0) return E_INVALIDARG_;
+  u32 len = 0, wlen = 0;
+  const u16* raw = hstr_raw_portable(s, &len);
+  const u16* wraw = hstr_raw_portable(replace_with, &wlen);
+  if (len == 0) return S_OK_;
+  u32 count = 0;
+  for (u32 i = 0; i + rlen <= len;) {
+    if (memcmp(raw + i, rraw, (size_t)rlen * sizeof(u16)) == 0) {
+      ++count;
+      i += rlen;
+    } else {
+      ++i;
+    }
+  }
+  if (count == 0) return hstr_create_portable(raw, len, out);
+  const size_t new_len = (size_t)len - (size_t)count * rlen + (size_t)count * wlen;
+  if (new_len == 0) return S_OK_;
+  u16* tmp = (u16*)malloc((new_len + 1) * sizeof(u16));
+  if (!tmp) return E_OUTOFMEMORY_;
+  size_t dst = 0;
+  for (u32 i = 0; i < len;) {
+    if (i + rlen <= len &&
+        memcmp(raw + i, rraw, (size_t)rlen * sizeof(u16)) == 0) {
+      if (wlen) memcpy(tmp + dst, wraw, (size_t)wlen * sizeof(u16));
+      dst += wlen;
+      i += rlen;
+    } else {
+      tmp[dst++] = raw[i++];
+    }
+  }
+  tmp[dst] = 0;
+  i32 hr = hstr_create_portable(tmp, (u32)dst, out);
+  free(tmp);
+  return hr;
+}
+
+i32 TRT_GUEST_ABI wrt_WindowsInspectString(uintptr_t target_hstr, u16 machine,
+                                           void* callback, void* context,
+                                           u32* out_len,
+                                           uintptr_t* out_target_addr) {
+  (void)machine; (void)callback; (void)context;
+  if (!out_len || !out_target_addr) return E_INVALIDARG_;
+  if (!target_hstr) {
+    *out_len = 0;
+    *out_target_addr = 0;
+    return S_OK_;
+  }
+  u32 len = 0;
+  const u16* raw = hstr_raw_portable((void*)target_hstr, &len);
+  *out_len = len;
+  *out_target_addr = (uintptr_t)raw;
+  return S_OK_;
+}
+
 i32 TRT_GUEST_ABI wrt_RoInitialize(u32 init_type) {
   // RO_INIT_SINGLETHREADED (0) -> COINIT_APARTMENTTHREADED (2)
   // RO_INIT_MULTITHREADED  (1) -> COINIT_MULTITHREADED (0)
@@ -272,8 +460,16 @@ i32 TRT_GUEST_ABI wrt_RoGetActivationFactory(void* activatableClassId,
   return REGDB_E_CLASSNOTREG_;
 }
 
+static std::atomic<u32> g_ro_error_flags{0x4u};  // RO_ERROR_REPORTING_USESETERRORINFO
+static std::atomic<u64> g_ro_cookie_seq{1};
+
 i32 TRT_GUEST_ABI wrt_RoSetErrorReportingFlags(u32 flags) {
-  (void)flags;
+  g_ro_error_flags.store(flags, std::memory_order_relaxed);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI wrt_RoGetErrorReportingFlags(u32* pflags) {
+  if (!pflags) return E_POINTER_;
+  *pflags = g_ro_error_flags.load(std::memory_order_relaxed);
   return S_OK_;
 }
 i32 TRT_GUEST_ABI wrt_GetRestrictedErrorInfo(void** ppRestrictedErrorInfo) {
@@ -309,6 +505,124 @@ i32 TRT_GUEST_ABI wrt_RoTransformError(i32 oldError, i32 newError,
 }
 i32 TRT_GUEST_ABI wrt_RoGetBufferMarshaler(void** bufferMarshaler) {
   return ole_CoCreateFreeThreadedMarshaler(nullptr, bufferMarshaler);
+}
+
+i32 TRT_GUEST_ABI wrt_RoTransformErrorW(i32 oldError, i32 newError, u32 cchMax,
+                                        const u16* message) {
+  (void)cchMax; (void)message;
+  return oldError != newError ? 1 : 0;
+}
+void TRT_GUEST_ABI wrt_RoClearError(void) {}
+i32 TRT_GUEST_ABI wrt_RoReportUnhandledError(void* restricted_error_info) {
+  (void)restricted_error_info;
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI wrt_RoCaptureErrorContext(i32 hr) {
+  (void)hr;
+  return S_OK_;
+}
+void TRT_GUEST_ABI wrt_RoFailFastWithErrorContext(i32 hr_error) {
+  char line[128];
+  snprintf(line, sizeof(line),
+           "winrt: RoFailFastWithErrorContext(hr=0x%08x)", (u32)hr_error);
+  log_line(line);
+}
+i32 TRT_GUEST_ABI wrt_RoResolveRestrictedErrorInfoReference(const u16* ref,
+                                                            void** out_info) {
+  if (out_info) *out_info = nullptr;
+  if (!ref || !out_info) return E_INVALIDARG_;
+  return 1;  // S_FALSE
+}
+i32 TRT_GUEST_ABI wrt_RoGetApartmentIdentifier(u64* apt_id) {
+  if (!apt_id) return E_INVALIDARG_;
+  const size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  *apt_id = ((u64)tid | 1ull);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI wrt_RoRegisterActivationFactories(void* class_ids,
+                                                    void* callbacks, u32 count,
+                                                    void** cookie) {
+  (void)class_ids; (void)callbacks;
+  if (!cookie) return E_INVALIDARG_;
+  if (count == 0) {
+    *cookie = nullptr;
+    return S_OK_;
+  }
+  *cookie = (void*)(uintptr_t)g_ro_cookie_seq.fetch_add(1, std::memory_order_relaxed);
+  return S_OK_;
+}
+void TRT_GUEST_ABI wrt_RoRevokeActivationFactories(void* cookie) {
+  (void)cookie;
+}
+i32 TRT_GUEST_ABI wrt_RoRegisterForApartmentShutdown(void* callback_obj,
+                                                     u64* apt_id,
+                                                     void** reg_cookie) {
+  (void)callback_obj;
+  if (!apt_id || !reg_cookie) return E_INVALIDARG_;
+  wrt_RoGetApartmentIdentifier(apt_id);
+  *reg_cookie = (void*)(uintptr_t)g_ro_cookie_seq.fetch_add(1, std::memory_order_relaxed);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI wrt_RoUnregisterForApartmentShutdown(void* reg_cookie) {
+  (void)reg_cookie;
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI wrt_RoGetParameterizedTypeInstanceIID(u32 name_count,
+                                                        const u16** names,
+                                                        void* locator,
+                                                        void* iid_out,
+                                                        void** extra_out) {
+  (void)locator;
+  if (extra_out) *extra_out = nullptr;
+  if (!name_count || !names || !iid_out) return E_INVALIDARG_;
+  memset(iid_out, 0, 16);
+  return RO_E_METADATA_NAME_NOT_FOUND_;
+}
+void TRT_GUEST_ABI wrt_RoFreeParameterizedTypeExtra(void* extra) {
+  (void)extra;
+}
+const char* TRT_GUEST_ABI wrt_RoParameterizedTypeExtraGetTypeSignature(
+    void* extra) {
+  (void)extra;
+  return nullptr;
+}
+i32 TRT_GUEST_ABI wrt_RoGetMetaDataFile(void* name, void* locator,
+                                        void** file_path, void** importer,
+                                        u32* type_def_token) {
+  (void)name; (void)locator;
+  if (file_path) *file_path = nullptr;
+  if (importer) *importer = nullptr;
+  if (type_def_token) *type_def_token = 0;
+  return RO_E_METADATA_NAME_NOT_FOUND_;
+}
+i32 TRT_GUEST_ABI wrt_CoGetObjectContext(const void* riid, void** ppv) {
+  (void)riid;
+  if (!ppv) return E_POINTER_;
+  *ppv = nullptr;
+  return E_NOINTERFACE_;
+}
+i32 TRT_GUEST_ABI wrt_CoGetContextToken(uintptr_t* token) {
+  if (!token) return E_POINTER_;
+  *token = 1u;
+  return S_OK_;
+}
+u32 TRT_GUEST_ABI wrt_CoGetCurrentProcess(void) {
+  static std::atomic<u32> g_proc_id{1};
+  thread_local u32 tls_id = g_proc_id.fetch_add(1, std::memory_order_relaxed);
+  return tls_id;
+}
+void TRT_GUEST_ABI wrt_CoFreeUnusedLibrariesEx(u32 unload_delay, u32 reserved) {
+  (void)unload_delay; (void)reserved;
+  ole_CoFreeUnusedLibraries();
+}
+i32 TRT_GUEST_ABI wrt_CoRegisterInitializeSpy(void* spy, u64* cookie) {
+  if (!spy || !cookie) return E_INVALIDARG_;
+  *cookie = g_ro_cookie_seq.fetch_add(1, std::memory_order_relaxed);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI wrt_CoRevokeInitializeSpy(u64 cookie) {
+  (void)cookie;
+  return S_OK_;
 }
 
 // ============================================================================
@@ -445,6 +759,36 @@ i32 TRT_GUEST_ABI shc_GetScaleFactorForMonitor(void* hMon, i32* pScale) {
   *pScale = 100;  // 100%
   return S_OK_;
 }
+i32 TRT_GUEST_ABI shc_GetScaleFactorForDevice(i32 device_type) {
+  (void)device_type;
+  return 100;  // DEVICE_SCALE_FACTOR SCALE_100_PERCENT
+}
+i32 TRT_GUEST_ABI shc_RegisterScaleChangeEvent(void* hEvent,
+                                               uintptr_t* cookie) {
+  (void)hEvent;
+  if (!cookie) return E_INVALIDARG_;
+  *cookie = (uintptr_t)g_ro_cookie_seq.fetch_add(1, std::memory_order_relaxed);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI shc_UnregisterScaleChangeEvent(uintptr_t cookie) {
+  (void)cookie;
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI shc_CreateRandomAccessStreamOnFile(const u16* path,
+                                                     u32 access_mode,
+                                                     const void* riid,
+                                                     void** ppv) {
+  (void)path; (void)access_mode; (void)riid;
+  if (ppv) *ppv = nullptr;
+  return E_NOTIMPL_;
+}
+i32 TRT_GUEST_ABI shc_CreateStreamOverRandomAccessStream(void* ras,
+                                                         const void* riid,
+                                                         void** ppv) {
+  (void)ras; (void)riid;
+  if (ppv) *ppv = nullptr;
+  return E_NOTIMPL_;
+}
 
 // ============================================================================
 // 5. version.dll — File version info block (synthesized VS_FIXEDFILEINFO 1.0)
@@ -510,6 +854,11 @@ u32 TRT_GUEST_ABI ver_GetFileVersionInfoSizeExW(u32 flags, const u16* filename,
   (void)flags;
   return ver_GetFileVersionInfoSizeW(filename, handle);
 }
+u32 TRT_GUEST_ABI ver_GetFileVersionInfoSizeExA(u32 flags, const char* filename,
+                                                u32* handle) {
+  (void)flags;
+  return ver_GetFileVersionInfoSizeA(filename, handle);
+}
 int TRT_GUEST_ABI ver_GetFileVersionInfoW(const u16* filename, u32 handle,
                                           u32 len, void* data) {
   (void)handle;
@@ -534,6 +883,11 @@ int TRT_GUEST_ABI ver_GetFileVersionInfoExW(u32 flags, const u16* filename,
                                             u32 handle, u32 len, void* data) {
   (void)flags;
   return ver_GetFileVersionInfoW(filename, handle, len, data);
+}
+int TRT_GUEST_ABI ver_GetFileVersionInfoExA(u32 flags, const char* filename,
+                                            u32 handle, u32 len, void* data) {
+  (void)flags;
+  return ver_GetFileVersionInfoA(filename, handle, len, data);
 }
 int TRT_GUEST_ABI ver_VerQueryValueW(const void* block, const u16* subBlock,
                                      void** buffer, u32* len) {
@@ -2107,6 +2461,22 @@ static i32 wrt_offline_factory(const char* cls, const void* iid, void** factory)
   return qi(target, iid, factory);
 }
 
+static const u16* hstr_raw_portable(void* s, u32* len) {
+#if defined(_WIN32)
+  return wrt_win32_WindowsGetStringRawBuffer(s, len);
+#else
+  return wrt_WindowsGetStringRawBuffer(s, len);
+#endif
+}
+
+static i32 hstr_create_portable(const u16* src, u32 len, void** out) {
+#if defined(_WIN32)
+  return wrt_win32_WindowsCreateString(src, len, out);
+#else
+  return wrt_WindowsCreateString(src, len, out);
+#endif
+}
+
 }  // namespace
 
 int trt_bridge_register_winrt(void) {
@@ -2174,6 +2544,47 @@ int trt_bridge_register_winrt(void) {
       {"CoFreeUnusedLibraries", (void*)&ole_CoFreeUnusedLibraries},
       {"CoIncrementMTAUsage", (void*)&wrt_CoIncrementMTAUsage},
       {"CoDecrementMTAUsage", (void*)&wrt_CoDecrementMTAUsage},
+      {"CoWaitForMultipleHandles", (void*)&ole_CoWaitForMultipleHandles},
+      {"CoGetObjectContext", (void*)&wrt_CoGetObjectContext},
+      {"CoGetContextToken", (void*)&wrt_CoGetContextToken},
+      {"CoGetCurrentProcess", (void*)&wrt_CoGetCurrentProcess},
+      {"CoFreeUnusedLibrariesEx", (void*)&wrt_CoFreeUnusedLibrariesEx},
+      {"CoRegisterInitializeSpy", (void*)&wrt_CoRegisterInitializeSpy},
+      {"CoRevokeInitializeSpy", (void*)&wrt_CoRevokeInitializeSpy},
+      {"WindowsSubstring", (void*)&wrt_WindowsSubstring},
+      {"WindowsSubstringWithSpecifiedLength",
+       (void*)&wrt_WindowsSubstringWithSpecifiedLength},
+      {"WindowsTrimStringStart", (void*)&wrt_WindowsTrimStringStart},
+      {"WindowsTrimStringEnd", (void*)&wrt_WindowsTrimStringEnd},
+      {"WindowsStringHasEmbeddedNull", (void*)&wrt_WindowsStringHasEmbeddedNull},
+      {"WindowsPreallocateStringBuffer",
+       (void*)&wrt_WindowsPreallocateStringBuffer},
+      {"WindowsPromoteStringBuffer", (void*)&wrt_WindowsPromoteStringBuffer},
+      {"WindowsDeleteStringBuffer", (void*)&wrt_WindowsDeleteStringBuffer},
+      {"WindowsReplaceString", (void*)&wrt_WindowsReplaceString},
+      {"WindowsInspectString", (void*)&wrt_WindowsInspectString},
+      {"RoGetErrorReportingFlags", (void*)&wrt_RoGetErrorReportingFlags},
+      {"RoTransformErrorW", (void*)&wrt_RoTransformErrorW},
+      {"RoClearError", (void*)&wrt_RoClearError},
+      {"RoReportUnhandledError", (void*)&wrt_RoReportUnhandledError},
+      {"RoCaptureErrorContext", (void*)&wrt_RoCaptureErrorContext},
+      {"RoFailFastWithErrorContext", (void*)&wrt_RoFailFastWithErrorContext},
+      {"RoResolveRestrictedErrorInfoReference",
+       (void*)&wrt_RoResolveRestrictedErrorInfoReference},
+      {"RoGetApartmentIdentifier", (void*)&wrt_RoGetApartmentIdentifier},
+      {"RoRegisterActivationFactories",
+       (void*)&wrt_RoRegisterActivationFactories},
+      {"RoRevokeActivationFactories", (void*)&wrt_RoRevokeActivationFactories},
+      {"RoRegisterForApartmentShutdown",
+       (void*)&wrt_RoRegisterForApartmentShutdown},
+      {"RoUnregisterForApartmentShutdown",
+       (void*)&wrt_RoUnregisterForApartmentShutdown},
+      {"RoGetParameterizedTypeInstanceIID",
+       (void*)&wrt_RoGetParameterizedTypeInstanceIID},
+      {"RoFreeParameterizedTypeExtra", (void*)&wrt_RoFreeParameterizedTypeExtra},
+      {"RoParameterizedTypeExtraGetTypeSignature",
+       (void*)&wrt_RoParameterizedTypeExtraGetTypeSignature},
+      {"RoGetMetaDataFile", (void*)&wrt_RoGetMetaDataFile},
   };
   constexpr int n_combase = (int)(sizeof(k_combase) / sizeof(k_combase[0]));
   trt_module_register("combase.dll", TRT_ROUTE_BUILTIN, k_combase, n_combase);
@@ -2186,6 +2597,16 @@ int trt_bridge_register_winrt(void) {
   trt_module_register("api-ms-win-core-winrt-error-l1-1-1.dll",
                       TRT_ROUTE_BUILTIN, k_combase, n_combase);
   trt_module_register("api-ms-win-core-winrt-robuffer-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_combase, n_combase);
+  trt_module_register("api-ms-win-core-winrt-string-l1-1-1.dll",
+                      TRT_ROUTE_BUILTIN, k_combase, n_combase);
+  trt_module_register("api-ms-win-core-winrt-roparameterizediid-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_combase, n_combase);
+  trt_module_register("api-ms-win-ro-typeresolution-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_combase, n_combase);
+  trt_module_register("api-ms-win-core-com-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_combase, n_combase);
+  trt_module_register("api-ms-win-core-com-l1-1-1.dll",
                       TRT_ROUTE_BUILTIN, k_combase, n_combase);
 
   static const trt_named_fn k_dwrite[] = {
@@ -2220,17 +2641,30 @@ int trt_bridge_register_winrt(void) {
       {"SetProcessDpiAwareness", (void*)&shc_SetProcessDpiAwareness},
       {"GetProcessDpiAwareness", (void*)&shc_GetProcessDpiAwareness},
       {"GetScaleFactorForMonitor", (void*)&shc_GetScaleFactorForMonitor},
+      {"GetScaleFactorForDevice", (void*)&shc_GetScaleFactorForDevice},
+      {"RegisterScaleChangeEvent", (void*)&shc_RegisterScaleChangeEvent},
+      {"UnregisterScaleChangeEvent", (void*)&shc_UnregisterScaleChangeEvent},
+      {"CreateRandomAccessStreamOnFile",
+       (void*)&shc_CreateRandomAccessStreamOnFile},
+      {"CreateStreamOverRandomAccessStream",
+       (void*)&shc_CreateStreamOverRandomAccessStream},
   };
-  trt_module_register("shcore.dll", TRT_ROUTE_BUILTIN, k_shcore,
-                      (int)(sizeof(k_shcore) / sizeof(k_shcore[0])));
+  constexpr int n_shcore = (int)(sizeof(k_shcore) / sizeof(k_shcore[0]));
+  trt_module_register("shcore.dll", TRT_ROUTE_BUILTIN, k_shcore, n_shcore);
+  trt_module_register("api-ms-win-shcore-scaling-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_shcore, n_shcore);
+  trt_module_register("api-ms-win-shcore-scaling-l1-1-1.dll",
+                      TRT_ROUTE_BUILTIN, k_shcore, n_shcore);
 
   static const trt_named_fn k_version[] = {
       {"GetFileVersionInfoSizeW", (void*)&ver_GetFileVersionInfoSizeW},
       {"GetFileVersionInfoSizeA", (void*)&ver_GetFileVersionInfoSizeA},
       {"GetFileVersionInfoSizeExW", (void*)&ver_GetFileVersionInfoSizeExW},
+      {"GetFileVersionInfoSizeExA", (void*)&ver_GetFileVersionInfoSizeExA},
       {"GetFileVersionInfoW", (void*)&ver_GetFileVersionInfoW},
       {"GetFileVersionInfoA", (void*)&ver_GetFileVersionInfoA},
       {"GetFileVersionInfoExW", (void*)&ver_GetFileVersionInfoExW},
+      {"GetFileVersionInfoExA", (void*)&ver_GetFileVersionInfoExA},
       {"VerQueryValueW", (void*)&ver_VerQueryValueW},
       {"VerQueryValueA", (void*)&ver_VerQueryValueA},
   };
@@ -2241,6 +2675,9 @@ int trt_bridge_register_winrt(void) {
                       (int)(sizeof(k_version) / sizeof(k_version[0])));
   trt_module_register("api-ms-win-core-version-l1-1-1.dll", TRT_ROUTE_BUILTIN,
                       k_version,
+                      (int)(sizeof(k_version) / sizeof(k_version[0])));
+  trt_module_register("api-ms-win-core-versionansi-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_version,
                       (int)(sizeof(k_version) / sizeof(k_version[0])));
 
   return 0;

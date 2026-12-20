@@ -634,6 +634,111 @@ int TRT_STDCALL k_FindActCtxSectionGuid(u32, const void*, u32, const void*, void
   return 0;
 }
 
+int TRT_STDCALL k_QueryActCtxSettingsA(u32 flags, void* h, const char* ns,
+                                       const char* setting, char* buf,
+                                       u64 count, u64* written) {
+  (void)ns;
+  if (flags != 0 || !setting) { trt_SetLastError(kErrInvalidParam); return 0; }
+  std::u16string wset = from_ansi(setting);
+  u64 wreq = 0;
+  k_QueryActCtxSettingsW(0, h, nullptr, (const u16*)wset.c_str(), nullptr, 0, &wreq);
+  if (wreq == 0) return 0;
+  std::vector<u16> wbuf((size_t)wreq, 0);
+  if (!k_QueryActCtxSettingsW(0, h, nullptr, (const u16*)wset.c_str(),
+                              wbuf.data(), wreq, &wreq))
+    return 0;
+  if (written) *written = wreq;
+  if (!buf || count < wreq) { trt_SetLastError(kErrInsufficient); return 0; }
+  for (u64 i = 0; i < wreq; ++i) buf[i] = (char)(wbuf[(size_t)i] & 0x7Fu);
+  trt_SetLastError(0);
+  return 1;
+}
+
+// ---- ntdll Rtl*ActivationContext* (NTSTATUS-returning) ---------------------
+constexpr i32 kStatusSuccess = 0;
+constexpr i32 kStatusInvalidHandle = (i32)0xC0000008;
+constexpr i32 kStatusInvalidParam = (i32)0xC000000D;
+constexpr i32 kStatusBufferTooSmall = (i32)0xC0000023;
+constexpr i32 kStatusNotSupported = (i32)0xC00000BB;
+constexpr i32 kStatusSxsKeyNotFound = (i32)0xC0150008;
+constexpr i32 kStatusSxsInvalidDeact = (i32)0xC015000E;
+constexpr i32 kStatusSxsEarlyDeact = (i32)0xC015000F;
+
+void TRT_STDCALL rtl_AddRefActivationContext(void* h) { k_AddRefActCtx(h); }
+void TRT_STDCALL rtl_ReleaseActivationContext(void* h) { k_ReleaseActCtx(h); }
+
+i32 TRT_STDCALL rtl_CreateActivationContext(u32 flags, const void* data,
+                                            u32 extra_bytes, void* notif,
+                                            void* notif_ctx, void** out) {
+  (void)flags; (void)data; (void)extra_bytes; (void)notif; (void)notif_ctx;
+  if (!out) return kStatusInvalidParam;
+  auto ctx = std::make_shared<Ctx>();
+  *out = (void*)(uintptr_t)store(ctx);
+  return kStatusSuccess;
+}
+
+i32 TRT_STDCALL rtl_ActivateActivationContext(u32 flags, void* h, u64* cookie) {
+  (void)flags;
+  if (!cookie) return kStatusInvalidParam;
+  return k_ActivateActCtx(h, cookie) ? kStatusSuccess : kStatusInvalidHandle;
+}
+
+i32 TRT_STDCALL rtl_ActivateActivationContextEx(u32 flags, void* teb, void* h,
+                                                u64* cookie) {
+  (void)teb;
+  return rtl_ActivateActivationContext(flags, h, cookie);
+}
+
+i32 TRT_STDCALL rtl_DeactivateActivationContext(u32 flags, u64 cookie) {
+  size_t idx = t_active.size();
+  for (size_t i = t_active.size(); i-- > 0;)
+    if (t_active[i].cookie == cookie) { idx = i; break; }
+  if (idx == t_active.size()) return kStatusSxsInvalidDeact;
+  if (idx + 1 != t_active.size() && !(flags & kDeactForceEarly))
+    return kStatusSxsEarlyDeact;
+  t_active.resize(idx);
+  return kStatusSuccess;
+}
+
+i32 TRT_STDCALL rtl_GetActiveActivationContext(void** out) {
+  if (!out) return kStatusInvalidParam;
+  return k_GetCurrentActCtx(out) ? kStatusSuccess : kStatusInvalidParam;
+}
+
+i32 TRT_STDCALL rtl_ZombifyActivationContext(void* h) {
+  return k_ZombifyActCtx(h) ? kStatusSuccess : kStatusInvalidHandle;
+}
+
+i32 TRT_STDCALL rtl_QueryInformationActivationContext(u32 flags, void* h,
+                                                      void* sub_inst, u32 cls,
+                                                      void* buf, u64 size,
+                                                      u64* required) {
+  if (k_QueryActCtxW(flags, h, sub_inst, cls, buf, size, required))
+    return kStatusSuccess;
+  if (flags & ~(kQueryUseActive | kQueryNoAddRef)) return kStatusNotSupported;
+  const u64 sel = (flags & kQueryUseActive) ? current_token() : (u64)(uintptr_t)h;
+  if (!lookup(sel)) return kStatusInvalidHandle;
+  if (cls == 1 || cls == 2 || cls == 5 || cls == 6) return kStatusBufferTooSmall;
+  return kStatusNotSupported;
+}
+
+i32 TRT_STDCALL rtl_FindActivationContextSectionString(u32, const void*, u32,
+                                                       const void*, void*) {
+  return kStatusSxsKeyNotFound;
+}
+
+i32 TRT_STDCALL rtl_FindActivationContextSectionGuid(u32, const void*, u32,
+                                                     const void*, void*) {
+  return kStatusSxsKeyNotFound;
+}
+
+int TRT_STDCALL rtl_IsActivationContextActive(void* h) {
+  const u64 t = (u64)(uintptr_t)h;
+  for (const auto& f : t_active)
+    if (f.ctx == t) return 1;
+  return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -687,10 +792,35 @@ int trt_bridge_register_actctx(void) {
       {"FindActCtxSectionStringW", (void*)&k_FindActCtxSectionStringW},
       {"FindActCtxSectionStringA", (void*)&k_FindActCtxSectionStringA},
       {"FindActCtxSectionGuid", (void*)&k_FindActCtxSectionGuid},
+      {"QueryActCtxSettingsA", (void*)&k_QueryActCtxSettingsA},
   };
   const int n = (int)(sizeof(k_fns) / sizeof(k_fns[0]));
   trt_module_register("kernel32.dll", TRT_ROUTE_BUILTIN, k_fns, n);
   trt_module_register("kernelbase.dll", TRT_ROUTE_BUILTIN, k_fns, n);
+  trt_module_register("api-ms-win-core-sidebyside-l1-1-0.dll",
+                      TRT_ROUTE_BUILTIN, k_fns, n);
+
+  static const trt_named_fn k_ntdll_actctx[] = {
+      {"RtlCreateActivationContext", (void*)&rtl_CreateActivationContext},
+      {"RtlAddRefActivationContext", (void*)&rtl_AddRefActivationContext},
+      {"RtlReleaseActivationContext", (void*)&rtl_ReleaseActivationContext},
+      {"RtlActivateActivationContext", (void*)&rtl_ActivateActivationContext},
+      {"RtlActivateActivationContextEx",
+       (void*)&rtl_ActivateActivationContextEx},
+      {"RtlDeactivateActivationContext",
+       (void*)&rtl_DeactivateActivationContext},
+      {"RtlGetActiveActivationContext", (void*)&rtl_GetActiveActivationContext},
+      {"RtlZombifyActivationContext", (void*)&rtl_ZombifyActivationContext},
+      {"RtlQueryInformationActivationContext",
+       (void*)&rtl_QueryInformationActivationContext},
+      {"RtlFindActivationContextSectionString",
+       (void*)&rtl_FindActivationContextSectionString},
+      {"RtlFindActivationContextSectionGuid",
+       (void*)&rtl_FindActivationContextSectionGuid},
+      {"RtlIsActivationContextActive", (void*)&rtl_IsActivationContextActive},
+  };
+  trt_module_register("ntdll.dll", TRT_ROUTE_BUILTIN, k_ntdll_actctx,
+                      (int)(sizeof(k_ntdll_actctx) / sizeof(k_ntdll_actctx[0])));
   return 0;
 }
 

@@ -874,6 +874,26 @@ static const gen_abi_ent k_gen_abi[] = {
 #undef ABI_WIDE
 };
 
+// Lane 10: an api-ms-*/ext-ms-* contract is forwarded by the loader to the DLL
+// that implements it (apiset.cpp), and that DLL's exports carry the ABI. The
+// arity tables are keyed on the implementing DLL, so answer a contract name
+// with its target's entry (api-ms-win-core-com-* -> combase, ...-sidebyside
+// -> kernel32, ...-shcore-scaling-* -> shcore). Returns mod unchanged when the
+// name is not a contract or the contract is unknown.
+static const char* abi_apiset_target(const char* mod, char* buf, size_t bufsz) {
+    if (!mod || !trt_apiset_is_contract(mod)) return mod;
+    const char* t = trt_apiset_target(mod);
+    if (!t) return mod;
+    size_t n = strcspn(t, ".");
+    if (n == 0 || n >= bufsz) return mod;
+    for (size_t i = 0; i < n; ++i) {
+        char c = t[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    buf[n] = 0;
+    return buf;
+}
+
 // Forwarder modules: the sibling DLL exports the same symbols with the same
 // conventions, so the generated table (and therefore one ABI answer) covers
 // both. Mirrors the hand table's alias list further down.
@@ -910,6 +930,12 @@ static int lookup_generated_abi(const char* module, const char* symbol,
         n = strlen(canon);
         if (n >= sizeof(mod)) return -1;
         memcpy(mod, canon, n + 1);
+    }
+    char apibuf[64];
+    const char* apit = abi_apiset_target(mod, apibuf, sizeof(apibuf));
+    if (apit != mod) {
+        n = strlen(apit);
+        memcpy(mod, apit, n + 1);
     }
     int lo = 0, hi = (int)(sizeof(k_gen_abi) / sizeof(k_gen_abi[0])) - 1;
     while (lo <= hi) {
@@ -1255,6 +1281,20 @@ static int lookup_arg_count(const char* module, const char* symbol) {
             return method->stack_words;
     if (const int n = x86_msvcp_math_arg_count(module, symbol); n >= 0) return n;
     const char* module_in = module;  // before the alias rewrites below
+    // Lane 10: api-ms/ext-ms contracts answer with the implementing DLL's ABI.
+    char apiset_buf[64];
+    if (module && trt_apiset_is_contract(module)) {
+        const char* bare_contract = module;
+        char cbuf[96];
+        size_t clen = strcspn(module, ".");
+        if (clen > 0 && clen < sizeof(cbuf)) {
+            memcpy(cbuf, module, clen);
+            cbuf[clen] = 0;
+            bare_contract = cbuf;
+        }
+        const char* resolved = abi_apiset_target(bare_contract, apiset_buf, sizeof(apiset_buf));
+        if (resolved != bare_contract) module = resolved;
+    }
     if (symbol) {
         int launcher_arity = -1;
         if (sym_eq(symbol, "CreateProcessA") || sym_eq(symbol, "CreateProcessW")) launcher_arity = 10;

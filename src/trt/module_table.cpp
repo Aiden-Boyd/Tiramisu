@@ -95,7 +95,25 @@ const dll_alias k_dll_aliases[] = {
     // shader compiler: real UWP component, same name
     {"d3dcompiler_47.dll", "d3dcompiler_47.dll"},
     {"d3dcompiler_46.dll", "d3dcompiler_47.dll"},
+    {"d3dcompiler_45.dll", "d3dcompiler_47.dll"},
+    {"d3dcompiler_44.dll", "d3dcompiler_47.dll"},
     {"d3dcompiler_43.dll", "d3dcompiler_47.dll"},
+    {"d3dcompiler_42.dll", "d3dcompiler_47.dll"},
+    {"d3dcompiler_41.dll", "d3dcompiler_47.dll"},
+    {"d3dcompiler_40.dll", "d3dcompiler_47.dll"},
+    // Debug CRT & Windows 10/11 MSIX umbrella DLL aliases
+    {"vcruntime140d.dll", "vcruntime140_app.dll"},
+    {"vcruntime140_1d.dll", "vcruntime140_1_app.dll"},
+    {"msvcp140d.dll", "msvcp140_app.dll"},
+    {"msvcp140_1d.dll", "msvcp140_1_app.dll"},
+    {"msvcp140_2d.dll", "msvcp140_2_app.dll"},
+    {"concrt140d.dll", "concrt140_app.dll"},
+    {"vcomp140d.dll", "vcomp140_app.dll"},
+    {"ucrtbased.dll", "ucrtbase.dll"},
+    {"mincore.dll", "kernelbase.dll"},
+    {"onecore.dll", "kernelbase.dll"},
+    {"onecoreuap.dll", "kernelbase.dll"},
+    {"windowsapp.dll", "kernelbase.dll"},
     // d3d9: bridged by bridge_d3d9 (BUILTIN overrides this default)
     {"d3d9.dll", nullptr},
     // steam api: named failure until M6 (no DRM bypass, ever)
@@ -109,6 +127,20 @@ const char* dll_alias_lookup(const char* name);  // defined below (case-insens)
 const char* canonical_core_module(const char* name) {
   if (name_eq(name, "kernel32legacy") || name_eq(name, "kernel32legacy.dll"))
     return "kernel32.dll";
+  if (name_eq(name, "advapi32legacy") || name_eq(name, "advapi32legacy.dll"))
+    return "advapi32.dll";
+  if (name_eq(name, "ole32legacy") || name_eq(name, "ole32legacy.dll"))
+    return "ole32.dll";
+  if (name_eq(name, "user32legacy") || name_eq(name, "user32legacy.dll"))
+    return "user32.dll";
+  if (name_eq(name, "ws2_32legacy") || name_eq(name, "ws2_32legacy.dll"))
+    return "ws2_32.dll";
+  if (name_eq(name, "gdi32full") || name_eq(name, "gdi32full.dll"))
+    return "gdi32.dll";
+  if (name_eq(name, "icuin") || name_eq(name, "icuin.dll"))
+    return "icu.dll";
+  if (name_eq(name, "msvcr140") || name_eq(name, "msvcr140.dll"))
+    return "ucrtbase.dll";
   return name;
 }
 
@@ -211,7 +243,7 @@ static bool native_crt_enabled() {
 static bool is_crt_module(const char* name) {
   return name_eq(name, "ucrtbase.dll") || name_eq(name, "vcruntime140.dll") ||
          name_eq(name, "vcruntime140_1.dll") ||
-         strncmp(name, "api-ms-win-crt-", 15) == 0;
+         starts_with_ci(name, "api-ms-win-crt-");
 }
 
 bool is_overridable_module(const char* name) {
@@ -904,7 +936,10 @@ trt_route trt_module_route(const char* name) {
 }
 
 trt_route trt_module_catalog_route(const char* name) {
-  const int mi = find_module(name);
+  int mi = find_module(name);
+  if (mi < 0) {
+    if (const char* tgt = trt_apiset_target(name)) mi = find_module(tgt);
+  }
   return mi < 0 ? TRT_ROUTE_MISSING : g_modules[mi].route;
 }
 
