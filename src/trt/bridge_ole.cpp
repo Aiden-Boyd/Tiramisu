@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <ctype.h>
 
 #include <mutex>
 #include <vector>
@@ -1841,15 +1843,34 @@ int TRT_GUEST_ABI ole_RevokeDragDrop(void* hwnd) {
 void TRT_GUEST_ABI ole_ReleaseStgMedium(void* pmedium) {
   (void)pmedium;
 }
+static std::mutex g_clip_mu;
+static void* g_clip_obj = nullptr;
+
 int TRT_GUEST_ABI ole_OleGetClipboard(void** ppDataObj) {
-  if (ppDataObj) *ppDataObj = nullptr;
-  return E_NOINTERFACE_;
-}
-int TRT_GUEST_ABI ole_OleSetClipboard(void* pDataObj) {
-  (void)pDataObj;
+  if (!ppDataObj) return E_INVALIDARG_;
+  std::lock_guard<std::mutex> lk(g_clip_mu);
+  *ppDataObj = g_clip_obj;
+  if (!g_clip_obj) return E_NOINTERFACE_;
+  ole_iunknown_addref(g_clip_obj);
   return S_OK_;
 }
-int TRT_GUEST_ABI ole_OleFlushClipboard(void) { return S_OK_; }
+int TRT_GUEST_ABI ole_OleSetClipboard(void* pDataObj) {
+  std::lock_guard<std::mutex> lk(g_clip_mu);
+  if (g_clip_obj == pDataObj) return S_OK_;
+  if (pDataObj) ole_iunknown_addref(pDataObj);
+  void* old = g_clip_obj;
+  g_clip_obj = pDataObj;
+  if (old) ole_iunknown_release(old);
+  return S_OK_;
+}
+int TRT_GUEST_ABI ole_OleFlushClipboard(void) {
+  return ole_OleSetClipboard(nullptr);
+}
+int TRT_GUEST_ABI ole_OleIsCurrentClipboard(void* pDataObj) {
+  if (!pDataObj) return S_FALSE_;
+  std::lock_guard<std::mutex> lk(g_clip_mu);
+  return (g_clip_obj == pDataObj) ? S_OK_ : S_FALSE_;
+}
 
 static void* g_error_info = nullptr;
 int TRT_GUEST_ABI ole_SetErrorInfo(u32 dwReserved, void* perrinfo) {
@@ -1902,17 +1923,197 @@ int TRT_GUEST_ABI ole_CoRevokeInitializeSpy(u64 uliCookie) {
   (void)uliCookie;
   return S_OK_;
 }
-int TRT_GUEST_ABI ole_CreateStreamOnHGlobal(void* hGlobal, int fDeleteOnRelease,
-                                            void** ppstm) {
-  (void)hGlobal; (void)fDeleteOnRelease;
-  if (ppstm) *ppstm = nullptr;
-  log_line("ole: CreateStreamOnHGlobal -> E_NOINTERFACE (named gap)");
+// ---- Real COM IStream backed by HGlobal memory buffer ----
+struct ole_mem_stream {
+  void** vtbl;
+  u32 magic;
+  u32 refs;
+  u8* buf;
+  size_t size;
+  size_t cap;
+  size_t pos;
+  int delete_on_release;
+};
+constexpr u32 kOleStreamMagic = 0x5354524Du;  // "STRM"
+
+static const u8 kIidIUnknownStm[16] = {
+    0x00,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
+static const u8 kIidISeqStream[16] = {
+    0x30,0xA3,0x73,0x0C, 0x1C,0xE5, 0xCE,0x11, 0xAD,0xE5, 0x00,0xAA,0x00,0x44,0x77,0x3D};
+static const u8 kIidIStream[16] = {
+    0x0C,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
+
+static int ole_stm_ensure(ole_mem_stream* s, size_t need) {
+  if (need <= s->cap) return 1;
+  size_t ncap = s->cap ? s->cap * 2 : 256;
+  while (ncap < need) ncap *= 2;
+  u8* nb = (u8*)realloc(s->buf, ncap);
+  if (!nb) return 0;
+  if (ncap > s->cap) memset(nb + s->cap, 0, ncap - s->cap);
+  s->buf = nb;
+  s->cap = ncap;
+  return 1;
+}
+
+static int TRT_GUEST_ABI ole_stm_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return E_INVALIDARG_;
+  if (memcmp(riid, kIidIUnknownStm, 16) == 0 ||
+      memcmp(riid, kIidISeqStream, 16) == 0 ||
+      memcmp(riid, kIidIStream, 16) == 0) {
+    auto* s = (ole_mem_stream*)self;
+    ++s->refs;
+    *ppv = s;
+    return S_OK_;
+  }
   return E_NOINTERFACE_;
 }
+static u32 TRT_GUEST_ABI ole_stm_addref(void* self) {
+  return ++((ole_mem_stream*)self)->refs;
+}
+static u32 TRT_GUEST_ABI ole_stm_release(void* self) {
+  auto* s = (ole_mem_stream*)self;
+  u32 r = --s->refs;
+  if (r == 0) {
+    if (s->delete_on_release && s->buf) free(s->buf);
+    free(s);
+  }
+  return r;
+}
+static int TRT_GUEST_ABI ole_stm_read(void* self, void* pv, u32 cb, u32* pcbRead) {
+  if (!pv && cb > 0) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)self;
+  size_t avail = (s->pos < s->size) ? (s->size - s->pos) : 0;
+  u32 got = (cb < avail) ? cb : (u32)avail;
+  if (got > 0 && s->buf) memcpy(pv, s->buf + s->pos, got);
+  s->pos += got;
+  if (pcbRead) *pcbRead = got;
+  return (got == cb) ? S_OK_ : S_FALSE_;
+}
+static int TRT_GUEST_ABI ole_stm_write(void* self, const void* pv, u32 cb, u32* pcbWritten) {
+  if (!pv && cb > 0) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)self;
+  if (cb > 0) {
+    if (!ole_stm_ensure(s, s->pos + cb)) return E_OUTOFMEMORY_;
+    memcpy(s->buf + s->pos, pv, cb);
+    s->pos += cb;
+    if (s->pos > s->size) s->size = s->pos;
+  }
+  if (pcbWritten) *pcbWritten = cb;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_stm_seek(void* self, i64 dlibMove, u32 dwOrigin, u64* plibNewPosition) {
+  auto* s = (ole_mem_stream*)self;
+  i64 base = 0;
+  if (dwOrigin == 0) base = 0;
+  else if (dwOrigin == 1) base = (i64)s->pos;
+  else if (dwOrigin == 2) base = (i64)s->size;
+  else return E_INVALIDARG_;
+  i64 next = base + dlibMove;
+  if (next < 0) return (int)0x80030019u;  // STG_E_SEEKERROR
+  s->pos = (size_t)next;
+  if (plibNewPosition) *plibNewPosition = (u64)s->pos;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_stm_setsize(void* self, u64 libNewSize) {
+  auto* s = (ole_mem_stream*)self;
+  if (libNewSize > 256ull * 1024 * 1024) return E_OUTOFMEMORY_;
+  if (!ole_stm_ensure(s, (size_t)libNewSize)) return E_OUTOFMEMORY_;
+  if (libNewSize > s->size) memset(s->buf + s->size, 0, (size_t)libNewSize - s->size);
+  s->size = (size_t)libNewSize;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_stm_copyto(void* self, void* pstm, u64 cb,
+                                        u64* pcbRead, u64* pcbWritten) {
+  if (!pstm) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)self;
+  size_t avail = (s->pos < s->size) ? (s->size - s->pos) : 0;
+  u64 to_copy = (cb < avail) ? cb : (u64)avail;
+  u32 written = 0;
+  if (to_copy > 0 && s->buf) {
+    void** vtbl = *(void***)pstm;
+    if (vtbl && vtbl[4]) {
+      trt_call_guest(vtbl[4], (u64)(uintptr_t)pstm,
+                     (u64)(uintptr_t)(s->buf + s->pos), (u64)(u32)to_copy,
+                     (u64)(uintptr_t)&written);
+    }
+    s->pos += (size_t)to_copy;
+  }
+  if (pcbRead) *pcbRead = to_copy;
+  if (pcbWritten) *pcbWritten = written;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_stm_commit(void* /*self*/, u32 /*flags*/) { return S_OK_; }
+static int TRT_GUEST_ABI ole_stm_revert(void* /*self*/) { return S_OK_; }
+static int TRT_GUEST_ABI ole_stm_lock(void* /*self*/, u64, u64, u32) { return S_OK_; }
+static int TRT_GUEST_ABI ole_stm_unlock(void* /*self*/, u64, u64, u32) { return S_OK_; }
+static int TRT_GUEST_ABI ole_stm_stat(void* self, void* pstatstg, u32 /*flags*/) {
+  if (!pstatstg) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)self;
+  memset(pstatstg, 0, 80);  // sizeof(STATSTG) on x64
+  *(u32*)((u8*)pstatstg + 8) = 2;  // STGTY_STREAM
+  *(u64*)((u8*)pstatstg + 16) = (u64)s->size;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_stm_clone(void* self, void** ppstm);
+
+static void* g_ole_stm_vtbl[14] = {
+    (void*)&ole_stm_qi, (void*)&ole_stm_addref, (void*)&ole_stm_release,
+    (void*)&ole_stm_read, (void*)&ole_stm_write, (void*)&ole_stm_seek,
+    (void*)&ole_stm_setsize, (void*)&ole_stm_copyto, (void*)&ole_stm_commit,
+    (void*)&ole_stm_revert, (void*)&ole_stm_lock, (void*)&ole_stm_unlock,
+    (void*)&ole_stm_stat, (void*)&ole_stm_clone,
+};
+
+int TRT_GUEST_ABI ole_CreateStreamOnHGlobal(void* hGlobal, int fDeleteOnRelease,
+                                            void** ppstm) {
+  if (!ppstm) return E_INVALIDARG_;
+  *ppstm = nullptr;
+  auto* s = (ole_mem_stream*)calloc(1, sizeof(ole_mem_stream));
+  if (!s) return E_OUTOFMEMORY_;
+  s->vtbl = g_ole_stm_vtbl;
+  s->magic = kOleStreamMagic;
+  s->refs = 1;
+  s->delete_on_release = fDeleteOnRelease ? 1 : 0;
+  if (hGlobal) {
+    s->buf = (u8*)hGlobal;
+    s->size = 0;
+    s->cap = 0;
+  } else {
+    s->buf = (u8*)calloc(1, 256);
+    if (!s->buf) { free(s); return E_OUTOFMEMORY_; }
+    s->cap = 256;
+    s->size = 0;
+  }
+  *ppstm = s;
+  return S_OK_;
+}
+
+static int TRT_GUEST_ABI ole_stm_clone(void* self, void** ppstm) {
+  if (!ppstm) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)self;
+  int hr = ole_CreateStreamOnHGlobal(nullptr, 1, ppstm);
+  if (hr != S_OK_) return hr;
+  auto* c = (ole_mem_stream*)(*ppstm);
+  if (s->size > 0 && s->buf) {
+    if (!ole_stm_ensure(c, s->size)) { ole_stm_release(c); *ppstm = nullptr; return E_OUTOFMEMORY_; }
+    memcpy(c->buf, s->buf, s->size);
+    c->size = s->size;
+  }
+  c->pos = s->pos;
+  return S_OK_;
+}
+
 int TRT_GUEST_ABI ole_GetHGlobalFromStream(void* pstm, void** phglobal) {
-  (void)pstm;
-  if (phglobal) *phglobal = nullptr;
-  return E_INVALIDARG_;
+  if (!pstm || !phglobal) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)pstm;
+  if (s->magic != kOleStreamMagic) {
+    *phglobal = nullptr;
+    return E_INVALIDARG_;
+  }
+  *phglobal = s->buf;
+  return S_OK_;
 }
 
 }  // namespace
@@ -2297,6 +2498,773 @@ int TRT_GUEST_ABI ole_OleCreateFontIndirect(const void* font_desc,
   return 0;
 }
 
+// =========================================================================
+// Lane 9: Additional Wine ole32.dll + oleaut32.dll POSIX-to-MSIX exports
+// =========================================================================
+
+// ---- ole32.dll additions ----
+int TRT_GUEST_ABI ole_IsEqualGUID(const void* a, const void* b) {
+  if (!a || !b) return (a == b) ? 1 : 0;
+  return memcmp(a, b, 16) == 0 ? 1 : 0;
+}
+
+int TRT_GUEST_ABI ole_StringFromIID(const void* iid, u16** out) {
+  if (!iid || !out) return E_INVALIDARG_;
+  *out = (u16*)ole_CoTaskMemAlloc(39 * sizeof(u16));
+  if (!*out) return E_OUTOFMEMORY_;
+  if (ole_StringFromGUID2(iid, *out, 39) == 0) {
+    ole_CoTaskMemFree(*out);
+    *out = nullptr;
+    return E_INVALIDARG_;
+  }
+  return S_OK_;
+}
+
+struct ole_reg_cls_entry {
+  u32 cookie;
+  u8 clsid[16];
+  void* punk;
+  u32 ctx;
+  u32 flags;
+};
+static std::mutex g_reg_cls_mu;
+static std::vector<ole_reg_cls_entry> g_reg_cls;
+static u32 g_reg_cls_next = 1;
+
+int TRT_GUEST_ABI ole_CoRegisterClassObject(const void* clsid, void* punk,
+                                            u32 ctx, u32 flags, u32* cookie_out) {
+  if (!clsid || !punk || !cookie_out) return E_INVALIDARG_;
+  ole_iunknown_addref(punk);
+  std::lock_guard<std::mutex> lk(g_reg_cls_mu);
+  ole_reg_cls_entry e{};
+  e.cookie = g_reg_cls_next++;
+  memcpy(e.clsid, clsid, 16);
+  e.punk = punk;
+  e.ctx = ctx;
+  e.flags = flags;
+  g_reg_cls.push_back(e);
+  *cookie_out = e.cookie;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI ole_CoRevokeClassObject(u32 cookie) {
+  void* to_release = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_reg_cls_mu);
+    for (auto it = g_reg_cls.begin(); it != g_reg_cls.end(); ++it) {
+      if (it->cookie == cookie) {
+        to_release = it->punk;
+        g_reg_cls.erase(it);
+        break;
+      }
+    }
+  }
+  if (!to_release) return E_INVALIDARG_;
+  ole_iunknown_release(to_release);
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI ole_CoLockObjectExternal(void* punk, int flock, int /*flast*/) {
+  if (!punk) return E_INVALIDARG_;
+  if (flock) ole_iunknown_addref(punk);
+  else ole_iunknown_release(punk);
+  return S_OK_;
+}
+int TRT_GUEST_ABI ole_CoDisconnectObject(void* /*punk*/, u32 /*res*/) { return S_OK_; }
+int TRT_GUEST_ABI ole_CoAllowSetForegroundWindow(void* /*punk*/, void* /*res*/) { return S_OK_; }
+
+static thread_local int t_cancel_depth = 0;
+int TRT_GUEST_ABI ole_CoEnableCallCancellation(void* /*res*/) {
+  ++t_cancel_depth;
+  return S_OK_;
+}
+int TRT_GUEST_ABI ole_CoDisableCallCancellation(void* /*res*/) {
+  if (t_cancel_depth <= 0) return (int)0x80010126u;  // CO_E_CANCEL_DISABLED
+  --t_cancel_depth;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI ole_CoGetTreatAsClass(const void* clsidOld, void* pClsidNew) {
+  if (!clsidOld || !pClsidNew) return E_INVALIDARG_;
+  memcpy(pClsidNew, clsidOld, 16);
+  return S_FALSE_;
+}
+int TRT_GUEST_ABI ole_CoIsOle1Class(const void* /*clsid*/) { return 0; }
+int TRT_GUEST_ABI ole_CoImpersonateClient(void) { return S_OK_; }
+int TRT_GUEST_ABI ole_CoRevertToSelf(void) { return S_OK_; }
+
+static thread_local void* t_msg_filter = nullptr;
+int TRT_GUEST_ABI ole_CoRegisterMessageFilter(void* lpNew, void** lplpOld) {
+  if (lplpOld) *lplpOld = t_msg_filter;
+  else if (t_msg_filter) ole_iunknown_release(t_msg_filter);
+  if (lpNew) ole_iunknown_addref(lpNew);
+  t_msg_filter = lpNew;
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI ole_FreePropVariantArray(u32 count, void* rgvars) {
+  if (count == 0) return S_OK_;
+  if (!rgvars) return E_INVALIDARG_;
+  int hr = S_OK_;
+  for (u32 i = 0; i < count; ++i) {
+    int r = ole_PropVariantClear((u8*)rgvars + (size_t)i * 24);
+    if (r != S_OK_ && hr == S_OK_) hr = r;
+  }
+  return hr;
+}
+
+int TRT_GUEST_ABI ole_StgIsStorageFile(const u16* pwcsName) {
+  if (!pwcsName) return E_INVALIDARG_;
+  char host[512];
+  if (trt_vfs_resolve_utf16(pwcsName, host, sizeof(host)) != 0)
+    return (int)0x80030002u;  // STG_E_FILENOTFOUND
+  FILE* f = fopen(host, "rb");
+  if (!f) return (int)0x80030002u;
+  static const u8 kOleSig[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+  u8 hdr[8] = {0};
+  size_t n = fread(hdr, 1, 8, f);
+  fclose(f);
+  return (n == 8 && memcmp(hdr, kOleSig, 8) == 0) ? S_OK_ : S_FALSE_;
+}
+
+int TRT_GUEST_ABI ole_OleLockRunning(void* /*punk*/, int /*flock*/, int /*flast*/) {
+  return S_OK_;
+}
+
+// ---- Minimal COM IBindCtx ----
+struct ole_bind_ctx {
+  void** vtbl;
+  u32 refs;
+  u32 cb_struct;
+  u32 grf_flags;
+  u32 grf_mode;
+  u32 tick_count;
+};
+static int TRT_GUEST_ABI ole_bc_qi(void* self, const void* riid, void** ppv) {
+  static const u8 kIidIBindCtx[16] = {
+      0x0E,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (riid && (memcmp(riid, kIidIUnknownStm, 16) == 0 || memcmp(riid, kIidIBindCtx, 16) == 0)) {
+    ++((ole_bind_ctx*)self)->refs;
+    *ppv = self;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+static u32 TRT_GUEST_ABI ole_bc_addref(void* self) { return ++((ole_bind_ctx*)self)->refs; }
+static u32 TRT_GUEST_ABI ole_bc_release(void* self) {
+  u32 r = --((ole_bind_ctx*)self)->refs;
+  if (r == 0) free(self);
+  return r;
+}
+static int TRT_GUEST_ABI ole_bc_stub_ok(void*) { return S_OK_; }
+static int TRT_GUEST_ABI ole_bc_set_opts(void* self, const void* popts) {
+  if (!popts) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)self;
+  const u32* w = (const u32*)popts;
+  if (w[0] < 16) return E_INVALIDARG_;
+  bc->cb_struct = w[0];
+  bc->grf_flags = w[1];
+  bc->grf_mode = w[2];
+  bc->tick_count = w[3];
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_bc_get_opts(void* self, void* popts) {
+  if (!popts) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)self;
+  u32* w = (u32*)popts;
+  if (w[0] < 16) return E_INVALIDARG_;
+  w[1] = bc->grf_flags;
+  w[2] = bc->grf_mode;
+  w[3] = bc->tick_count;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_bc_notimpl(void*) { return (int)0x80004001u; }
+static void* g_ole_bc_vtbl[13] = {
+    (void*)&ole_bc_qi, (void*)&ole_bc_addref, (void*)&ole_bc_release,
+    (void*)&ole_bc_stub_ok, (void*)&ole_bc_stub_ok, (void*)&ole_bc_stub_ok,
+    (void*)&ole_bc_set_opts, (void*)&ole_bc_get_opts, (void*)&ole_bc_notimpl,
+    (void*)&ole_bc_stub_ok, (void*)&ole_bc_notimpl, (void*)&ole_bc_notimpl,
+    (void*)&ole_bc_stub_ok,
+};
+int TRT_GUEST_ABI ole_CreateBindCtx(u32 reserved, void** ppbc) {
+  if (reserved != 0 || !ppbc) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)calloc(1, sizeof(ole_bind_ctx));
+  if (!bc) return E_OUTOFMEMORY_;
+  bc->vtbl = g_ole_bc_vtbl;
+  bc->refs = 1;
+  bc->cb_struct = 16;
+  *ppbc = bc;
+  return S_OK_;
+}
+
+// ---- ILockBytes backed by HGlobal ----
+int TRT_GUEST_ABI ole_CreateILockBytesOnHGlobal(void* hGlobal, int fDeleteOnRelease,
+                                                void** pplkbyt) {
+  // Shares the same HGlobal memory stream representation for basic storage APIs.
+  return ole_CreateStreamOnHGlobal(hGlobal, fDeleteOnRelease, pplkbyt);
+}
+int TRT_GUEST_ABI ole_GetHGlobalFromILockBytes(void* plkbyt, void** phglobal) {
+  return ole_GetHGlobalFromStream(plkbyt, phglobal);
+}
+
+// ---- oleaut32.dll additions ----
+i32 TRT_GUEST_ABI ole_VariantChangeTypeEx(void* dst, const void* src, u32 /*lcid*/,
+                                          u16 flags, u16 vt) {
+  return ole_VariantChangeType(dst, src, flags, vt);
+}
+
+u32 TRT_GUEST_ABI ole_SafeArrayGetElemsize(void* psa) {
+  if (!psa) return 0;
+  return ((safearray*)psa)->element_bytes;
+}
+
+i32 TRT_GUEST_ABI ole_SafeArrayAllocDescriptor(u32 cDims, void** ppsaOut) {
+  if (!ppsaOut || cDims == 0 || cDims > 64) return E_INVALIDARG_;
+  auto* sa = (safearray*)calloc(1, sizeof(safearray));
+  if (!sa) return E_OUTOFMEMORY_;
+  sa->dims = cDims;
+  sa->vt = kVtVariant;
+  sa->element_bytes = 24;
+  *ppsaOut = sa;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_SafeArrayAllocDescriptorEx(u16 vt, u32 cDims, void** ppsaOut) {
+  i32 hr = ole_SafeArrayAllocDescriptor(cDims, ppsaOut);
+  if (hr != S_OK_) return hr;
+  auto* sa = (safearray*)(*ppsaOut);
+  sa->vt = vt;
+  sa->element_bytes = ole_safearray_elem_size(vt);
+  sa->features |= 0x0080;  // FADF_HAVEVARTYPE
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_SafeArrayAllocData(void* psa) {
+  if (!psa) return E_INVALIDARG_;
+  auto* sa = (safearray*)psa;
+  if (sa->data) { free(sa->data); sa->data = nullptr; }
+  if (sa->elements > 0 && sa->element_bytes > 0) {
+    sa->data = calloc(sa->elements, sa->element_bytes);
+    if (!sa->data) return E_OUTOFMEMORY_;
+  }
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_SafeArrayDestroyDescriptor(void* psa) {
+  if (!psa) return S_OK_;
+  free(psa);
+  return S_OK_;
+}
+
+u16* TRT_GUEST_ABI ole_SafeArrayCreateEx(u32 vt, u32 cDims, const void* rgsabound,
+                                         void* /*pvExtra*/) {
+  return ole_SafeArrayCreate(vt, cDims, rgsabound);
+}
+
+u16* TRT_GUEST_ABI ole_SafeArrayCreateVectorEx(u32 vt, u32 lLbound, u32 cElements,
+                                               void* /*pvExtra*/) {
+  return ole_SafeArrayCreateVector(vt, lLbound, cElements);
+}
+
+i32 TRT_GUEST_ABI ole_BstrFromVector(void* psa, u16** pbstr) {
+  if (!psa || !pbstr) return E_INVALIDARG_;
+  auto* sa = (safearray*)psa;
+  if (sa->dims != 1 || sa->element_bytes != 1) return E_INVALIDARG_;
+  *pbstr = ole_SysAllocStringByteLen((const char*)sa->data, sa->elements);
+  return *pbstr ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+i32 TRT_GUEST_ABI ole_VectorFromBstr(u16* bstr, void** ppsa) {
+  if (!ppsa) return E_INVALIDARG_;
+  u32 bytes = ole_SysStringByteLen(bstr);
+  u16* sa_ptr = ole_SafeArrayCreateVector(kVtUi1, 0, bytes);
+  if (!sa_ptr) return E_OUTOFMEMORY_;
+  auto* sa = (safearray*)sa_ptr;
+  if (bytes > 0 && bstr && sa->data) memcpy(sa->data, bstr, bytes);
+  *ppsa = sa;
+  return S_OK_;
+}
+
+// Helper: extract numeric value as double from VARIANT
+static int ole_var_to_double(const void* v, double* out) {
+  if (!v || !out) return 0;
+  const u16 vt = *(const u16*)v;
+  const u8* d = (const u8*)v + 8;
+  switch (vt) {
+    case kVtEmpty: *out = 0.0; return 1;
+    case kVtI1: *out = (double)(*(const signed char*)d); return 1;
+    case kVtUi1: *out = (double)(*(const u8*)d); return 1;
+    case kVtI2: *out = (double)(*(const i16*)d); return 1;
+    case kVtUi2: *out = (double)(*(const u16*)d); return 1;
+    case kVtI4: case kVtInt: *out = (double)(*(const i32*)d); return 1;
+    case kVtUi4: case kVtUint: *out = (double)(*(const u32*)d); return 1;
+    case kVtI8: *out = (double)(*(const i64*)d); return 1;
+    case kVtUi8: *out = (double)(*(const u64*)d); return 1;
+    case kVtR4: *out = (double)(*(const float*)d); return 1;
+    case kVtR8: case 7 /* VT_DATE */: *out = *(const double*)d; return 1;
+    case kVtBool: *out = (*(const i16*)d) ? -1.0 : 0.0; return 1;
+    default: return 0;
+  }
+}
+
+static void ole_var_set_r8(void* dst, double val) {
+  ole_VariantClear(dst);
+  *(u16*)dst = kVtR8;
+  *(double*)((u8*)dst + 8) = val;
+}
+static void ole_var_set_i4(void* dst, i32 val) {
+  ole_VariantClear(dst);
+  *(u16*)dst = kVtI4;
+  *(i32*)((u8*)dst + 8) = val;
+}
+
+i32 TRT_GUEST_ABI ole_VarI4FromStr(const u16* strIn, u32 /*lcid*/, u32 /*flags*/, i32* plOut) {
+  if (!strIn || !plOut) return E_INVALIDARG_;
+  char buf[128];
+  size_t i = 0;
+  while (strIn[i] && i + 1 < sizeof(buf)) {
+    if (strIn[i] >= 0x80) return kOleDispETypeMismatch;
+    buf[i] = (char)strIn[i];
+    ++i;
+  }
+  buf[i] = 0;
+  char* end = nullptr;
+  long long v = strtoll(buf, &end, 0);
+  if (end == buf) return kOleDispETypeMismatch;
+  while (*end == ' ' || *end == '	') ++end;
+  if (*end != 0) return kOleDispETypeMismatch;
+  if (v < INT32_MIN || v > INT32_MAX) return (i32)0x8002000Au;  // DISP_E_OVERFLOW
+  *plOut = (i32)v;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarR8FromStr(const u16* strIn, u32 /*lcid*/, u32 /*flags*/, double* pdblOut) {
+  if (!strIn || !pdblOut) return E_INVALIDARG_;
+  char buf[128];
+  size_t i = 0;
+  while (strIn[i] && i + 1 < sizeof(buf)) {
+    if (strIn[i] >= 0x80) return kOleDispETypeMismatch;
+    buf[i] = (char)strIn[i];
+    ++i;
+  }
+  buf[i] = 0;
+  char* end = nullptr;
+  double v = strtod(buf, &end);
+  if (end == buf) return kOleDispETypeMismatch;
+  while (*end == ' ' || *end == '	') ++end;
+  if (*end != 0) return kOleDispETypeMismatch;
+  *pdblOut = v;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarBoolFromStr(const u16* strIn, u32 lcid, u32 flags, i16* pboolOut) {
+  if (!strIn || !pboolOut) return E_INVALIDARG_;
+  char buf[64];
+  size_t i = 0;
+  while (*strIn == ' ' || *strIn == '	') ++strIn;
+  while (strIn[i] && i + 1 < sizeof(buf)) {
+    buf[i] = (strIn[i] < 0x80) ? (char)tolower((unsigned char)strIn[i]) : '?';
+    ++i;
+  }
+  while (i > 0 && (buf[i - 1] == ' ' || buf[i - 1] == '	')) --i;
+  buf[i] = 0;
+  if (strcmp(buf, "true") == 0 || strcmp(buf, "#true#") == 0) {
+    *pboolOut = -1;
+    return S_OK_;
+  }
+  if (strcmp(buf, "false") == 0 || strcmp(buf, "#false#") == 0) {
+    *pboolOut = 0;
+    return S_OK_;
+  }
+  double dv = 0.0;
+  if (ole_VarR8FromStr(strIn, lcid, flags, &dv) == S_OK_) {
+    *pboolOut = (dv != 0.0) ? -1 : 0;
+    return S_OK_;
+  }
+  return kOleDispETypeMismatch;
+}
+
+i32 TRT_GUEST_ABI ole_VarBstrFromI4(i32 lIn, u32 /*lcid*/, u32 /*flags*/, u16** pbstrOut) {
+  if (!pbstrOut) return E_INVALIDARG_;
+  char buf[32];
+  int n = snprintf(buf, sizeof(buf), "%d", lIn);
+  u16 wbuf[32];
+  for (int i = 0; i <= n; ++i) wbuf[i] = (u16)(u8)buf[i];
+  *pbstrOut = ole_SysAllocString(wbuf);
+  return *pbstrOut ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+i32 TRT_GUEST_ABI ole_VarBstrFromR8(double dblIn, u32 /*lcid*/, u32 /*flags*/, u16** pbstrOut) {
+  if (!pbstrOut) return E_INVALIDARG_;
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "%.15g", dblIn);
+  u16 wbuf[64];
+  for (int i = 0; i <= n; ++i) wbuf[i] = (u16)(u8)buf[i];
+  *pbstrOut = ole_SysAllocString(wbuf);
+  return *pbstrOut ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+i32 TRT_GUEST_ABI ole_VarBstrFromBool(i16 boolIn, u32 /*lcid*/, u32 /*flags*/, u16** pbstrOut) {
+  if (!pbstrOut) return E_INVALIDARG_;
+  const u16* s = boolIn ? (const u16*)u"True" : (const u16*)u"False";
+  *pbstrOut = ole_SysAllocString(s);
+  return *pbstrOut ? S_OK_ : E_OUTOFMEMORY_;
+}
+
+i32 TRT_GUEST_ABI ole_VarI4FromR8(double dblIn, i32* plOut) {
+  if (!plOut) return E_INVALIDARG_;
+  double r = rint(dblIn);
+  if (r < (double)INT32_MIN || r > (double)INT32_MAX) return (i32)0x8002000Au;
+  *plOut = (i32)r;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarR8FromI4(i32 lIn, double* pdblOut) {
+  if (!pdblOut) return E_INVALIDARG_;
+  *pdblOut = (double)lIn;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarCmp(const void* pleft, const void* pright, u32 /*lcid*/, u32 flags) {
+  if (!pleft || !pright) return E_INVALIDARG_;
+  const u16 vtL = *(const u16*)pleft;
+  const u16 vtR = *(const u16*)pright;
+  if (vtL == 1 /* VT_NULL */ || vtR == 1) return 3;  // VARCMP_NULL
+  if (vtL == kVtBstr && vtR == kVtBstr) {
+    const u16* a = *(const u16* const*)((const u8*)pleft + 8);
+    const u16* b = *(const u16* const*)((const u8*)pright + 8);
+    u32 la = ole_SysStringLen((u16*)a);
+    u32 lb = ole_SysStringLen((u16*)b);
+    u32 n = la < lb ? la : lb;
+    int nocase = (flags & 1) != 0;  // NORM_IGNORECASE
+    for (u32 i = 0; i < n; ++i) {
+      u16 ca = a[i], cb = b[i];
+      if (nocase) {
+        if (ca >= 'A' && ca <= 'Z') ca = (u16)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (u16)(cb + 32);
+      }
+      if (ca < cb) return 0;  // VARCMP_LT
+      if (ca > cb) return 2;  // VARCMP_GT
+    }
+    if (la < lb) return 0;
+    if (la > lb) return 2;
+    return 1;  // VARCMP_EQ
+  }
+  double dl = 0, dr = 0;
+  if (ole_var_to_double(pleft, &dl) && ole_var_to_double(pright, &dr)) {
+    if (dl < dr) return 0;
+    if (dl > dr) return 2;
+    return 1;
+  }
+  return kOleDispETypeMismatch;
+}
+
+i32 TRT_GUEST_ABI ole_VarCat(const void* pleft, const void* pright, void* pres) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  u8 tmpL[24] = {0}, tmpR[24] = {0};
+  if (ole_VariantChangeType(tmpL, pleft, 0, kVtBstr) != S_OK_ ||
+      ole_VariantChangeType(tmpR, pright, 0, kVtBstr) != S_OK_) {
+    ole_VariantClear(tmpL);
+    ole_VariantClear(tmpR);
+    return kOleDispETypeMismatch;
+  }
+  u16* a = *(u16**)(tmpL + 8);
+  u16* b = *(u16**)(tmpR + 8);
+  u32 la = ole_SysStringLen(a);
+  u32 lb = ole_SysStringLen(b);
+  u16* out = ole_SysAllocStringLen(nullptr, la + lb);
+  if (!out) { ole_VariantClear(tmpL); ole_VariantClear(tmpR); return E_OUTOFMEMORY_; }
+  if (la > 0 && a) memcpy(out, a, la * sizeof(u16));
+  if (lb > 0 && b) memcpy(out + la, b, lb * sizeof(u16));
+  out[la + lb] = 0;
+  ole_VariantClear(tmpL);
+  ole_VariantClear(tmpR);
+  ole_VariantClear(pres);
+  *(u16*)pres = kVtBstr;
+  *(u16**)((u8*)pres + 8) = out;
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarAdd(const void* pleft, const void* pright, void* pres) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  if (*(const u16*)pleft == kVtBstr && *(const u16*)pright == kVtBstr)
+    return ole_VarCat(pleft, pright, pres);
+  double a = 0, b = 0;
+  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
+    return kOleDispETypeMismatch;
+  if (*(const u16*)pleft == kVtI4 && *(const u16*)pright == kVtI4) {
+    i64 sum = (i64)(*(const i32*)((const u8*)pleft + 8)) +
+              (i64)(*(const i32*)((const u8*)pright + 8));
+    if (sum >= INT32_MIN && sum <= INT32_MAX) { ole_var_set_i4(pres, (i32)sum); return S_OK_; }
+  }
+  ole_var_set_r8(pres, a + b);
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarSub(const void* pleft, const void* pright, void* pres) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  double a = 0, b = 0;
+  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
+    return kOleDispETypeMismatch;
+  if (*(const u16*)pleft == kVtI4 && *(const u16*)pright == kVtI4) {
+    i64 diff = (i64)(*(const i32*)((const u8*)pleft + 8)) -
+               (i64)(*(const i32*)((const u8*)pright + 8));
+    if (diff >= INT32_MIN && diff <= INT32_MAX) { ole_var_set_i4(pres, (i32)diff); return S_OK_; }
+  }
+  ole_var_set_r8(pres, a - b);
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarMul(const void* pleft, const void* pright, void* pres) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  double a = 0, b = 0;
+  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
+    return kOleDispETypeMismatch;
+  ole_var_set_r8(pres, a * b);
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarDiv(const void* pleft, const void* pright, void* pres) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  double a = 0, b = 0;
+  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
+    return kOleDispETypeMismatch;
+  if (b == 0.0) return (i32)0x80020012u;  // DISP_E_DIVBYZERO
+  ole_var_set_r8(pres, a / b);
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarNeg(const void* pvar, void* pres) {
+  if (!pvar || !pres) return E_INVALIDARG_;
+  double a = 0;
+  if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
+  if (*(const u16*)pvar == kVtI4) {
+    i32 v = *(const i32*)((const u8*)pvar + 8);
+    if (v != INT32_MIN) { ole_var_set_i4(pres, -v); return S_OK_; }
+  }
+  ole_var_set_r8(pres, -a);
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarNot(const void* pvar, void* pres) {
+  if (!pvar || !pres) return E_INVALIDARG_;
+  if (*(const u16*)pvar == kVtBool) {
+    i16 b = *(const i16*)((const u8*)pvar + 8);
+    ole_VariantClear(pres);
+    *(u16*)pres = kVtBool;
+    *(i16*)((u8*)pres + 8) = (i16)(~b);
+    return S_OK_;
+  }
+  double a = 0;
+  if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
+  ole_var_set_i4(pres, ~((i32)a));
+  return S_OK_;
+}
+
+i32 TRT_GUEST_ABI ole_VarAbs(const void* pvar, void* pres) {
+  if (!pvar || !pres) return E_INVALIDARG_;
+  double a = 0;
+  if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
+  if (*(const u16*)pvar == kVtI4) {
+    i32 v = *(const i32*)((const u8*)pvar + 8);
+    if (v != INT32_MIN) { ole_var_set_i4(pres, v < 0 ? -v : v); return S_OK_; }
+  }
+  ole_var_set_r8(pres, fabs(a));
+  return S_OK_;
+}
+
+u32 TRT_GUEST_ABI ole_LHashValOfNameSysA(u32 /*syskind*/, u32 /*lcid*/, const char* szName) {
+  if (!szName) return 0;
+  u32 hash = 0;
+  for (const unsigned char* p = (const unsigned char*)szName; *p; ++p) {
+    u32 ch = (u32)tolower(*p);
+    hash = (hash * 3) ^ ch;
+  }
+  return hash & 0x0000FFFFu;
+}
+
+u32 TRT_GUEST_ABI ole_LHashValOfNameSys(u32 /*syskind*/, u32 /*lcid*/, const u16* szName) {
+  if (!szName) return 0;
+  u32 hash = 0;
+  for (const u16* p = szName; *p; ++p) {
+    u32 ch = *p;
+    if (ch >= 'A' && ch <= 'Z') ch += 32;
+    hash = (hash * 3) ^ ch;
+  }
+  return hash & 0x0000FFFFu;
+}
+
+int TRT_GUEST_ABI ole_DosDateTimeToVariantTime(u16 wDosDate, u16 wDosTime, double* pvtime) {
+  if (!pvtime) return 0;
+  ole_systemtime st{};
+  st.year = (u16)(((wDosDate >> 9) & 0x7F) + 1980);
+  st.month = (u16)((wDosDate >> 5) & 0x0F);
+  st.day = (u16)(wDosDate & 0x1F);
+  st.hour = (u16)((wDosTime >> 11) & 0x1F);
+  st.minute = (u16)((wDosTime >> 5) & 0x3F);
+  st.second = (u16)((wDosTime & 0x1F) * 2);
+  return ole_SystemTimeToVariantTime(&st, pvtime);
+}
+
+int TRT_GUEST_ABI ole_VariantTimeToDosDateTime(double vtime, u16* pwDosDate, u16* pwDosTime) {
+  if (!pwDosDate || !pwDosTime) return 0;
+  ole_systemtime st{};
+  if (!ole_VariantTimeToSystemTime(vtime, &st)) return 0;
+  if (st.year < 1980 || st.year > 2107) return 0;
+  *pwDosDate = (u16)(((st.year - 1980) << 9) | ((st.month & 0x0F) << 5) | (st.day & 0x1F));
+  *pwDosTime = (u16)(((st.hour & 0x1F) << 11) | ((st.minute & 0x3F) << 5) | ((st.second / 2) & 0x1F));
+  return 1;
+}
+
+int TRT_GUEST_ABI ole_OleTranslateColor(u32 clr, void* /*hpal*/, u32* lpcolorref) {
+  if (!lpcolorref) return E_INVALIDARG_;
+  if (clr & 0x80000000u) {
+    // Standard Windows system color indices (minimal fallback palette)
+    u32 idx = clr & 0xFFFFu;
+    switch (idx) {
+      case 5: *lpcolorref = 0x00FFFFFFu; break;   // COLOR_WINDOW
+      case 8: *lpcolorref = 0x00000000u; break;   // COLOR_WINDOWTEXT
+      case 15: *lpcolorref = 0x00F0F0F0u; break;  // COLOR_BTNFACE
+      default: *lpcolorref = 0x00000000u; break;
+    }
+  } else {
+    *lpcolorref = clr & 0x00FFFFFFu;
+  }
+  return S_OK_;
+}
+
+// ---- Real COM ICreateErrorInfo + IErrorInfo object ----
+struct ole_error_info_obj {
+  void** vtbl_create;
+  void** vtbl_info;
+  u32 refs;
+  u8 guid[16];
+  u16* source;
+  u16* desc;
+  u16* help_file;
+  u32 help_ctx;
+};
+static const u8 kIidICreateErrorInfo[16] = {
+    0x07,0xCF,0x09,0x22, 0x0A,0xBA, 0xCD,0x11, 0x9B,0x57, 0x00,0xAA,0x00,0x57,0xD4,0x90};
+static const u8 kIidIErrorInfo[16] = {
+    0xB0,0xB1,0xF2,0x1C, 0x0A,0xBA, 0xCD,0x11, 0x9B,0x57, 0x00,0xAA,0x00,0x57,0xD4,0x90};
+
+static ole_error_info_obj* ole_err_from_info(void* p) {
+  return (ole_error_info_obj*)((u8*)p - sizeof(void**));
+}
+static int TRT_GUEST_ABI ole_err_qi_common(ole_error_info_obj* o, const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return E_INVALIDARG_;
+  if (memcmp(riid, kIidIUnknownStm, 16) == 0 || memcmp(riid, kIidICreateErrorInfo, 16) == 0) {
+    ++o->refs;
+    *ppv = &o->vtbl_create;
+    return S_OK_;
+  }
+  if (memcmp(riid, kIidIErrorInfo, 16) == 0) {
+    ++o->refs;
+    *ppv = &o->vtbl_info;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+static u32 ole_err_release_common(ole_error_info_obj* o) {
+  u32 r = --o->refs;
+  if (r == 0) {
+    ole_SysFreeString(o->source);
+    ole_SysFreeString(o->desc);
+    ole_SysFreeString(o->help_file);
+    free(o);
+  }
+  return r;
+}
+static int TRT_GUEST_ABI ole_cerr_qi(void* s, const void* r, void** p) { return ole_err_qi_common((ole_error_info_obj*)s, r, p); }
+static u32 TRT_GUEST_ABI ole_cerr_ar(void* s) { return ++((ole_error_info_obj*)s)->refs; }
+static u32 TRT_GUEST_ABI ole_cerr_rl(void* s) { return ole_err_release_common((ole_error_info_obj*)s); }
+static int TRT_GUEST_ABI ole_cerr_set_guid(void* s, const void* g) {
+  if (!g) return E_INVALIDARG_;
+  memcpy(((ole_error_info_obj*)s)->guid, g, 16);
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_cerr_set_source(void* s, const u16* v) {
+  auto* o = (ole_error_info_obj*)s;
+  ole_SysFreeString(o->source);
+  o->source = v ? ole_SysAllocString(v) : nullptr;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_cerr_set_desc(void* s, const u16* v) {
+  auto* o = (ole_error_info_obj*)s;
+  ole_SysFreeString(o->desc);
+  o->desc = v ? ole_SysAllocString(v) : nullptr;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_cerr_set_help(void* s, const u16* v) {
+  auto* o = (ole_error_info_obj*)s;
+  ole_SysFreeString(o->help_file);
+  o->help_file = v ? ole_SysAllocString(v) : nullptr;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_cerr_set_ctx(void* s, u32 ctx) {
+  ((ole_error_info_obj*)s)->help_ctx = ctx;
+  return S_OK_;
+}
+
+static int TRT_GUEST_ABI ole_ierr_qi(void* s, const void* r, void** p) { return ole_err_qi_common(ole_err_from_info(s), r, p); }
+static u32 TRT_GUEST_ABI ole_ierr_ar(void* s) { return ++ole_err_from_info(s)->refs; }
+static u32 TRT_GUEST_ABI ole_ierr_rl(void* s) { return ole_err_release_common(ole_err_from_info(s)); }
+static int TRT_GUEST_ABI ole_ierr_get_guid(void* s, void* g) {
+  if (!g) return E_INVALIDARG_;
+  memcpy(g, ole_err_from_info(s)->guid, 16);
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_ierr_get_source(void* s, u16** out) {
+  if (!out) return E_INVALIDARG_;
+  auto* o = ole_err_from_info(s);
+  *out = o->source ? ole_SysAllocString(o->source) : nullptr;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_ierr_get_desc(void* s, u16** out) {
+  if (!out) return E_INVALIDARG_;
+  auto* o = ole_err_from_info(s);
+  *out = o->desc ? ole_SysAllocString(o->desc) : nullptr;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_ierr_get_help(void* s, u16** out) {
+  if (!out) return E_INVALIDARG_;
+  auto* o = ole_err_from_info(s);
+  *out = o->help_file ? ole_SysAllocString(o->help_file) : nullptr;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_ierr_get_ctx(void* s, u32* out) {
+  if (!out) return E_INVALIDARG_;
+  *out = ole_err_from_info(s)->help_ctx;
+  return S_OK_;
+}
+
+static void* g_ole_cerr_vtbl[8] = {
+    (void*)&ole_cerr_qi, (void*)&ole_cerr_ar, (void*)&ole_cerr_rl,
+    (void*)&ole_cerr_set_guid, (void*)&ole_cerr_set_source, (void*)&ole_cerr_set_desc,
+    (void*)&ole_cerr_set_help, (void*)&ole_cerr_set_ctx,
+};
+static void* g_ole_ierr_vtbl[8] = {
+    (void*)&ole_ierr_qi, (void*)&ole_ierr_ar, (void*)&ole_ierr_rl,
+    (void*)&ole_ierr_get_guid, (void*)&ole_ierr_get_source, (void*)&ole_ierr_get_desc,
+    (void*)&ole_ierr_get_help, (void*)&ole_ierr_get_ctx,
+};
+
+int TRT_GUEST_ABI ole_CreateErrorInfo(void** pperrinfo) {
+  if (!pperrinfo) return E_INVALIDARG_;
+  auto* o = (ole_error_info_obj*)calloc(1, sizeof(ole_error_info_obj));
+  if (!o) return E_OUTOFMEMORY_;
+  o->vtbl_create = g_ole_cerr_vtbl;
+  o->vtbl_info = g_ole_ierr_vtbl;
+  o->refs = 1;
+  *pperrinfo = &o->vtbl_create;
+  return S_OK_;
+}
+
 int trt_bridge_register_ole(void) {
   // Ensure WASAPI CLSID_MMDeviceEnumerator is registered into g_classes.
   trt_bridge_register_wasapi();
@@ -2352,6 +3320,28 @@ int trt_bridge_register_ole(void) {
       {"CreateStreamOnHGlobal", (void*)&ole_CreateStreamOnHGlobal},
       {"GetHGlobalFromStream", (void*)&ole_GetHGlobalFromStream},
       {"CoWaitForMultipleHandles", (void*)&ole_CoWaitForMultipleHandles},
+      // Lane 9 ole32 additions
+      {"IsEqualGUID", (void*)&ole_IsEqualGUID},
+      {"StringFromIID", (void*)&ole_StringFromIID},
+      {"CoRegisterClassObject", (void*)&ole_CoRegisterClassObject},
+      {"CoRevokeClassObject", (void*)&ole_CoRevokeClassObject},
+      {"CoLockObjectExternal", (void*)&ole_CoLockObjectExternal},
+      {"CoDisconnectObject", (void*)&ole_CoDisconnectObject},
+      {"CoAllowSetForegroundWindow", (void*)&ole_CoAllowSetForegroundWindow},
+      {"CoEnableCallCancellation", (void*)&ole_CoEnableCallCancellation},
+      {"CoDisableCallCancellation", (void*)&ole_CoDisableCallCancellation},
+      {"CoGetTreatAsClass", (void*)&ole_CoGetTreatAsClass},
+      {"CoIsOle1Class", (void*)&ole_CoIsOle1Class},
+      {"CoImpersonateClient", (void*)&ole_CoImpersonateClient},
+      {"CoRevertToSelf", (void*)&ole_CoRevertToSelf},
+      {"CoRegisterMessageFilter", (void*)&ole_CoRegisterMessageFilter},
+      {"FreePropVariantArray", (void*)&ole_FreePropVariantArray},
+      {"StgIsStorageFile", (void*)&ole_StgIsStorageFile},
+      {"OleIsCurrentClipboard", (void*)&ole_OleIsCurrentClipboard},
+      {"OleLockRunning", (void*)&ole_OleLockRunning},
+      {"CreateBindCtx", (void*)&ole_CreateBindCtx},
+      {"CreateILockBytesOnHGlobal", (void*)&ole_CreateILockBytesOnHGlobal},
+      {"GetHGlobalFromILockBytes", (void*)&ole_GetHGlobalFromILockBytes},
   };
   static const trt_named_fn k_oleaut[] = {
       {"SysAllocString", (void*)&ole_SysAllocString},
@@ -2433,7 +3423,74 @@ int trt_bridge_register_ole(void) {
       {"VariantTimeToSystemTime", (void*)&ole_VariantTimeToSystemTime},
       {"#185", (void*)&ole_VariantTimeToSystemTime},
       {"OleCreateFontIndirect", (void*)&ole_OleCreateFontIndirect},
-        {"#420", (void*)&ole_OleCreateFontIndirect},
+      {"#420", (void*)&ole_OleCreateFontIndirect},
+      // Lane 9 oleaut32 additions (with Wine oleaut32.spec ordinals)
+      {"VariantChangeTypeEx", (void*)&ole_VariantChangeTypeEx},
+      {"#147", (void*)&ole_VariantChangeTypeEx},
+      {"SafeArrayGetElemsize", (void*)&ole_SafeArrayGetElemsize},
+      {"#18", (void*)&ole_SafeArrayGetElemsize},
+      {"SafeArrayAllocDescriptor", (void*)&ole_SafeArrayAllocDescriptor},
+      {"#36", (void*)&ole_SafeArrayAllocDescriptor},
+      {"SafeArrayAllocData", (void*)&ole_SafeArrayAllocData},
+      {"#37", (void*)&ole_SafeArrayAllocData},
+      {"SafeArrayDestroyDescriptor", (void*)&ole_SafeArrayDestroyDescriptor},
+      {"#38", (void*)&ole_SafeArrayDestroyDescriptor},
+      {"SafeArrayAllocDescriptorEx", (void*)&ole_SafeArrayAllocDescriptorEx},
+      {"#41", (void*)&ole_SafeArrayAllocDescriptorEx},
+      {"SafeArrayCreateEx", (void*)&ole_SafeArrayCreateEx},
+      {"#42", (void*)&ole_SafeArrayCreateEx},
+      {"SafeArrayCreateVectorEx", (void*)&ole_SafeArrayCreateVectorEx},
+      {"#43", (void*)&ole_SafeArrayCreateVectorEx},
+      {"BstrFromVector", (void*)&ole_BstrFromVector},
+      {"#413", (void*)&ole_BstrFromVector},
+      {"VectorFromBstr", (void*)&ole_VectorFromBstr},
+      {"#414", (void*)&ole_VectorFromBstr},
+      {"VarCmp", (void*)&ole_VarCmp},
+      {"#176", (void*)&ole_VarCmp},
+      {"VarAdd", (void*)&ole_VarAdd},
+      {"#141", (void*)&ole_VarAdd},
+      {"VarSub", (void*)&ole_VarSub},
+      {"#175", (void*)&ole_VarSub},
+      {"VarMul", (void*)&ole_VarMul},
+      {"#156", (void*)&ole_VarMul},
+      {"VarDiv", (void*)&ole_VarDiv},
+      {"#143", (void*)&ole_VarDiv},
+      {"VarNeg", (void*)&ole_VarNeg},
+      {"#173", (void*)&ole_VarNeg},
+      {"VarNot", (void*)&ole_VarNot},
+      {"#174", (void*)&ole_VarNot},
+      {"VarAbs", (void*)&ole_VarAbs},
+      {"#170", (void*)&ole_VarAbs},
+      {"VarCat", (void*)&ole_VarCat},
+      {"#318", (void*)&ole_VarCat},
+      {"VarI4FromStr", (void*)&ole_VarI4FromStr},
+      {"#62", (void*)&ole_VarI4FromStr},
+      {"VarR8FromStr", (void*)&ole_VarR8FromStr},
+      {"#82", (void*)&ole_VarR8FromStr},
+      {"VarBoolFromStr", (void*)&ole_VarBoolFromStr},
+      {"#122", (void*)&ole_VarBoolFromStr},
+      {"VarBstrFromI4", (void*)&ole_VarBstrFromI4},
+      {"#100", (void*)&ole_VarBstrFromI4},
+      {"VarBstrFromR8", (void*)&ole_VarBstrFromR8},
+      {"#103", (void*)&ole_VarBstrFromR8},
+      {"VarBstrFromBool", (void*)&ole_VarBstrFromBool},
+      {"#107", (void*)&ole_VarBstrFromBool},
+      {"VarI4FromR8", (void*)&ole_VarI4FromR8},
+      {"#60", (void*)&ole_VarI4FromR8},
+      {"VarR8FromI4", (void*)&ole_VarR8FromI4},
+      {"#78", (void*)&ole_VarR8FromI4},
+      {"LHashValOfNameSysA", (void*)&ole_LHashValOfNameSysA},
+      {"#165", (void*)&ole_LHashValOfNameSysA},
+      {"LHashValOfNameSys", (void*)&ole_LHashValOfNameSys},
+      {"#166", (void*)&ole_LHashValOfNameSys},
+      {"DosDateTimeToVariantTime", (void*)&ole_DosDateTimeToVariantTime},
+      {"#14", (void*)&ole_DosDateTimeToVariantTime},
+      {"VariantTimeToDosDateTime", (void*)&ole_VariantTimeToDosDateTime},
+      {"#13", (void*)&ole_VariantTimeToDosDateTime},
+      {"OleTranslateColor", (void*)&ole_OleTranslateColor},
+      {"#421", (void*)&ole_OleTranslateColor},
+      {"CreateErrorInfo", (void*)&ole_CreateErrorInfo},
+      {"#202", (void*)&ole_CreateErrorInfo},
   };
   trt_module_register("ole32.dll", TRT_ROUTE_BUILTIN, k_ole32,
                       (int)(sizeof(k_ole32) / sizeof(k_ole32[0])));

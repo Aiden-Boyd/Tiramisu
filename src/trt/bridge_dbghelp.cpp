@@ -15,6 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -70,6 +76,7 @@ void dump_guest_path(char* out, u32 cap) {
 }  // namespace
 
 extern "C" {
+void TRT_STDCALL trt_SetLastError(u32 err);
 // defined in vfs.cpp (C linkage)
 int trt_vfs_resolve_utf16(const u16* guest_path, char* out, size_t out_cap);
 }
@@ -215,16 +222,169 @@ void* TRT_GUEST_ABI dbg_SymRegisterFunctionEntryCallback64(void* proc,
   return nullptr;
 }
 
+static u16 dbg_rd16(const u8* p) { u16 v; memcpy(&v, p, 2); return v; }
+static u32 dbg_rd32(const u8* p) { u32 v; memcpy(&v, p, 4); return v; }
+
+void* TRT_GUEST_ABI dbg_ImageNtHeader(void* base) {
+  if (!base) return nullptr;
+  const u8* b = (const u8*)base;
+  if (dbg_rd16(b) != 0x5A4D) return nullptr;  // 'MZ'
+  const u32 lfanew = dbg_rd32(b + 0x3C);
+  if (lfanew == 0 || lfanew > 0x1000000u) return nullptr;
+  const u8* nt = b + lfanew;
+  if (dbg_rd32(nt) != 0x00004550u) return nullptr;  // 'PE\0\0'
+  return (void*)nt;
+}
+
+void* TRT_GUEST_ABI dbg_ImageRvaToSection(const void* nt_headers, void* /*base*/,
+                                          u32 rva) {
+  if (!nt_headers) return nullptr;
+  const u8* nt = (const u8*)nt_headers;
+  const u16 num_sec = dbg_rd16(nt + 6);
+  const u16 opt_sz = dbg_rd16(nt + 20);
+  const u8* sec = nt + 24 + opt_sz;
+  for (u16 i = 0; i < num_sec; ++i, sec += 40) {
+    const u32 va = dbg_rd32(sec + 12);
+    const u32 vsz = dbg_rd32(sec + 8);
+    const u32 rsz = dbg_rd32(sec + 16);
+    const u32 span = vsz ? vsz : rsz;
+    if (rva >= va && rva < va + span) return (void*)sec;
+  }
+  return nullptr;
+}
+
+void* TRT_GUEST_ABI dbg_ImageRvaToVa(const void* nt_headers, void* base,
+                                     u32 rva, void** last_rva_section) {
+  if (!nt_headers || !base) return nullptr;
+  const u8* sec = nullptr;
+  if (last_rva_section && *last_rva_section) {
+    const u8* cand = (const u8*)(*last_rva_section);
+    const u32 va = dbg_rd32(cand + 12);
+    const u32 vsz = dbg_rd32(cand + 8);
+    const u32 rsz = dbg_rd32(cand + 16);
+    const u32 span = vsz ? vsz : rsz;
+    if (rva >= va && rva < va + span) sec = cand;
+  }
+  if (!sec) sec = (const u8*)dbg_ImageRvaToSection(nt_headers, base, rva);
+  if (!sec) return nullptr;
+  if (last_rva_section) *last_rva_section = (void*)sec;
+  const u32 va = dbg_rd32(sec + 12);
+  const u32 raw_ptr = dbg_rd32(sec + 20);
+  return (u8*)base + raw_ptr + (rva - va);
+}
+
 void* TRT_GUEST_ABI dbg_ImageDirectoryEntryToDataEx(void* base, int image,
                                                     u16 dir, u32* size,
-                                                    void* hdr) {
-  char line[160];
-  snprintf(line, sizeof(line),
-           "dbghelp: ImageDirectoryEntryToDataEx -> NULL (named: not "
-           "implemented on console)");
-  log_line(line);
-  (void)base; (void)image; (void)dir; (void)size; (void)hdr;
-  return nullptr;
+                                                    void** found_header) {
+  if (size) *size = 0;
+  if (found_header) *found_header = nullptr;
+  void* nt_v = dbg_ImageNtHeader(base);
+  if (!nt_v) return nullptr;
+  const u8* nt = (const u8*)nt_v;
+  const u8* opt = nt + 24;
+  const u16 magic = dbg_rd16(opt);
+  u32 num_dirs = 0;
+  const u8* dirs = nullptr;
+  if (magic == 0x10B) {  // PE32
+    num_dirs = dbg_rd32(opt + 92);
+    dirs = opt + 96;
+  } else if (magic == 0x20B) {  // PE32+
+    num_dirs = dbg_rd32(opt + 108);
+    dirs = opt + 112;
+  } else {
+    return nullptr;
+  }
+  if (dir >= num_dirs) return nullptr;
+  const u32 rva = dbg_rd32(dirs + (u32)dir * 8);
+  const u32 dsz = dbg_rd32(dirs + (u32)dir * 8 + 4);
+  if (rva == 0) return nullptr;
+  if (size) *size = dsz;
+  if (image) {
+    if (found_header) *found_header = dbg_ImageRvaToSection(nt_v, base, rva);
+    return (u8*)base + rva;
+  }
+  return dbg_ImageRvaToVa(nt_v, base, rva, found_header);
+}
+
+void* TRT_GUEST_ABI dbg_ImageDirectoryEntryToData(void* base, int image,
+                                                  u16 dir, u32* size) {
+  return dbg_ImageDirectoryEntryToDataEx(base, image, dir, size, nullptr);
+}
+
+u32 TRT_GUEST_ABI dbg_GetTimestampForLoadedLibrary(void* base) {
+  const u8* nt = (const u8*)dbg_ImageNtHeader(base);
+  if (!nt) return 0;
+  return dbg_rd32(nt + 8);  // IMAGE_FILE_HEADER.TimeDateStamp
+}
+
+struct dbg_api_version {
+  u16 major;
+  u16 minor;
+  u16 revision;
+  u16 reserved;
+};
+static dbg_api_version g_api_ver = {4, 0, 5, 0};
+
+void* TRT_GUEST_ABI dbg_ImagehlpApiVersion(void) {
+  return &g_api_ver;
+}
+
+void* TRT_GUEST_ABI dbg_ImagehlpApiVersionEx(void* app_ver) {
+  (void)app_ver;
+  return &g_api_ver;
+}
+
+// Clean-room MSVC C++ decorated name undecorator (?name@scope@@... -> scope::name)
+u32 TRT_GUEST_ABI dbg_UnDecorateSymbolName(const char* name, char* out,
+                                           u32 max_len, u32 /*flags*/) {
+  if (!name || !out || max_len == 0) return 0;
+  if (name[0] == '?') {
+    // Collect @-delimited components up to "@@"
+    const char* parts[16];
+    size_t lens[16];
+    int nparts = 0;
+    const char* p = name + 1;
+    while (*p && nparts < 16) {
+      if (*p == '@') break;
+      const char* start = p;
+      while (*p && *p != '@') ++p;
+      parts[nparts] = start;
+      lens[nparts] = (size_t)(p - start);
+      ++nparts;
+      if (*p == '@') ++p;
+    }
+    if (nparts > 0) {
+      u32 pos = 0;
+      for (int i = nparts - 1; i >= 0; --i) {
+        if (i < nparts - 1) {
+          if (pos + 2 < max_len) { out[pos++] = ':'; out[pos++] = ':'; }
+        }
+        for (size_t k = 0; k < lens[i] && pos + 1 < max_len; ++k)
+          out[pos++] = parts[i][k];
+      }
+      out[pos] = 0;
+      return pos;
+    }
+  }
+  u32 n = 0;
+  while (name[n] && n + 1 < max_len) { out[n] = name[n]; ++n; }
+  out[n] = 0;
+  return n;
+}
+
+u32 TRT_GUEST_ABI dbg_UnDecorateSymbolNameW(const u16* name, u16* out,
+                                            u32 max_len, u32 flags) {
+  if (!name || !out || max_len == 0) return 0;
+  char aname[512];
+  size_t i = 0;
+  for (; name[i] && i + 1 < sizeof(aname); ++i)
+    aname[i] = (name[i] < 0x80) ? (char)name[i] : '?';
+  aname[i] = 0;
+  char aout[512];
+  u32 cap = max_len < sizeof(aout) ? max_len : (u32)sizeof(aout);
+  u32 n = dbg_UnDecorateSymbolName(aname, aout, cap, flags);
+  for (u32 k = 0; k <= n && k < max_len; ++k) out[k] = (u16)(u8)aout[k];
+  return n;
 }
 
 // ---- MiniDumpWriteDump: a REAL text crash report ---------------------------
@@ -391,6 +551,169 @@ static int TRT_GUEST_ABI dbg_EnumerateLoadedModules64(void* /*proc*/,
   return 1;
 }
 
+static int TRT_GUEST_ABI dbg_SymGetModuleInfoW64(void* /*proc*/, u64 addr,
+                                                 void* mod_info) {
+  if (!mod_info) return 0;
+  const u32 sz = *(const u32*)mod_info;
+  if (sz < 24) return 0;
+  const int n = trt_images_count();
+  for (int i = 0; i < n; ++i) {
+    trt_image* im = trt_images_nth(i);
+    if (!im || !im->base) continue;
+    const u64 base = (u64)(uintptr_t)im->base;
+    if (addr >= base && addr < base + (u64)im->size_of_image) {
+      memset((u8*)mod_info + 4, 0, sz - 4);
+      *(u64*)((u8*)mod_info + 8) = base;
+      *(u32*)((u8*)mod_info + 16) = (u32)im->size_of_image;
+      // ModuleName (WCHAR[32]) starts at offset 32 in IMAGEHLP_MODULEW64
+      if (sz >= 32 + 64) {
+        const char* n0 = trt_images_nth_name(i);
+        const char* name = (n0 && n0[0]) ? n0 : "guest.exe";
+        u16* dst = (u16*)((u8*)mod_info + 32);
+        size_t k = 0;
+        for (; name[k] && k < 31; ++k) dst[k] = (u16)(u8)name[k];
+        dst[k] = 0;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+using enum_mod_cbw64_t = int (TRT_GUEST_ABI *)(const u16*, u64, u32, void*);
+static int TRT_GUEST_ABI dbg_EnumerateLoadedModulesW64(void* /*proc*/,
+                                                       void* cb_ptr,
+                                                       void* user_ctx) {
+  if (!cb_ptr) return 0;
+  auto cb = (enum_mod_cbw64_t)cb_ptr;
+  const int n = trt_images_count();
+  for (int i = 0; i < n; ++i) {
+    trt_image* im = trt_images_nth(i);
+    if (!im || !im->base) continue;
+    const char* n0 = trt_images_nth_name(i);
+    const char* name = (n0 && n0[0]) ? n0 : "guest.exe";
+    u16 wname[260];
+    size_t k = 0;
+    for (; name[k] && k < 259; ++k) wname[k] = (u16)(u8)name[k];
+    wname[k] = 0;
+    if (!cb(wname, (u64)(uintptr_t)im->base, (u32)im->size_of_image, user_ctx)) break;
+  }
+  return 1;
+}
+
+u64 TRT_GUEST_ABI dbg_SymLoadModule64(void* proc, void* file, const char* /*image*/,
+                                      const char* /*mod*/, u64 base, u32 /*size*/) {
+  (void)proc; (void)file;
+  return base;
+}
+
+int TRT_GUEST_ABI dbg_SymUnloadModule64(void* /*proc*/, u64 /*base*/) {
+  return 1;
+}
+
+int TRT_GUEST_ABI dbg_SymRefreshModuleList(void* proc) {
+  (void)proc;
+  return 1;
+}
+
+int TRT_GUEST_ABI dbg_SymFromName(void* /*proc*/, const char* /*name*/,
+                                  void* /*sym*/) {
+  trt_SetLastError(126);  // ERROR_MOD_NOT_FOUND
+  return 0;
+}
+
+int TRT_GUEST_ABI dbg_SymFromNameW(void* /*proc*/, const u16* /*name*/,
+                                   void* /*sym*/) {
+  trt_SetLastError(126);
+  return 0;
+}
+
+static int dbg_wildcard_match_a(const char* s, const char* p, int cs) {
+  while (*p) {
+    if (*p == '*') {
+      while (*p == '*') ++p;
+      if (!*p) return 1;
+      for (; *s; ++s) {
+        if (dbg_wildcard_match_a(s, p, cs)) return 1;
+      }
+      return 0;
+    }
+    if (!*s) return 0;
+    if (*p == '?') { ++s; ++p; continue; }
+    if (*p == '#') {
+      if (!isdigit((unsigned char)*s)) return 0;
+      ++s; ++p; continue;
+    }
+    int a = (unsigned char)*s;
+    int b = (unsigned char)*p;
+    if (!cs) { a = tolower(a); b = tolower(b); }
+    if (a != b) return 0;
+    ++s; ++p;
+  }
+  return *s == 0 ? 1 : 0;
+}
+
+int TRT_GUEST_ABI dbg_SymMatchStringA(const char* str, const char* expr, int cs) {
+  if (!str || !expr) return 0;
+  return dbg_wildcard_match_a(str, expr, cs);
+}
+
+static int dbg_wildcard_match_w(const u16* s, const u16* p, int cs) {
+  while (*p) {
+    if (*p == '*') {
+      while (*p == '*') ++p;
+      if (!*p) return 1;
+      for (; *s; ++s) {
+        if (dbg_wildcard_match_w(s, p, cs)) return 1;
+      }
+      return 0;
+    }
+    if (!*s) return 0;
+    if (*p == '?') { ++s; ++p; continue; }
+    if (*p == '#') {
+      if (*s < '0' || *s > '9') return 0;
+      ++s; ++p; continue;
+    }
+    u16 a = *s, b = *p;
+    if (!cs) {
+      if (a >= 'A' && a <= 'Z') a = (u16)(a + 32);
+      if (b >= 'A' && b <= 'Z') b = (u16)(b + 32);
+    }
+    if (a != b) return 0;
+    ++s; ++p;
+  }
+  return *s == 0 ? 1 : 0;
+}
+
+int TRT_GUEST_ABI dbg_SymMatchStringW(const u16* str, const u16* expr, int cs) {
+  if (!str || !expr) return 0;
+  return dbg_wildcard_match_w(str, expr, cs);
+}
+
+int TRT_GUEST_ABI dbg_MakeSureDirectoryPathExists(const char* dir_path) {
+  if (!dir_path || !dir_path[0]) return 0;
+  u16 wpath[512];
+  size_t i = 0;
+  for (; dir_path[i] && i + 1 < 512; ++i) wpath[i] = (u16)(u8)dir_path[i];
+  wpath[i] = 0;
+  char host[512];
+  if (trt_vfs_resolve_utf16(wpath, host, sizeof(host)) != 0) return 0;
+  // Create each directory component up to the last slash.
+  for (char* p = host + 1; *p; ++p) {
+    if (*p == '/' || *p == '\\') {
+      char saved = *p;
+      *p = 0;
+#ifdef _WIN32
+      _mkdir(host);
+#else
+      mkdir(host, 0755);
+#endif
+      *p = saved;
+    }
+  }
+  return 1;
+}
+
 int trt_bridge_register_dbghelp(void) {
   static const trt_named_fn k_fns[] = {
       {"SymInitialize", (void*)&dbg_SymInitializeA},
@@ -424,6 +747,31 @@ int trt_bridge_register_dbghelp(void) {
       {"SymRegisterFunctionEntryCallback64",
        (void*)&dbg_SymRegisterFunctionEntryCallback64},
       {"ImageDirectoryEntryToDataEx", (void*)&dbg_ImageDirectoryEntryToDataEx},
+      {"ImageDirectoryEntryToData", (void*)&dbg_ImageDirectoryEntryToData},
+      {"ImageNtHeader", (void*)&dbg_ImageNtHeader},
+      {"ImageRvaToSection", (void*)&dbg_ImageRvaToSection},
+      {"ImageRvaToVa", (void*)&dbg_ImageRvaToVa},
+      {"GetTimestampForLoadedLibrary", (void*)&dbg_GetTimestampForLoadedLibrary},
+      {"ImagehlpApiVersion", (void*)&dbg_ImagehlpApiVersion},
+      {"ImagehlpApiVersionEx", (void*)&dbg_ImagehlpApiVersionEx},
+      {"UnDecorateSymbolName", (void*)&dbg_UnDecorateSymbolName},
+      {"UnDecorateSymbolNameW", (void*)&dbg_UnDecorateSymbolNameW},
+      {"SymGetModuleInfoW64", (void*)&dbg_SymGetModuleInfoW64},
+      {"EnumerateLoadedModulesW64", (void*)&dbg_EnumerateLoadedModulesW64},
+      {"EnumerateLoadedModulesEx", (void*)&dbg_EnumerateLoadedModules64},
+      {"EnumerateLoadedModulesExW", (void*)&dbg_EnumerateLoadedModulesW64},
+      {"SymLoadModule64", (void*)&dbg_SymLoadModule64},
+      {"SymLoadModuleExW", (void*)&dbg_SymLoadModuleEx},
+      {"SymUnloadModule64", (void*)&dbg_SymUnloadModule64},
+      {"SymRefreshModuleList", (void*)&dbg_SymRefreshModuleList},
+      {"SymGetSearchPath", (void*)&dbg_SymGetSearchPathA},
+      {"SymSetSearchPath", (void*)&dbg_SymSetSearchPathA},
+      {"SymFromName", (void*)&dbg_SymFromName},
+      {"SymFromNameW", (void*)&dbg_SymFromNameW},
+      {"SymMatchString", (void*)&dbg_SymMatchStringA},
+      {"SymMatchStringA", (void*)&dbg_SymMatchStringA},
+      {"SymMatchStringW", (void*)&dbg_SymMatchStringW},
+      {"MakeSureDirectoryPathExists", (void*)&dbg_MakeSureDirectoryPathExists},
       {"MiniDumpWriteDump", (void*)&dbg_MiniDumpWriteDump},
   };
   trt_module_register("dbghelp.dll", TRT_ROUTE_BUILTIN, k_fns,

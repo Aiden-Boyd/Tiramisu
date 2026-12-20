@@ -28,6 +28,7 @@ static void line(const char* s) { trt_core_log(s); }
 }  // namespace
 
 extern "C" {
+void TRT_STDCALL trt_SetLastError(u32 err);
 
 // Enumerate the loaded guest images' module handles (the 0x4D-tagged
 // registry handles — the same ones LoadLibraryW/GetModuleHandleW return).
@@ -318,6 +319,60 @@ int TRT_GUEST_ABI psapi_K32GetMappedFileNameW(void* /*proc*/, void* addr,
   return 0;
 }
 
+int TRT_GUEST_ABI psapi_K32EnumProcessModulesEx(void* proc, void** lphandle,
+                                                u32 cb, u32* needed,
+                                                u32 /*filter_flag*/) {
+  return psapi_K32EnumProcessModules(proc, lphandle, cb, needed);
+}
+
+int TRT_GUEST_ABI psapi_K32GetMappedFileNameA(void* proc, void* addr,
+                                              char* out, u32 cap) {
+  if (!out || cap == 0) return 0;
+  u16 wbuf[512];
+  u32 wcap = cap < 512 ? cap : 512;
+  int n = psapi_K32GetMappedFileNameW(proc, addr, wbuf, wcap);
+  for (int i = 0; i < n && (u32)i + 1 < cap; ++i)
+    out[i] = (wbuf[i] < 0x80) ? (char)wbuf[i] : '?';
+  out[n < (int)cap ? n : (int)cap - 1] = 0;
+  return n;
+}
+
+u32 TRT_GUEST_ABI psapi_K32GetProcessImageFileNameW(void* /*proc*/, u16* out,
+                                                    u32 cap) {
+  if (!out || cap == 0) return 0;
+  const char* n0 = trt_images_nth_name(0);
+  const char* src_name = (n0 && n0[0]) ? n0 : "guest.exe";
+  u32 o = 0;
+  for (; src_name[o] && o + 1 < cap; ++o) out[o] = (u16)(u8)src_name[o];
+  out[o] = 0;
+  return o;
+}
+
+u32 TRT_GUEST_ABI psapi_K32GetProcessImageFileNameA(void* /*proc*/, char* out,
+                                                    u32 cap) {
+  if (!out || cap == 0) return 0;
+  const char* n0 = trt_images_nth_name(0);
+  const char* src_name = (n0 && n0[0]) ? n0 : "guest.exe";
+  u32 o = 0;
+  for (; src_name[o] && o + 1 < cap; ++o) out[o] = src_name[o];
+  out[o] = 0;
+  return o;
+}
+
+int TRT_GUEST_ABI psapi_EmptyWorkingSet(void* /*proc*/) {
+  return 1;
+}
+
+int TRT_GUEST_ABI psapi_InitializeProcessForWsWatch(void* /*proc*/) {
+  return 1;
+}
+
+int TRT_GUEST_ABI psapi_GetWsChanges(void* /*proc*/, void* /*watch_info*/,
+                                     u32 /*cb*/) {
+  trt_SetLastError(259);  // ERROR_NO_MORE_ITEMS
+  return 0;
+}
+
 int trt_bridge_register_psapi(void) {
   static const trt_named_fn k_fns[] = {
       {"K32EnumProcessModules", (void*)&psapi_K32EnumProcessModules},
@@ -340,6 +395,22 @@ int trt_bridge_register_psapi(void) {
       {"GetPerformanceInfo", (void*)&psapi_GetPerformanceInfo},
       {"QueryWorkingSetEx", (void*)&psapi_QueryWorkingSetEx},
       {"K32QueryWorkingSetEx", (void*)&psapi_QueryWorkingSetEx},
+      {"EnumProcessModulesEx", (void*)&psapi_K32EnumProcessModulesEx},
+      {"K32EnumProcessModulesEx", (void*)&psapi_K32EnumProcessModulesEx},
+      {"GetMappedFileNameA", (void*)&psapi_K32GetMappedFileNameA},
+      {"K32GetMappedFileNameA", (void*)&psapi_K32GetMappedFileNameA},
+      {"GetProcessImageFileNameW", (void*)&psapi_K32GetProcessImageFileNameW},
+      {"K32GetProcessImageFileNameW", (void*)&psapi_K32GetProcessImageFileNameW},
+      {"GetProcessImageFileNameA", (void*)&psapi_K32GetProcessImageFileNameA},
+      {"K32GetProcessImageFileNameA", (void*)&psapi_K32GetProcessImageFileNameA},
+      {"K32GetProcessMemoryInfo", (void*)&psapi_GetProcessMemoryInfo},
+      {"K32GetPerformanceInfo", (void*)&psapi_GetPerformanceInfo},
+      {"EmptyWorkingSet", (void*)&psapi_EmptyWorkingSet},
+      {"K32EmptyWorkingSet", (void*)&psapi_EmptyWorkingSet},
+      {"InitializeProcessForWsWatch", (void*)&psapi_InitializeProcessForWsWatch},
+      {"K32InitializeProcessForWsWatch", (void*)&psapi_InitializeProcessForWsWatch},
+      {"GetWsChanges", (void*)&psapi_GetWsChanges},
+      {"K32GetWsChanges", (void*)&psapi_GetWsChanges},
   };
   trt_module_register("psapi.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

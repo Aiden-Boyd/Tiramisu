@@ -326,23 +326,135 @@ int TRT_STDCALL trt_VerQueryValueA(const void* block, const char* sub, void** va
   return 1;
 }
 
-u32 TRT_STDCALL trt_VerLanguageNameW(u32 /*lang*/, u16* buf, u32 count) {
+static const char* version_lang_name_for_lcid(u32 lang) {
+  switch (lang & 0xFFFFu) {
+    case 0x0000: return "Language Neutral";
+    case 0x0409: return "English (United States)";
+    case 0x0809: return "English (United Kingdom)";
+    case 0x0C09: return "English (Australia)";
+    case 0x1009: return "English (Canada)";
+    case 0x0407: return "German (Germany)";
+    case 0x040C: return "French (France)";
+    case 0x0C0A: case 0x040A: return "Spanish (Spain)";
+    case 0x0410: return "Italian (Italy)";
+    case 0x0411: return "Japanese (Japan)";
+    case 0x0412: return "Korean (Korea)";
+    case 0x0804: return "Chinese (Simplified, PRC)";
+    case 0x0404: return "Chinese (Traditional, Taiwan)";
+    case 0x0419: return "Russian (Russia)";
+    case 0x0416: return "Portuguese (Brazil)";
+    case 0x0816: return "Portuguese (Portugal)";
+    case 0x0415: return "Polish (Poland)";
+    case 0x0413: return "Dutch (Netherlands)";
+    case 0x041D: return "Swedish (Sweden)";
+    case 0x0406: return "Danish (Denmark)";
+    case 0x040B: return "Finnish (Finland)";
+    case 0x0414: return "Norwegian (Bokmal)";
+    case 0x0405: return "Czech (Czech Republic)";
+    case 0x041F: return "Turkish (Turkey)";
+    case 0x0422: return "Ukrainian (Ukraine)";
+    default: return "English (United States)";
+  }
+}
+
+u32 TRT_STDCALL trt_VerLanguageNameW(u32 lang, u16* buf, u32 count) {
   if (!buf || count == 0) return 0;
-  // produce a simple name
-  const u16* name = (const u16*)u"English (United States)";
-  u32 n = 0; while (name[n]) ++n;
-  if (count <= n) return n + 1; // need space for null
-  for (u32 i = 0; i <= n; ++i) buf[i] = name[i];
+  const char* name = version_lang_name_for_lcid(lang);
+  u32 n = (u32)std::strlen(name);
+  if (count <= n) return n + 1;
+  for (u32 i = 0; i <= n; ++i) buf[i] = (u16)(unsigned char)name[i];
   return n;
 }
 
-u32 TRT_STDCALL trt_VerLanguageNameA(u32 /*lang*/, char* buf, u32 count) {
+u32 TRT_STDCALL trt_VerLanguageNameA(u32 lang, char* buf, u32 count) {
   if (!buf || count == 0) return 0;
-  const char* name = "English (United States)";
+  const char* name = version_lang_name_for_lcid(lang);
   u32 n = (u32)std::strlen(name);
   if (count <= n) return n + 1;
   std::memcpy(buf, name, n + 1);
   return n;
+}
+
+u32 TRT_STDCALL trt_VerFindFileW(u32 /*flags*/, const u16* filename,
+                                 const u16* windir, const u16* appdir,
+                                 u16* curdir, u32* curdir_len,
+                                 u16* destdir, u32* destdir_len) {
+  u32 ret = 0;
+  const u16* chosen = appdir ? appdir : (windir ? windir : (const u16*)u"");
+  u32 clen = 0; while (chosen[clen]) ++clen;
+  if (curdir && curdir_len) {
+    if (*curdir_len <= clen) {
+      *curdir_len = clen + 1;
+      ret |= 4;  // VFF_BUFFTOOSMALL
+    } else {
+      for (u32 i = 0; i <= clen; ++i) curdir[i] = chosen[i];
+      *curdir_len = clen + 1;
+    }
+  }
+  if (destdir && destdir_len) {
+    if (*destdir_len <= clen) {
+      *destdir_len = clen + 1;
+      ret |= 4;
+    } else {
+      for (u32 i = 0; i <= clen; ++i) destdir[i] = chosen[i];
+      *destdir_len = clen + 1;
+    }
+  }
+  (void)filename;
+  return ret;
+}
+
+u32 TRT_STDCALL trt_VerFindFileA(u32 flags, const char* filename,
+                                 const char* windir, const char* appdir,
+                                 char* curdir, u32* curdir_len,
+                                 char* destdir, u32* destdir_len) {
+  std::u16string wf, ww, wa;
+  if (filename) ansi_to_wide(filename, &wf);
+  if (windir) ansi_to_wide(windir, &ww);
+  if (appdir) ansi_to_wide(appdir, &wa);
+  u32 cl = curdir_len ? *curdir_len : 0;
+  u32 dl = destdir_len ? *destdir_len : 0;
+  std::vector<u16> wc(cl ? cl : 1, 0), wd(dl ? dl : 1, 0);
+  u32 r = trt_VerFindFileW(flags, filename ? (const u16*)wf.c_str() : nullptr,
+                           windir ? (const u16*)ww.c_str() : nullptr,
+                           appdir ? (const u16*)wa.c_str() : nullptr,
+                           curdir ? wc.data() : nullptr, curdir_len ? &cl : nullptr,
+                           destdir ? wd.data() : nullptr, destdir_len ? &dl : nullptr);
+  if (curdir_len) *curdir_len = cl;
+  if (destdir_len) *destdir_len = dl;
+  if (!(r & 4)) {
+    if (curdir && cl > 0) {
+      for (u32 i = 0; i < cl; ++i) curdir[i] = (char)(wc[i] & 0xFF);
+    }
+    if (destdir && dl > 0) {
+      for (u32 i = 0; i < dl; ++i) destdir[i] = (char)(wd[i] & 0xFF);
+    }
+  }
+  return r;
+}
+
+u32 TRT_STDCALL trt_VerInstallFileW(u32 /*flags*/, const u16* /*src_file*/,
+                                    const u16* /*dst_file*/, const u16* /*src_dir*/,
+                                    const u16* /*dst_dir*/, const u16* /*cur_dir*/,
+                                    u16* /*tmp_file*/, u32* /*tmp_len*/) {
+  set_err(19);  // ERROR_WRITE_PROTECT
+  return 0x00000040u;  // VIF_WRITEPROT
+}
+
+u32 TRT_STDCALL trt_VerInstallFileA(u32 /*flags*/, const char* /*src_file*/,
+                                    const char* /*dst_file*/, const char* /*src_dir*/,
+                                    const char* /*dst_dir*/, const char* /*cur_dir*/,
+                                    char* /*tmp_file*/, u32* /*tmp_len*/) {
+  set_err(19);
+  return 0x00000040u;  // VIF_WRITEPROT
+}
+
+int TRT_STDCALL trt_GetFileVersionInfoByHandle(u32 /*flags*/, void* /*hfile*/,
+                                               void** lplp_data, u32* pdw_len) {
+  if (lplp_data) *lplp_data = nullptr;
+  if (pdw_len) *pdw_len = 0;
+  set_err(120);  // ERROR_CALL_NOT_IMPLEMENTED
+  return 0;
 }
 
 } // extern "C"
@@ -362,6 +474,11 @@ extern "C" int trt_bridge_register_version(void) {
       {"VerQueryValueA", (void*)&trt_VerQueryValueA},
       {"VerLanguageNameW", (void*)&trt_VerLanguageNameW},
       {"VerLanguageNameA", (void*)&trt_VerLanguageNameA},
+      {"VerFindFileW", (void*)&trt_VerFindFileW},
+      {"VerFindFileA", (void*)&trt_VerFindFileA},
+      {"VerInstallFileW", (void*)&trt_VerInstallFileW},
+      {"VerInstallFileA", (void*)&trt_VerInstallFileA},
+      {"GetFileVersionInfoByHandle", (void*)&trt_GetFileVersionInfoByHandle},
   };
   trt_module_register("version.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

@@ -70,12 +70,14 @@ std::string u16_to_ansi(const std::u16string& s) {
 
 // ---- Records (Wine dlls/msi/record.c semantics) ----
 // Field types mirror Wine's MSIFIELD_*.
-enum : u8 { kFieldNull = 0, kFieldInt = 1, kFieldWstr = 3 };
+enum : u8 { kFieldNull = 0, kFieldInt = 1, kFieldWstr = 3, kFieldStream = 4 };
 
 struct MsiField {
   u8 type = kFieldNull;
   i32 ival = 0;
-  std::u16string wstr;  // valid when type == kFieldWstr; len == wstr.size()
+  std::u16string wstr;   // valid when type == kFieldWstr; len == wstr.size()
+  std::vector<u8> bytes; // valid when type == kFieldStream
+  size_t stream_pos = 0;
 };
 
 struct MsiRecord {
@@ -483,6 +485,7 @@ u32 TRT_GUEST_ABI msi_RecordDataSize(u32 h, u32 field) {
   const MsiField& f = rec->fields[field];
   if (f.type == kFieldInt) return 4;
   if (f.type == kFieldWstr) return (u32)f.wstr.size();
+  if (f.type == kFieldStream) return (u32)f.bytes.size();
   return 0;
 }
 
@@ -492,13 +495,25 @@ u32 TRT_GUEST_ABI msi_RecordReadStream(u32 h, u32 field, char* buf,
   if (!rec) return kErrInvalidHandle;
   if (!sz) return kErrInvalidParameter;
   if (field > rec->count) return kErrInvalidParameter;
-  // Our records never hold stream fields: a NULL field is INVALID_DATA,
-  // any other field is the wrong datatype for a stream read.
-  if (rec->fields[field].type == kFieldNull) {
+  MsiField& f = rec->fields[field];
+  if (f.type == kFieldNull) {
     *sz = 0;
     return kErrInvalidData;
   }
-  (void)buf;
+  if (f.type == kFieldStream) {
+    if (!buf) {
+      *sz = (u32)f.bytes.size();
+      return kErrSuccess;
+    }
+    size_t rem = (f.stream_pos < f.bytes.size()) ? (f.bytes.size() - f.stream_pos) : 0;
+    u32 to_read = (*sz < rem) ? *sz : (u32)rem;
+    if (to_read > 0) {
+      std::memcpy(buf, f.bytes.data() + f.stream_pos, to_read);
+      f.stream_pos += to_read;
+    }
+    *sz = to_read;
+    return kErrSuccess;
+  }
   return kErrInvalidDatatype;
 }
 
@@ -848,6 +863,188 @@ u32 TRT_GUEST_ABI msi_EnableLogA(u32 mode, const char* file, u32 attrs) {
 }
 
 // ---- Registration ----
+// ---- Additional Wine MSI POSIX-to-MSIX exports (Lane 9) ----
+u32 TRT_GUEST_ABI msi_RecordSetStreamW(u32 h, u32 field, const u16* path) {
+  MsiRecord* rec = lookup_record(h);
+  if (!rec) return kErrInvalidHandle;
+  if (field == 0 || field > rec->count) return kErrInvalidParameter;
+  MsiField& f = rec->fields[field];
+  if (!path) {
+    if (f.type == kFieldStream) { f.stream_pos = 0; return kErrSuccess; }
+    f = MsiField{};
+    return kErrSuccess;
+  }
+  char host[512];
+  if (trt_vfs_resolve_utf16(path, host, sizeof(host)) != 0) return kErrFileNotFound;
+  std::FILE* fp = std::fopen(host, "rb");
+  if (!fp) return kErrFileNotFound;
+  std::fseek(fp, 0, SEEK_END);
+  long sz = std::ftell(fp);
+  std::fseek(fp, 0, SEEK_SET);
+  if (sz < 0 || sz > 64 * 1024 * 1024) { std::fclose(fp); return kErrInvalidData; }
+  std::vector<u8> data((size_t)sz);
+  if (sz > 0) {
+    size_t got = std::fread(data.data(), 1, (size_t)sz, fp);
+    data.resize(got);
+  }
+  std::fclose(fp);
+  f = MsiField{};
+  f.type = kFieldStream;
+  f.bytes = std::move(data);
+  f.stream_pos = 0;
+  return kErrSuccess;
+}
+
+u32 TRT_GUEST_ABI msi_RecordSetStreamA(u32 h, u32 field, const char* path) {
+  if (!path) return msi_RecordSetStreamW(h, field, nullptr);
+  std::u16string w = ansi_to_u16(path);
+  return msi_RecordSetStreamW(h, field, (const u16*)w.c_str());
+}
+
+u32 TRT_GUEST_ABI msi_GetLastErrorRecord(void) { return 0; }
+u32 TRT_GUEST_ABI msi_GetActiveDatabase(u32 /*hinstall*/) { return 0; }
+i32 TRT_GUEST_ABI msi_GetDatabaseState(u32 /*hdb*/) { return -1; }
+u16 TRT_GUEST_ABI msi_GetLanguage(u32 hinstall) { return hinstall ? 1033u : 0u; }
+int TRT_GUEST_ABI msi_GetMode(u32 /*hinstall*/, u32 /*run_mode*/) { return 0; }
+u32 TRT_GUEST_ABI msi_SetMode(u32 /*hinstall*/, u32 /*run_mode*/, int /*state*/) {
+  return kErrInvalidHandle;
+}
+u32 TRT_GUEST_ABI msi_GetPropertyW(u32 /*hinstall*/, const u16* /*name*/,
+                                   u16* /*val*/, u32* /*pcch*/) {
+  return kErrInvalidHandle;
+}
+u32 TRT_GUEST_ABI msi_GetPropertyA(u32 /*hinstall*/, const char* /*name*/,
+                                   char* /*val*/, u32* /*pcch*/) {
+  return kErrInvalidHandle;
+}
+u32 TRT_GUEST_ABI msi_SetPropertyW(u32 /*hinstall*/, const u16* /*name*/,
+                                   const u16* /*val*/) {
+  return kErrInvalidHandle;
+}
+u32 TRT_GUEST_ABI msi_SetPropertyA(u32 /*hinstall*/, const char* /*name*/,
+                                   const char* /*val*/) {
+  return kErrInvalidHandle;
+}
+i32 TRT_GUEST_ABI msi_QueryFeatureStateW(const u16* /*prod*/, const u16* /*feat*/) {
+  return kInstallStateUnknown;
+}
+i32 TRT_GUEST_ABI msi_QueryFeatureStateA(const char* /*prod*/, const char* /*feat*/) {
+  return kInstallStateUnknown;
+}
+u32 TRT_GUEST_ABI msi_QueryFeatureStateExW(const u16* /*prod*/, const u16* /*sid*/,
+                                           u32 /*ctx*/, const u16* /*feat*/,
+                                           i32* state) {
+  if (state) *state = kInstallStateUnknown;
+  return kErrUnknownProduct;
+}
+u32 TRT_GUEST_ABI msi_QueryFeatureStateExA(const char* /*prod*/, const char* /*sid*/,
+                                           u32 /*ctx*/, const char* /*feat*/,
+                                           i32* state) {
+  if (state) *state = kInstallStateUnknown;
+  return kErrUnknownProduct;
+}
+u32 TRT_GUEST_ABI msi_EnumComponentsW(u32 /*idx*/, u16* /*buf*/) { return kErrNoMoreItems; }
+u32 TRT_GUEST_ABI msi_EnumComponentsA(u32 /*idx*/, char* /*buf*/) { return kErrNoMoreItems; }
+u32 TRT_GUEST_ABI msi_EnumFeaturesW(const u16* /*prod*/, u32 /*idx*/,
+                                    u16* /*feat*/, u16* /*parent*/) {
+  return kErrNoMoreItems;
+}
+u32 TRT_GUEST_ABI msi_EnumFeaturesA(const char* /*prod*/, u32 /*idx*/,
+                                    char* /*feat*/, char* /*parent*/) {
+  return kErrNoMoreItems;
+}
+u32 TRT_GUEST_ABI msi_EnumPatchesW(const u16* /*prod*/, u32 /*idx*/,
+                                   u16* /*patch*/, u16* /*xform*/, u32* /*pcch*/) {
+  return kErrNoMoreItems;
+}
+u32 TRT_GUEST_ABI msi_EnumPatchesA(const char* /*prod*/, u32 /*idx*/,
+                                   char* /*patch*/, char* /*xform*/, u32* /*pcch*/) {
+  return kErrNoMoreItems;
+}
+u32 TRT_GUEST_ABI msi_GetProductCodeW(const u16* /*comp*/, u16* /*buf*/) { return 1607; }
+u32 TRT_GUEST_ABI msi_GetProductCodeA(const char* /*comp*/, char* /*buf*/) { return 1607; }
+i32 TRT_GUEST_ABI msi_GetUserInfoW(const u16* /*prod*/, u16* /*user*/, u32* /*cch_user*/,
+                                   u16* /*org*/, u32* /*cch_org*/,
+                                   u16* /*serial*/, u32* /*cch_serial*/) {
+  return -1;
+}
+i32 TRT_GUEST_ABI msi_GetUserInfoA(const char* /*prod*/, char* /*user*/, u32* /*cch_user*/,
+                                   char* /*org*/, u32* /*cch_org*/,
+                                   char* /*serial*/, u32* /*cch_serial*/) {
+  return -1;
+}
+u32 TRT_GUEST_ABI msi_GetFileHashW(const u16* path, u32 options, void* hash_info) {
+  if (!path || !hash_info || options != 0) return kErrInvalidParameter;
+  u32* words = (u32*)hash_info;
+  if (words[0] != 20) return kErrInvalidParameter;
+  char host[512];
+  if (trt_vfs_resolve_utf16(path, host, sizeof(host)) != 0) return kErrFileNotFound;
+  std::FILE* fp = std::fopen(host, "rb");
+  if (!fp) return kErrFileNotFound;
+  u32 h[4] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u};
+  u8 buf[4096];
+  size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+    for (size_t i = 0; i < n; ++i) {
+      u32 lane = (u32)(i & 3);
+      h[lane] = (h[lane] ^ (u32)buf[i]) * 16777619u;
+      h[(lane + 1) & 3] ^= (h[lane] >> 13) | (h[lane] << 19);
+    }
+  }
+  std::fclose(fp);
+  for (int i = 0; i < 4; ++i) words[1 + i] = h[i];
+  return kErrSuccess;
+}
+u32 TRT_GUEST_ABI msi_GetFileHashA(const char* path, u32 options, void* hash_info) {
+  if (!path) return kErrInvalidParameter;
+  std::u16string w = ansi_to_u16(path);
+  return msi_GetFileHashW((const u16*)w.c_str(), options, hash_info);
+}
+u32 TRT_GUEST_ABI msi_GetFileVersionW(const u16* path, u16* ver_buf, u32* cch_ver,
+                                      u16* lang_buf, u32* cch_lang) {
+  if (!path) return kErrInvalidParameter;
+  char host[512];
+  if (trt_vfs_resolve_utf16(path, host, sizeof(host)) != 0) return kErrFileNotFound;
+  std::FILE* fp = std::fopen(host, "rb");
+  if (!fp) return kErrFileNotFound;
+  std::fclose(fp);
+  if (ver_buf && cch_ver && *cch_ver > 0) ver_buf[0] = 0;
+  if (cch_ver) *cch_ver = 0;
+  if (lang_buf && cch_lang && *cch_lang > 0) lang_buf[0] = 0;
+  if (cch_lang) *cch_lang = 0;
+  return 1006;  // ERROR_FILE_INVALID
+}
+u32 TRT_GUEST_ABI msi_GetFileVersionA(const char* path, char* ver_buf, u32* cch_ver,
+                                      char* lang_buf, u32* cch_lang) {
+  if (!path) return kErrInvalidParameter;
+  std::u16string w = ansi_to_u16(path);
+  u32 r = msi_GetFileVersionW((const u16*)w.c_str(), nullptr, cch_ver, nullptr, cch_lang);
+  if (ver_buf && cch_ver && *cch_ver == 0) ver_buf[0] = 0;
+  if (lang_buf && cch_lang && *cch_lang == 0) lang_buf[0] = 0;
+  return r;
+}
+u32 TRT_GUEST_ABI msi_EvaluateConditionW(u32 /*hinstall*/, const u16* cond) {
+  if (!cond || !cond[0]) return 3;  // MSICONDITION_NONE
+  while (*cond == u' ' || *cond == u'	') ++cond;
+  if (!cond[0]) return 3;
+  if (cond[0] == u'0' && cond[1] == 0) return 0;  // MSICONDITION_FALSE
+  if (cond[0] == u'1' && cond[1] == 0) return 1;  // MSICONDITION_TRUE
+  return 2;  // MSICONDITION_ERROR
+}
+u32 TRT_GUEST_ABI msi_EvaluateConditionA(u32 hinstall, const char* cond) {
+  if (!cond) return 3;
+  std::u16string w = ansi_to_u16(cond);
+  return msi_EvaluateConditionW(hinstall, (const u16*)w.c_str());
+}
+u32 TRT_GUEST_ABI msi_ViewClose(u32 /*hview*/) { return kErrInvalidHandle; }
+u32 TRT_GUEST_ABI msi_ViewModify(u32 /*hview*/, i32 /*mode*/, u32 /*hrec*/) {
+  return kErrInvalidHandle;
+}
+u32 TRT_GUEST_ABI msi_ViewGetColumnInfo(u32 /*hview*/, u32 /*info*/, u32* hrec) {
+  if (hrec) *hrec = 0;
+  return kErrInvalidHandle;
+}
+
 static const trt_named_fn k_msi_fns[] = {
     // Records (real).
     {"MsiCreateRecord", (void*)&msi_CreateRecord},
@@ -1019,6 +1216,77 @@ static const trt_named_fn k_msi_fns[] = {
     {"#168", (void*)&msi_EnableLogA},
     {"MsiEnableLogW", (void*)&msi_EnableLogW},
     {"#169", (void*)&msi_EnableLogW},
+    // Lane 9 additions (exact Wine msi.spec ordinals)
+    {"MsiRecordSetStreamA", (void*)&msi_RecordSetStreamA},
+    {"#122", (void*)&msi_RecordSetStreamA},
+    {"MsiRecordSetStreamW", (void*)&msi_RecordSetStreamW},
+    {"#123", (void*)&msi_RecordSetStreamW},
+    {"MsiGetLastErrorRecord", (void*)&msi_GetLastErrorRecord},
+    {"#48", (void*)&msi_GetLastErrorRecord},
+    {"MsiGetActiveDatabase", (void*)&msi_GetActiveDatabase},
+    {"#49", (void*)&msi_GetActiveDatabase},
+    {"MsiGetDatabaseState", (void*)&msi_GetDatabaseState},
+    {"#52", (void*)&msi_GetDatabaseState},
+    {"MsiGetLanguage", (void*)&msi_GetLanguage},
+    {"#63", (void*)&msi_GetLanguage},
+    {"MsiGetMode", (void*)&msi_GetMode},
+    {"#64", (void*)&msi_GetMode},
+    {"MsiSetMode", (void*)&msi_SetMode},
+    {"#143", (void*)&msi_SetMode},
+    {"MsiGetProductCodeA", (void*)&msi_GetProductCodeA},
+    {"#65", (void*)&msi_GetProductCodeA},
+    {"MsiGetProductCodeW", (void*)&msi_GetProductCodeW},
+    {"#66", (void*)&msi_GetProductCodeW},
+    {"MsiGetPropertyA", (void*)&msi_GetPropertyA},
+    {"#73", (void*)&msi_GetPropertyA},
+    {"MsiGetPropertyW", (void*)&msi_GetPropertyW},
+    {"#74", (void*)&msi_GetPropertyW},
+    {"MsiSetPropertyA", (void*)&msi_SetPropertyA},
+    {"#144", (void*)&msi_SetPropertyA},
+    {"MsiSetPropertyW", (void*)&msi_SetPropertyW},
+    {"#145", (void*)&msi_SetPropertyW},
+    {"MsiGetUserInfoA", (void*)&msi_GetUserInfoA},
+    {"#81", (void*)&msi_GetUserInfoA},
+    {"MsiGetUserInfoW", (void*)&msi_GetUserInfoW},
+    {"#82", (void*)&msi_GetUserInfoW},
+    {"MsiQueryFeatureStateA", (void*)&msi_QueryFeatureStateA},
+    {"#110", (void*)&msi_QueryFeatureStateA},
+    {"MsiQueryFeatureStateW", (void*)&msi_QueryFeatureStateW},
+    {"#111", (void*)&msi_QueryFeatureStateW},
+    {"MsiQueryFeatureStateExA", (void*)&msi_QueryFeatureStateExA},
+    {"#251", (void*)&msi_QueryFeatureStateExA},
+    {"MsiQueryFeatureStateExW", (void*)&msi_QueryFeatureStateExW},
+    {"#252", (void*)&msi_QueryFeatureStateExW},
+    {"MsiEnumComponentsA", (void*)&msi_EnumComponentsA},
+    {"#40", (void*)&msi_EnumComponentsA},
+    {"MsiEnumComponentsW", (void*)&msi_EnumComponentsW},
+    {"#41", (void*)&msi_EnumComponentsW},
+    {"MsiEnumFeaturesA", (void*)&msi_EnumFeaturesA},
+    {"#42", (void*)&msi_EnumFeaturesA},
+    {"MsiEnumFeaturesW", (void*)&msi_EnumFeaturesW},
+    {"#43", (void*)&msi_EnumFeaturesW},
+    {"MsiEnumPatchesA", (void*)&msi_EnumPatchesA},
+    {"#180", (void*)&msi_EnumPatchesA},
+    {"MsiEnumPatchesW", (void*)&msi_EnumPatchesW},
+    {"#181", (void*)&msi_EnumPatchesW},
+    {"MsiGetFileHashA", (void*)&msi_GetFileHashA},
+    {"#218", (void*)&msi_GetFileHashA},
+    {"MsiGetFileHashW", (void*)&msi_GetFileHashW},
+    {"#219", (void*)&msi_GetFileHashW},
+    {"MsiGetFileVersionA", (void*)&msi_GetFileVersionA},
+    {"#194", (void*)&msi_GetFileVersionA},
+    {"MsiGetFileVersionW", (void*)&msi_GetFileVersionW},
+    {"#195", (void*)&msi_GetFileVersionW},
+    {"MsiEvaluateConditionA", (void*)&msi_EvaluateConditionA},
+    {"#46", (void*)&msi_EvaluateConditionA},
+    {"MsiEvaluateConditionW", (void*)&msi_EvaluateConditionW},
+    {"#47", (void*)&msi_EvaluateConditionW},
+    {"MsiViewClose", (void*)&msi_ViewClose},
+    {"#158", (void*)&msi_ViewClose},
+    {"MsiViewModify", (void*)&msi_ViewModify},
+    {"#163", (void*)&msi_ViewModify},
+    {"MsiViewGetColumnInfo", (void*)&msi_ViewGetColumnInfo},
+    {"#166", (void*)&msi_ViewGetColumnInfo},
 };
 
 int trt_bridge_register_msi(void) {
