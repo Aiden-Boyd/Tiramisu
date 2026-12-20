@@ -351,7 +351,13 @@ extern "C" int trt_crt_open_vfs_fd(const char* path, i32 oflags, i32 pmode,
     if (pmode & 0x0080) m |= 0200;  // _S_IWRITE
     if (m != 0) mode = m;
   }
-  const int fd = ::open(path, hostflags, mode);
+  // Route the guest path through the VFS exactly like fopen/access/unlink do,
+  // so a file created by _open/_sopen_s is visible to _access_s and unlink.
+  char host[1024];
+  const bool for_write = access != kMsvcrt_O_RDONLY || (oflags & kMsvcrt_O_CREAT);
+  resolve_guest_path(path, nullptr, for_write, host, sizeof(host));
+  if (oflags & kMsvcrt_O_CREAT) trt_vfs_ensure_parents(host);
+  const int fd = ::open(host, hostflags, mode);
 #endif
   if (fd < 0 && err_out) *err_out = errno;
   return fd;
