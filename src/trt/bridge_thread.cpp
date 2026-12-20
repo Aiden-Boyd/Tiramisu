@@ -3147,6 +3147,19 @@ static u32 wait_multiple_impl(u32 count, const u64* handles, bool wait_all, u32 
         if (first_idx == 0xFFFFFFFFu) first_idx = i;
       }
     }
+    if (wait_all && signalled == count) {
+      // WaitAll on several handles to the same semaphore needs one count per
+      // handle: with count 1, {sem, dup(sem)} is not satisfiable.
+      for (u32 i = 0; i < count && signalled == count; ++i) {
+        sync_object* o = object_for_locked(hs[i]);
+        if (!o || o->kind != OBJ_SEMAPHORE) continue;
+        u32 refs = 0;
+        for (u32 j = 0; j < count; ++j) {
+          if (object_for_locked(hs[j]) == o) ++refs;
+        }
+        if (o->lock_count < (int)refs) signalled = 0;
+      }
+    }
     if (wait_all ? (signalled == count) : (signalled > 0)) {
       const u32 lo = wait_all ? 0u : first_idx;
       const u32 hi = wait_all ? count : (first_idx + 1u);
@@ -3168,6 +3181,17 @@ static u32 wait_multiple_impl(u32 count, const u64* handles, bool wait_all, u32 
           if (o && is_object_ready_locked(o, my_tid)) {
             ++fin_sig;
             if (fin_idx == 0xFFFFFFFFu) fin_idx = i;
+          }
+        }
+        if (wait_all && fin_sig == count) {
+          for (u32 i = 0; i < count && fin_sig == count; ++i) {
+            sync_object* o = object_for_locked(hs[i]);
+            if (!o || o->kind != OBJ_SEMAPHORE) continue;
+            u32 refs = 0;
+            for (u32 j = 0; j < count; ++j) {
+              if (object_for_locked(hs[j]) == o) ++refs;
+            }
+            if (o->lock_count < (int)refs) fin_sig = 0;
           }
         }
         if (wait_all ? (fin_sig == count) : (fin_sig > 0)) {
