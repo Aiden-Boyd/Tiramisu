@@ -4024,7 +4024,7 @@ int TRT_GUEST_ABI crypt_CryptUnprotectMemory(void* data, u32 cb_data, u32 flags)
 
 int TRT_GUEST_ABI crypt_CertDeleteCertificateFromStore(const void* cert_ctx) {
   if (!cert_ctx) { trt_SetLastError(87); return 0; }
-  cert_context* ctx = cert_context_from_guest(cert_ctx);
+  cert_context* ctx = cert_context_from_guest((void*)cert_ctx);
   if (ctx->store) {
     auto& v = ctx->store->certs;
     auto it = std::find(v.begin(), v.end(), ctx);
