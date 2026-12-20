@@ -31,7 +31,7 @@ static int g_fail = 0;
 
 template <typename Fn>
 static Fn sym_mod(const char* mod, const char* name) {
-  void* p = trt_module_resolve(mod, name);
+  void* p = trt_resolve_export(mod, name, 0);
   if (!p) printf("  MISSING SYMBOL: %s!%s\n", mod, name);
   return reinterpret_cast<Fn>(p);
 }
@@ -548,7 +548,7 @@ static void test_wldap32() {
 }
 
 int main() {
-  trt_core_init();
+  trt_bridge_boot(nullptr);
   trt_bridge_register_kernel32();
   trt_bridge_register_ws2();
   trt_bridge_register_iphlpapi();
