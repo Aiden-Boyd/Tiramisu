@@ -4256,6 +4256,8 @@ static i32 TRT_GUEST_ABI crt__wctomb_s_l(i32* ret, char* s, u64 cap, u16 wc, voi
 
 
 
+// Lane 3: msvcrt!_lseek (32-bit offset) shares the 64-bit seek core.
+static i32 TRT_GUEST_ABI crt_msvcrt_lseek(i32 fd, i32 offset, i32 origin);
 const trt_named_fn k_msvcrt_fns[] = {
     // CRT globals (data pointers)
     {"abs", (void*)&crt_abs},
@@ -4491,6 +4493,7 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"_read",              (void*)&crt__read},
     {"_write",             (void*)&crt__write},
     {"_lseeki64",          (void*)&crt__lseeki64},
+    {"_lseek",             (void*)&crt_msvcrt_lseek},
     {"_telli64",           (void*)&crt__telli64},
     {"_filelengthi64",     (void*)&crt__filelengthi64},
     {"_chsize",            (void*)&crt__chsize},
@@ -5466,6 +5469,9 @@ static i32 TRT_GUEST_ABI crt_s3_type_info_eq(const void* a, const void* b) {
   const char* na = reinterpret_cast<const char*>(a) + 2 * sizeof(void*);
   const char* nb = reinterpret_cast<const char*>(b) + 2 * sizeof(void*);
   return strcmp(na, nb) == 0 ? 1 : 0;
+}
+static i32 TRT_GUEST_ABI crt_msvcrt_lseek(i32 fd, i32 offset, i32 origin) {
+  return static_cast<i32>(crt__lseeki64(fd, offset, origin));
 }
 static i32 TRT_GUEST_ABI crt_s3_lseek(i32 fd, i32 offset, i32 origin) {
   return static_cast<i32>(crt__lseeki64(fd, offset, origin));
