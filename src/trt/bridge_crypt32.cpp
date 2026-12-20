@@ -12,8 +12,10 @@
 #include "thunk.h"
 #include "trt.h"
 
-extern void* TRT_STDCALL trt_LocalAlloc(u32 flags, u64 bytes);
-extern void* TRT_STDCALL trt_LocalFree(void* p);
+extern "C" {
+void* TRT_STDCALL trt_LocalAlloc(u32 flags, u64 bytes);
+void* TRT_STDCALL trt_LocalFree(void* p);
+}
 
 #include <algorithm>
 #include <array>
