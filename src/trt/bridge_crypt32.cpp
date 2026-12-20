@@ -12,6 +12,9 @@
 #include "thunk.h"
 #include "trt.h"
 
+extern void* TRT_STDCALL trt_LocalAlloc(u32 flags, u64 bytes);
+extern void* TRT_STDCALL trt_LocalFree(void* p);
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -4021,8 +4024,7 @@ int TRT_GUEST_ABI crypt_CryptUnprotectMemory(void* data, u32 cb_data, u32 flags)
 
 int TRT_GUEST_ABI crypt_CertDeleteCertificateFromStore(const void* cert_ctx) {
   if (!cert_ctx) { trt_SetLastError(87); return 0; }
-  cert_context* ctx = (cert_context*)((u8*)cert_ctx -
-                                      offsetof(cert_context, guest));
+  cert_context* ctx = cert_context_from_guest(cert_ctx);
   if (ctx->store) {
     auto& v = ctx->store->certs;
     auto it = std::find(v.begin(), v.end(), ctx);
