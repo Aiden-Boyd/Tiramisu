@@ -603,6 +603,304 @@ int main(int argc, char** argv) {
     free(hive);
   }
 
+
+  // ---- Lane 7: Wine POSIX-to-MSIX advapi32 / bcrypt / crypt32 / ktmw32 tests ----
+  {
+    // Register bcrypt, crypt32, ktmw32 (idempotent with advapi32)
+    extern int trt_bridge_register_bcrypt(void);
+    extern int trt_bridge_register_crypt32(void);
+    extern int trt_bridge_register_ktmw32(void);
+    trt_bridge_register_bcrypt();
+    trt_bridge_register_crypt32();
+    trt_bridge_register_ktmw32();
+
+    auto resolve = [](const char* dll, const char* sym) -> void* {
+      return trt_resolve_module(nullptr, dll, sym, 0);
+    };
+
+    // 1. Registry: RegSetKeyValueW/A, RegDeleteKeyValueW/A, RegCopyTreeW/A,
+    //    RegNotifyChangeKeyValue, RegSetValueW, RegOpenKeyTransactedA,
+    //    RegDeleteKeyTransactedW/A, RegQueryMultipleValuesW/A,
+    //    RegLoadMUIStringW, RegDisable/Enable/QueryReflectionKey
+    typedef int (TRT_GUEST_ABI* pfn_RegSetKeyValueW)(u64, const u16*, const u16*, u32, const void*, u32);
+    typedef int (TRT_GUEST_ABI* pfn_RegSetKeyValueA)(u64, const char*, const char*, u32, const void*, u32);
+    typedef int (TRT_GUEST_ABI* pfn_RegDeleteKeyValueW)(u64, const u16*, const u16*);
+    typedef int (TRT_GUEST_ABI* pfn_RegDeleteKeyValueA)(u64, const char*, const char*);
+    typedef int (TRT_GUEST_ABI* pfn_RegCopyTreeW)(u64, const u16*, u64);
+    typedef int (TRT_GUEST_ABI* pfn_RegCopyTreeA)(u64, const char*, u64);
+    typedef int (TRT_GUEST_ABI* pfn_RegNotifyChangeKeyValue)(u64, int, u32, void*, int);
+    typedef int (TRT_GUEST_ABI* pfn_RegSetValueW)(u64, const u16*, u32, const u16*, u32);
+    typedef int (TRT_GUEST_ABI* pfn_RegOpenKeyTransactedA)(u64, const char*, u32, u32, void**, void*, void*);
+    typedef int (TRT_GUEST_ABI* pfn_RegDeleteKeyTransactedW)(u64, const u16*, u32, u32, void*, void*);
+    typedef int (TRT_GUEST_ABI* pfn_RegDeleteKeyTransactedA)(u64, const char*, u32, u32, void*, void*);
+    typedef int (TRT_GUEST_ABI* pfn_RegQueryMultipleValuesW)(u64, void*, u32, u16*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_RegQueryMultipleValuesA)(u64, void*, u32, char*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_RegLoadMUIStringW)(u64, const u16*, u16*, u32, u32*, u32, const u16*);
+    typedef int (TRT_GUEST_ABI* pfn_RegRefl)(u64);
+    typedef int (TRT_GUEST_ABI* pfn_RegQueryRefl)(u64, int*);
+
+    auto fn_SetKVW = (pfn_RegSetKeyValueW)resolve("advapi32.dll", "RegSetKeyValueW");
+    auto fn_SetKVA = (pfn_RegSetKeyValueA)resolve("advapi32.dll", "RegSetKeyValueA");
+    auto fn_DelKVW = (pfn_RegDeleteKeyValueW)resolve("advapi32.dll", "RegDeleteKeyValueW");
+    auto fn_DelKVA = (pfn_RegDeleteKeyValueA)resolve("advapi32.dll", "RegDeleteKeyValueA");
+    auto fn_CopyW  = (pfn_RegCopyTreeW)resolve("advapi32.dll", "RegCopyTreeW");
+    auto fn_CopyA  = (pfn_RegCopyTreeA)resolve("advapi32.dll", "RegCopyTreeA");
+    auto fn_Notify = (pfn_RegNotifyChangeKeyValue)resolve("advapi32.dll", "RegNotifyChangeKeyValue");
+    auto fn_SetVW  = (pfn_RegSetValueW)resolve("advapi32.dll", "RegSetValueW");
+    auto fn_OpenTA = (pfn_RegOpenKeyTransactedA)resolve("advapi32.dll", "RegOpenKeyTransactedA");
+    auto fn_DelTW  = (pfn_RegDeleteKeyTransactedW)resolve("advapi32.dll", "RegDeleteKeyTransactedW");
+    auto fn_DelTA  = (pfn_RegDeleteKeyTransactedA)resolve("advapi32.dll", "RegDeleteKeyTransactedA");
+    auto fn_QMVW   = (pfn_RegQueryMultipleValuesW)resolve("advapi32.dll", "RegQueryMultipleValuesW");
+    auto fn_QMVA   = (pfn_RegQueryMultipleValuesA)resolve("advapi32.dll", "RegQueryMultipleValuesA");
+    auto fn_MUIW   = (pfn_RegLoadMUIStringW)resolve("advapi32.dll", "RegLoadMUIStringW");
+    auto fn_DisRef = (pfn_RegRefl)resolve("advapi32.dll", "RegDisableReflectionKey");
+    auto fn_EnRef  = (pfn_RegRefl)resolve("advapi32.dll", "RegEnableReflectionKey");
+    auto fn_QRef   = (pfn_RegQueryRefl)resolve("advapi32.dll", "RegQueryReflectionKey");
+
+    CHECK(fn_SetKVW && fn_SetKVA && fn_DelKVW && fn_DelKVA && fn_CopyW && fn_CopyA &&
+          fn_Notify && fn_SetVW && fn_OpenTA && fn_DelTW && fn_DelTA &&
+          fn_QMVW && fn_QMVA && fn_MUIW && fn_DisRef && fn_EnRef && fn_QRef,
+          "all 17 new advapi32 registry exports resolve");
+
+    if (fn_SetKVW && fn_SetKVA && fn_DelKVW && fn_DelKVA && fn_CopyW && fn_CopyA) {
+      static const u16 wsub[] = {'S','o','f','t','w','a','r','e','\\','L','a','n','e','7','S','r','c',0};
+      static const u16 wval[] = {'G','r','e','e','t',0};
+      static const u16 wdat[] = {'H','e','l','l','o',0};
+      CHECK(fn_SetKVW(0x80000001ull, wsub, wval, 1, wdat, sizeof(wdat)) == 0,
+            "RegSetKeyValueW creates subkey and writes REG_SZ");
+      u32 dw = 0x12345678u;
+      CHECK(fn_SetKVA(0x80000001ull, "Software\\Lane7Src", "Num", 4, &dw, 4) == 0,
+            "RegSetKeyValueA writes REG_DWORD");
+
+      // RegCopyTreeA into Software\Lane7Dst
+      void* hdst = nullptr;
+      CHECK(trt_RegCreateKeyExA(0x80000001ull, "Software\\Lane7Dst", 0, nullptr, 0, 0, nullptr, &hdst, nullptr) == 0 && hdst,
+            "create destination key for RegCopyTreeA");
+      CHECK(fn_CopyA(0x80000001ull, "Software\\Lane7Src", (u64)(uintptr_t)hdst) == 0,
+            "RegCopyTreeA copies subtree");
+      u32 got_dw = 0, cb_dw = 4, ty_dw = 0;
+      CHECK(trt_RegQueryValueExA((u64)(uintptr_t)hdst, "Num", nullptr, &ty_dw, (u8*)&got_dw, &cb_dw) == 0 &&
+            got_dw == 0x12345678u, "RegCopyTreeA preserved DWORD value");
+
+      // RegLoadMUIStringW
+      u16 mui[16] = {};
+      u32 mui_cb = 0;
+      CHECK(fn_MUIW((u64)(uintptr_t)hdst, wval, mui, sizeof(mui), &mui_cb, 0, nullptr) == 0 &&
+            mui[0] == 'H' && mui[4] == 'o' && mui[5] == 0,
+            "RegLoadMUIStringW reads wide string value");
+
+      // RegQueryMultipleValuesW & A
+      struct valent { const void* name; u32 len; u32 pad0; uintptr_t ptr; u32 type; u32 pad1; };
+      valent vw[1] = {{wval, 0, 0, 0, 0, 0}};
+      u16 mbufW[32] = {};
+      u32 mszW = sizeof(mbufW);
+      CHECK(fn_QMVW((u64)(uintptr_t)hdst, vw, 1, mbufW, &mszW) == 0 && vw[0].type == 1 && vw[0].len == sizeof(wdat),
+            "RegQueryMultipleValuesW returns value and type");
+      valent va[1] = {{"Num", 0, 0, 0, 0, 0}};
+      char mbufA[32] = {};
+      u32 mszA = sizeof(mbufA);
+      CHECK(fn_QMVA((u64)(uintptr_t)hdst, va, 1, mbufA, &mszA) == 0 && va[0].type == 4 && va[0].len == 4,
+            "RegQueryMultipleValuesA returns DWORD value");
+
+      // RegNotifyChangeKeyValue + Reflection
+      CHECK(fn_Notify((u64)(uintptr_t)hdst, 1, 0xF, nullptr, 0) == 0 &&
+            fn_Notify((u64)(uintptr_t)hdst, 1, 0xF, nullptr, 1) == 87,
+            "RegNotifyChangeKeyValue validates async event");
+      int refl_dis = 0;
+      CHECK(fn_DisRef((u64)(uintptr_t)hdst) == 0 && fn_EnRef((u64)(uintptr_t)hdst) == 0 &&
+            fn_QRef((u64)(uintptr_t)hdst, &refl_dis) == 0 && refl_dis == 1,
+            "Reg*ReflectionKey helpers succeed");
+
+      // RegSetValueW + RegOpenKeyTransactedA + RegDeleteKeyValueW/A + RegDeleteKeyTransactedA/W
+      static const u16 wdef[] = {'D','e','f',0};
+      static const u16 wtmp[] = {'S','o','f','t','w','a','r','e','\\','L','a','n','e','7','T','m','p',0};
+      CHECK(fn_SetVW(0x80000001ull, wtmp, 1, wdef, 0) == 0, "RegSetValueW sets default value");
+      void* hta = nullptr;
+      CHECK(fn_OpenTA(0x80000001ull, "Software\\Lane7Tmp", 0, 1, &hta, nullptr, nullptr) == 0 && hta,
+            "RegOpenKeyTransactedA opens key");
+      if (hta) trt_RegCloseKey((u64)(uintptr_t)hta);
+      CHECK(fn_DelTW(0x80000001ull, wtmp, 0, 0, nullptr, nullptr) == 0, "RegDeleteKeyTransactedW deletes key");
+      CHECK(fn_DelKVW(0x80000001ull, wsub, wval) == 0 &&
+            fn_DelKVA(0x80000001ull, "Software\\Lane7Src", "Num") == 0,
+            "RegDeleteKeyValueW/A remove values");
+      trt_RegCloseKey((u64)(uintptr_t)hdst);
+      CHECK(fn_DelTA(0x80000001ull, "Software\\Lane7Src", 0, 0, nullptr, nullptr) == 0 &&
+            fn_DelTA(0x80000001ull, "Software\\Lane7Dst", 0, 0, nullptr, nullptr) == 0,
+            "RegDeleteKeyTransactedA cleans up keys");
+    }
+
+    // 2. advapi32 Privilege / SID / HWProfileW / FileSecurityA / ETW / CryptoAPI / SystemFunction040/041
+    typedef int (TRT_GUEST_ABI* pfn_GetCurrentHwProfileW)(void*);
+    typedef int (TRT_GUEST_ABI* pfn_LookupPrivW)(const u16*, const void*, u16*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_LookupPrivA)(const char*, const void*, char*, u32*);
+    typedef u32 (TRT_GUEST_ABI* pfn_GetSidLenReq)(u8);
+    typedef int (TRT_GUEST_ABI* pfn_EqualPrefixSid)(const void*, const void*);
+    typedef int (TRT_GUEST_ABI* pfn_IsWellKnownSid)(const void*, u32);
+    typedef int (TRT_GUEST_ABI* pfn_CreateWKSid)(u32, const void*, void*, u32*);
+    typedef u32 (TRT_GUEST_ABI* pfn_RegTraceW)(void*, void*, const void*, u32, void*, const u16*, const u16*, u64*);
+    typedef u32 (TRT_GUEST_ABI* pfn_UnregTrace)(u64);
+    typedef u32 (TRT_GUEST_ABI* pfn_SysFn40)(void*, u32, u32);
+
+    auto fn_HwW   = (pfn_GetCurrentHwProfileW)resolve("advapi32.dll", "GetCurrentHwProfileW");
+    auto fn_LPW   = (pfn_LookupPrivW)resolve("advapi32.dll", "LookupPrivilegeNameW");
+    auto fn_LPA   = (pfn_LookupPrivA)resolve("advapi32.dll", "LookupPrivilegeNameA");
+    auto fn_SidLR = (pfn_GetSidLenReq)resolve("advapi32.dll", "GetSidLengthRequired");
+    auto fn_EqPre = (pfn_EqualPrefixSid)resolve("advapi32.dll", "EqualPrefixSid");
+    auto fn_IsWK  = (pfn_IsWellKnownSid)resolve("advapi32.dll", "IsWellKnownSid");
+    auto fn_CrWK  = (pfn_CreateWKSid)resolve("advapi32.dll", "CreateWellKnownSid");
+    auto fn_RTGW  = (pfn_RegTraceW)resolve("advapi32.dll", "RegisterTraceGuidsW");
+    auto fn_UTG   = (pfn_UnregTrace)resolve("advapi32.dll", "UnregisterTraceGuids");
+    auto fn_SF40  = (pfn_SysFn40)resolve("advapi32.dll", "SystemFunction040");
+    auto fn_SF41  = (pfn_SysFn40)resolve("advapi32.dll", "SystemFunction041");
+
+    CHECK(fn_HwW && fn_LPW && fn_LPA && fn_SidLR && fn_EqPre && fn_IsWK &&
+          fn_RTGW && fn_UTG && fn_SF40 && fn_SF41 &&
+          resolve("advapi32.dll", "GetFileSecurityA") &&
+          resolve("advapi32.dll", "SetFileSecurityA") &&
+          resolve("advapi32.dll", "GetNamedSecurityInfoA") &&
+          resolve("advapi32.dll", "SetNamedSecurityInfoA") &&
+          resolve("advapi32.dll", "RegisterTraceGuidsA") &&
+          resolve("advapi32.dll", "GetTraceLoggerHandle") &&
+          resolve("advapi32.dll", "GetTraceEnableLevel") &&
+          resolve("advapi32.dll", "GetTraceEnableFlags") &&
+          resolve("advapi32.dll", "CryptDuplicateHash") &&
+          resolve("advapi32.dll", "CryptContextAddRef"),
+          "all 20 new advapi32 security/ETW/crypto exports resolve");
+
+    u8 hw[256] = {};
+    CHECK(fn_HwW(hw) == 1 && *(u32*)hw == 1 && *(u16*)(hw + 4) == '{',
+          "GetCurrentHwProfileW populates dock info & GUID");
+    u32 luid_dbg[2] = {20u, 0u};  // SeDebugPrivilege
+    char pnameA[64] = {}; u32 pA = sizeof(pnameA);
+    u16 pnameW[64] = {}; u32 pW = 64;
+    CHECK(fn_LPA(nullptr, luid_dbg, pnameA, &pA) == 1 && strcmp(pnameA, "SeDebugPrivilege") == 0 &&
+          fn_LPW(nullptr, luid_dbg, pnameW, &pW) == 1 && pnameW[0] == 'S' && pnameW[2] == 'D',
+          "LookupPrivilegeNameA/W resolve LUID 20 -> SeDebugPrivilege");
+    CHECK(fn_SidLR(4) == 24, "GetSidLengthRequired(4) == 24");
+    u8 sid1[68] = {}, sid2[68] = {}; u32 s1 = 68, s2 = 68;
+    CHECK(fn_CrWK(1 /*WinWorldSid*/, nullptr, sid1, &s1) == 1 &&
+          fn_CrWK(1 /*WinWorldSid*/, nullptr, sid2, &s2) == 1 &&
+          fn_IsWK(sid1, 1) == 1 && fn_EqPre(sid1, sid2) == 1,
+          "IsWellKnownSid & EqualPrefixSid match WinWorldSid");
+    u64 tr_h = 0;
+    CHECK(fn_RTGW(nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, &tr_h) == 0 &&
+          tr_h != 0 && fn_UTG(tr_h) == 0,
+          "RegisterTraceGuidsW/UnregisterTraceGuids round-trip");
+    u8 mem_buf[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    u8 mem_orig[16]; memcpy(mem_orig, mem_buf, 16);
+    CHECK(fn_SF40(mem_buf, 16, 0) == 0 && memcmp(mem_buf, mem_orig, 16) != 0 &&
+          fn_SF41(mem_buf, 16, 0) == 0 && memcmp(mem_buf, mem_orig, 16) == 0,
+          "SystemFunction040/041 encrypt and decrypt in place");
+
+    // 3. bcrypt.dll: 6 new exports
+    typedef u32 (TRT_GUEST_ABI* pfn_BCryptEnumAlgorithms)(u32, u32*, void**, u32);
+    typedef void (TRT_GUEST_ABI* pfn_BCryptFreeBuffer)(void*);
+    typedef u32 (TRT_GUEST_ABI* pfn_BCryptRegCfg)(void**);
+    typedef u32 (TRT_GUEST_ABI* pfn_BCryptUnregCfg)(void*);
+    auto fn_BCEnum = (pfn_BCryptEnumAlgorithms)resolve("bcrypt.dll", "BCryptEnumAlgorithms");
+    auto fn_BCFree = (pfn_BCryptFreeBuffer)resolve("bcrypt.dll", "BCryptFreeBuffer");
+    auto fn_BCRegC = (pfn_BCryptRegCfg)resolve("bcrypt.dll", "BCryptRegisterConfigChangeNotify");
+    auto fn_BCUnrC = (pfn_BCryptUnregCfg)resolve("bcrypt.dll", "BCryptUnregisterConfigChangeNotify");
+    CHECK(fn_BCEnum && fn_BCFree && fn_BCRegC && fn_BCUnrC &&
+          resolve("bcrypt.dll", "BCryptDuplicateKey") &&
+          resolve("bcrypt.dll", "BCryptDestroySecret"),
+          "all 6 new bcrypt exports resolve");
+    u32 acnt = 0; void* alist = nullptr;
+    CHECK(fn_BCEnum(0, &acnt, &alist, 0) == 0 && acnt == 5 && alist != nullptr,
+          "BCryptEnumAlgorithms returns 5 supported algorithms");
+    fn_BCFree(alist);
+    void* cfg_ev = nullptr;
+    CHECK(fn_BCRegC(&cfg_ev) == 0 && cfg_ev != nullptr && fn_BCUnrC(cfg_ev) == 0,
+          "BCryptRegister/UnregisterConfigChangeNotify round-trip");
+
+    // 4. crypt32.dll: 14 new exports
+    typedef int (TRT_GUEST_ABI* pfn_CryptBinaryToStringW)(const u8*, u32, u32, u16*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_CryptProtectMemory)(void*, u32, u32);
+    typedef void* (TRT_GUEST_ABI* pfn_CertOpenStore)(const char*, u32, void*, u32, const void*);
+    typedef void* (TRT_GUEST_ABI* pfn_CertDupStore)(void*);
+    typedef int (TRT_GUEST_ABI* pfn_CertCtrlStore)(void*, u32, u32, const void*);
+    typedef int (TRT_GUEST_ABI* pfn_CertCloseStore)(void*, u32);
+    typedef void* (TRT_GUEST_ABI* pfn_CryptMemAlloc)(u32);
+    typedef void* (TRT_GUEST_ABI* pfn_CryptMemRealloc)(void*, u32);
+    typedef void (TRT_GUEST_ABI* pfn_CryptMemFree)(void*);
+    typedef int (TRT_GUEST_ABI* pfn_CryptHashCertificate)(void*, u32, u32, const u8*, u32, u8*, u32*);
+
+    auto fn_Bin2W = (pfn_CryptBinaryToStringW)resolve("crypt32.dll", "CryptBinaryToStringW");
+    auto fn_ProtM = (pfn_CryptProtectMemory)resolve("crypt32.dll", "CryptProtectMemory");
+    auto fn_UnprM = (pfn_CryptProtectMemory)resolve("crypt32.dll", "CryptUnprotectMemory");
+    auto fn_COpen = (pfn_CertOpenStore)resolve("crypt32.dll", "CertOpenStore");
+    auto fn_CDup  = (pfn_CertDupStore)resolve("crypt32.dll", "CertDuplicateStore");
+    auto fn_CCtrl = (pfn_CertCtrlStore)resolve("crypt32.dll", "CertControlStore");
+    auto fn_CCls  = (pfn_CertCloseStore)resolve("crypt32.dll", "CertCloseStore");
+    auto fn_MAlc  = (pfn_CryptMemAlloc)resolve("crypt32.dll", "CryptMemAlloc");
+    auto fn_MRea  = (pfn_CryptMemRealloc)resolve("crypt32.dll", "CryptMemRealloc");
+    auto fn_MFre  = (pfn_CryptMemFree)resolve("crypt32.dll", "CryptMemFree");
+    auto fn_HashC = (pfn_CryptHashCertificate)resolve("crypt32.dll", "CryptHashCertificate");
+
+    CHECK(fn_Bin2W && fn_ProtM && fn_UnprM && fn_CDup && fn_CCtrl &&
+          fn_MAlc && fn_MRea && fn_MFre && fn_HashC &&
+          resolve("crypt32.dll", "CryptEncodeObjectEx") &&
+          resolve("crypt32.dll", "CertDeleteCertificateFromStore") &&
+          resolve("crypt32.dll", "CertCompareCertificate") &&
+          resolve("crypt32.dll", "CertCompareCertificateName") &&
+          resolve("crypt32.dll", "CertVerifyTimeValidity"),
+          "all 14 new crypt32 exports resolve");
+
+    const u8 raw3[3] = {'a', 'b', 'c'};
+    u16 b64w[16] = {}; u32 b64len = 16;
+    CHECK(fn_Bin2W(raw3, 3, 0x40000001u /*BASE64|NOCRLF*/, b64w, &b64len) == 1 &&
+          b64len == 4 && b64w[0] == 'Y' && b64w[1] == 'W' && b64w[2] == 'J' && b64w[3] == 'j',
+          "CryptBinaryToStringW encodes Base64");
+    u8 pmem[32]; for (u32 i = 0; i < 32; ++i) pmem[i] = (u8)(i * 7 + 3);
+    u8 pmem_orig[32]; memcpy(pmem_orig, pmem, 32);
+    CHECK(fn_ProtM(pmem, 32, 0) == 1 && memcmp(pmem, pmem_orig, 32) != 0 &&
+          fn_UnprM(pmem, 32, 0) == 1 && memcmp(pmem, pmem_orig, 32) == 0,
+          "CryptProtectMemory/CryptUnprotectMemory AES-128-CBC round-trip");
+    void* cst = fn_COpen((const char*)(uintptr_t)2 /*CERT_STORE_PROV_MEMORY*/, 0, nullptr, 0, nullptr);
+    CHECK(cst != nullptr && fn_CDup(cst) == cst && fn_CCtrl(cst, 0, 1, nullptr) == 1 &&
+          fn_CCls(cst, 0) == 1 && fn_CCls(cst, 0) == 1,
+          "CertDuplicateStore/CertControlStore/CertCloseStore refcounted round-trip");
+    void* cm = fn_MAlc(16);
+    cm = fn_MRea(cm, 64);
+    CHECK(cm != nullptr, "CryptMemAlloc/CryptMemRealloc succeed");
+    fn_MFre(cm);
+    u8 digest[32] = {}; u32 dlen = 32;
+    CHECK(fn_HashC(nullptr, 0x800Cu /*CALG_SHA_256*/, 0, raw3, 3, digest, &dlen) == 1 &&
+          dlen == 32 && digest[0] == 0xBA && digest[1] == 0x78 && digest[2] == 0x16 && digest[3] == 0xBF,
+          "CryptHashCertificate computes exact SHA-256('abc')");
+
+    // 5. ktmw32.dll: 5 new exports
+    typedef void* (TRT_STDCALL* pfn_CreateTx)(void*, const void*, u32, u32, u32, u32, const u16*);
+    typedef void* (TRT_STDCALL* pfn_OpenTx)(u32, const void*);
+    typedef int (TRT_STDCALL* pfn_GetTxId)(void*, void*);
+    typedef int (TRT_STDCALL* pfn_GetTxInfo)(void*, u32*, u32*, u32*, u32*, u32, u16*);
+    typedef int (TRT_STDCALL* pfn_SetTxInfo)(void*, u32, u32, u32, const u16*);
+    typedef int (TRT_STDCALL* pfn_CommitTxAsync)(void*);
+    auto fn_CrTx = (pfn_CreateTx)resolve("ktmw32.dll", "CreateTransaction");
+    auto fn_OpTx = (pfn_OpenTx)resolve("ktmw32.dll", "OpenTransaction");
+    auto fn_IdTx = (pfn_GetTxId)resolve("ktmw32.dll", "GetTransactionId");
+    auto fn_GtTx = (pfn_GetTxInfo)resolve("ktmw32.dll", "GetTransactionInformation");
+    auto fn_StTx = (pfn_SetTxInfo)resolve("ktmw32.dll", "SetTransactionInformation");
+    auto fn_CmTA = (pfn_CommitTxAsync)resolve("ktmw32.dll", "CommitTransactionAsync");
+    CHECK(fn_CrTx && fn_OpTx && fn_IdTx && fn_GtTx && fn_StTx && fn_CmTA &&
+          resolve("ktmw32.dll", "RollbackTransactionAsync"),
+          "all 5 new ktmw32 exports resolve");
+    static const u16 txdesc1[] = {'L','a','n','e','7',0};
+    static const u16 txdesc2[] = {'U','p','d',0};
+    void* tx = fn_CrTx(nullptr, nullptr, 0, 1, 2, 5000, txdesc1);
+    u8 guid[16] = {};
+    u32 outc = 0, isol = 0, isofl = 0, tout = 0; u16 dgot[16] = {};
+    CHECK(tx != (void*)(uintptr_t)~0ull && fn_IdTx(tx, guid) == 1 &&
+          fn_OpTx(0, guid) == tx &&
+          fn_GtTx(tx, &outc, &isol, &isofl, &tout, sizeof(dgot), dgot) == 1 &&
+          outc == 1 && isol == 1 && tout == 5000 && dgot[0] == 'L' &&
+          fn_StTx(tx, 3, 4, 9000, txdesc2) == 1 &&
+          fn_CmTA(tx) == 1 &&
+          fn_GtTx(tx, &outc, &isol, &isofl, &tout, sizeof(dgot), dgot) == 1 &&
+          outc == 2 && isol == 3 && tout == 9000 && dgot[0] == 'U',
+          "ktmw32 OpenTransaction/Get&SetTransactionInformation/CommitTransactionAsync round-trip");
+  }
+
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;
 }

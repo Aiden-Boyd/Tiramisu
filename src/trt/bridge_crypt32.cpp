@@ -1317,6 +1317,79 @@ u32 TRT_GUEST_ABI trt_BCryptDeriveKeyPBKDF2(void* alg, const u8* password,
   return 0;
 }
 
+
+void TRT_GUEST_ABI trt_BCryptFreeBuffer(void* buf) {
+  free(buf);
+}
+
+u32 TRT_GUEST_ABI trt_BCryptEnumAlgorithms(u32 alg_ops, u32* alg_count,
+                                           void** alg_list, u32 flags) {
+  (void)flags;
+  if (!alg_count || !alg_list) return 0xC000000Du;
+  struct alg_desc { const char* name; u32 op_bit; u32 cls; };
+  static const alg_desc k_algs[] = {
+      {"AES",    0x00000001u, 1u},
+      {"SHA256", 0x00000002u, 2u},
+      {"SHA1",   0x00000002u, 2u},
+      {"MD5",    0x00000002u, 2u},
+      {"RNG",    0x00000020u, 6u},
+  };
+  std::vector<const alg_desc*> matched;
+  for (const auto& a : k_algs) {
+    if (alg_ops == 0 || (alg_ops & a.op_bit) != 0) matched.push_back(&a);
+  }
+  const size_t n = matched.size();
+  size_t str_bytes = 0;
+  for (const auto* a : matched) str_bytes += (strlen(a->name) + 1) * 2;
+  u8* blk = (u8*)calloc(1, n * 16 + str_bytes + 16);
+  if (!blk) return 0xC0000017u;
+  u8* sptr = blk + n * 16;
+  for (size_t i = 0; i < n; ++i) {
+    const char* nm = matched[i]->name;
+    const size_t slen = strlen(nm);
+    u16* dst = (u16*)sptr;
+    for (size_t j = 0; j <= slen; ++j) dst[j] = (u16)(u8)nm[j];
+    const uintptr_t p = (uintptr_t)dst;
+    const u32 cls = matched[i]->cls;
+    const u32 fl = 0;
+    memcpy(blk + i * 16 + 0, &p, 8);
+    memcpy(blk + i * 16 + 8, &cls, 4);
+    memcpy(blk + i * 16 + 12, &fl, 4);
+    sptr += (slen + 1) * 2;
+  }
+  *alg_count = (u32)n;
+  *alg_list = blk;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_BCryptDuplicateKey(void* key, void** new_key,
+                                         u8* key_obj, u32 cb_key_obj,
+                                         u32 flags) {
+  (void)key_obj; (void)cb_key_obj; (void)flags;
+  if (!new_key) return 0xC000000Du;
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (!k) return 0xC0000008u;
+  auto* dup = new bcrypt_key_obj(*k);
+  *new_key = dup;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_BCryptDestroySecret(void* secret) {
+  if (!secret) return 0xC0000008u;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_BCryptRegisterConfigChangeNotify(void** hevent) {
+  if (!hevent) return 0xC000000Du;
+  *hevent = (void*)(uintptr_t)0xBC900001u;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_BCryptUnregisterConfigChangeNotify(void* hevent) {
+  (void)hevent;
+  return 0;
+}
+
 int trt_bridge_register_bcrypt(void) {
   static const trt_named_fn k_bcrypt_fns[] = {
       {"BCryptOpenAlgorithmProvider", (void*)&trt_BCryptOpenAlgorithmProvider},
@@ -1337,6 +1410,14 @@ int trt_bridge_register_bcrypt(void) {
       {"BCryptDecrypt", (void*)&trt_BCryptDecrypt},
       {"BCryptDuplicateHash", (void*)&trt_BCryptDuplicateHash},
       {"BCryptDeriveKeyPBKDF2", (void*)&trt_BCryptDeriveKeyPBKDF2},
+      {"BCryptFreeBuffer", (void*)&trt_BCryptFreeBuffer},
+      {"BCryptEnumAlgorithms", (void*)&trt_BCryptEnumAlgorithms},
+      {"BCryptDuplicateKey", (void*)&trt_BCryptDuplicateKey},
+      {"BCryptDestroySecret", (void*)&trt_BCryptDestroySecret},
+      {"BCryptRegisterConfigChangeNotify",
+       (void*)&trt_BCryptRegisterConfigChangeNotify},
+      {"BCryptUnregisterConfigChangeNotify",
+       (void*)&trt_BCryptUnregisterConfigChangeNotify},
   };
   trt_module_register("bcrypt.dll", TRT_ROUTE_BUILTIN, k_bcrypt_fns,
                       (int)(sizeof(k_bcrypt_fns) / sizeof(k_bcrypt_fns[0])));
@@ -1934,6 +2015,7 @@ struct cert_context;
 struct cert_store {
   std::vector<cert_context*> certs;
   std::string name;
+  u32 refcount = 1;
 };
 
 struct cert_context {
@@ -2525,6 +2607,10 @@ int TRT_GUEST_ABI crypt_CertCloseStore(void* store, u32 flags) {
   (void)flags;
   if (!store) return 1;
   cert_store* st = (cert_store*)store;
+  if (st->refcount > 1) {
+    --st->refcount;
+    return 1;
+  }
   // The store holds one reference on each cert. Move the vector out so
   // the releases below cannot mutate the vector while we iterate it.
   std::vector<cert_context*> certs = std::move(st->certs);
@@ -3829,6 +3915,228 @@ int TRT_GUEST_ABI crypt_PFXVerifyPassword(const void* pfx,
   return 0;
 }
 
+
+// ============================================================================
+// Wine POSIX-to-MSIX completion batch (crypt32)
+// ============================================================================
+
+int TRT_GUEST_ABI crypt_CryptBinaryToStringW(const u8* bin, u32 cb_bin,
+                                             u32 flags, u16* str, u32* pcch) {
+  if (!pcch || (!bin && cb_bin > 0)) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  u32 need = 0;
+  if (!crypt_CryptBinaryToStringA(bin, cb_bin, flags, nullptr, &need)) return 0;
+  if (!str) {
+    *pcch = need;
+    return 1;
+  }
+  if (*pcch < need) {
+    *pcch = need;
+    trt_SetLastError(234);
+    return 0;
+  }
+  std::vector<char> tmp(need);
+  u32 got = need;
+  if (!crypt_CryptBinaryToStringA(bin, cb_bin, flags, tmp.data(), &got))
+    return 0;
+  for (u32 i = 0; i <= got; ++i) str[i] = (u16)(u8)tmp[i];
+  *pcch = got;
+  return 1;
+}
+
+int TRT_GUEST_ABI crypt_CryptEncodeObjectEx(u32 encoding,
+                                            const char* struct_type,
+                                            const void* pv, u32 flags,
+                                            const void* encode_para,
+                                            void* out, u32* out_len) {
+  (void)encode_para;
+  if (!out_len) { trt_SetLastError(87); return 0; }
+  const bool alloc_flag = (flags & 0x00008000u) != 0;
+  if (!alloc_flag) {
+    return crypt_CryptEncodeObject(encoding, struct_type, pv, (u8*)out, out_len);
+  }
+  if (!out) { trt_SetLastError(87); return 0; }
+  u32 need = 0;
+  if (!crypt_CryptEncodeObject(encoding, struct_type, pv, nullptr, &need))
+    return 0;
+  u8* buf = (u8*)trt_LocalAlloc(0, need ? need : 1u);
+  if (!buf) { trt_SetLastError(8); return 0; }
+  u32 got = need;
+  if (!crypt_CryptEncodeObject(encoding, struct_type, pv, buf, &got)) {
+    trt_LocalFree(buf);
+    return 0;
+  }
+  *(void**)out = buf;
+  *out_len = got;
+  return 1;
+}
+
+static void crypt_mem_aes_cbc(u8* data, u32 cb, bool encrypt) {
+  static const u8 k_mem_key[16] = {
+      0x54, 0x49, 0x52, 0x41, 0x4D, 0x49, 0x53, 0x55,
+      0x4D, 0x53, 0x49, 0x58, 0x43, 0x52, 0x59, 0x50};
+  static const u8 k_mem_iv[16] = {
+      0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93,
+      0x23, 0x84, 0x62, 0x64, 0x33, 0x83, 0x27, 0x95};
+  const aes_key ek = aes_expand(k_mem_key, 16);
+  u8 chain[16];
+  memcpy(chain, k_mem_iv, 16);
+  for (u32 off = 0; off + 16 <= cb; off += 16) {
+    u8 blk[16], out[16];
+    memcpy(blk, data + off, 16);
+    if (encrypt) {
+      for (int i = 0; i < 16; ++i) blk[i] ^= chain[i];
+      aes_encrypt_block(ek, blk, out);
+      memcpy(chain, out, 16);
+    } else {
+      aes_decrypt_block(ek, blk, out);
+      for (int i = 0; i < 16; ++i) out[i] ^= chain[i];
+      memcpy(chain, blk, 16);
+    }
+    memcpy(data + off, out, 16);
+  }
+}
+
+int TRT_GUEST_ABI crypt_CryptProtectMemory(void* data, u32 cb_data, u32 flags) {
+  (void)flags;
+  if (!data || cb_data == 0 || (cb_data & 15u) != 0) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  crypt_mem_aes_cbc((u8*)data, cb_data, true);
+  return 1;
+}
+
+int TRT_GUEST_ABI crypt_CryptUnprotectMemory(void* data, u32 cb_data, u32 flags) {
+  (void)flags;
+  if (!data || cb_data == 0 || (cb_data & 15u) != 0) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  crypt_mem_aes_cbc((u8*)data, cb_data, false);
+  return 1;
+}
+
+int TRT_GUEST_ABI crypt_CertDeleteCertificateFromStore(const void* cert_ctx) {
+  if (!cert_ctx) { trt_SetLastError(87); return 0; }
+  cert_context* ctx = (cert_context*)((u8*)cert_ctx -
+                                      offsetof(cert_context, guest));
+  if (ctx->store) {
+    auto& v = ctx->store->certs;
+    auto it = std::find(v.begin(), v.end(), ctx);
+    if (it != v.end()) {
+      v.erase(it);
+      ctx->store = nullptr;
+      ctx->guest.hCertStore = nullptr;
+      cert_context_release(ctx);
+    }
+  }
+  cert_context_release(ctx);
+  return 1;
+}
+
+void* TRT_GUEST_ABI crypt_CertDuplicateStore(void* store) {
+  if (!store) return nullptr;
+  cert_store* st = (cert_store*)store;
+  ++st->refcount;
+  return store;
+}
+
+int TRT_GUEST_ABI crypt_CertControlStore(void* store, u32 flags, u32 ctrl_type,
+                                         const void* ctrl_para) {
+  (void)flags; (void)ctrl_type; (void)ctrl_para;
+  if (!store) { trt_SetLastError(6); return 0; }
+  return 1;
+}
+
+int TRT_GUEST_ABI crypt_CertCompareCertificateName(u32 encoding,
+                                                   const void* name1,
+                                                   const void* name2) {
+  (void)encoding;
+  if (!name1 || !name2) return 0;
+  const auto* a = (const win_crypt_blob*)name1;
+  const auto* b = (const win_crypt_blob*)name2;
+  if (a->cbData != b->cbData) return 0;
+  if (a->cbData == 0) return 1;
+  if (!a->pbData || !b->pbData) return 0;
+  return memcmp(a->pbData, b->pbData, a->cbData) == 0 ? 1 : 0;
+}
+
+int TRT_GUEST_ABI crypt_CertCompareCertificate(u32 encoding, const void* info1,
+                                               const void* info2) {
+  if (!info1 || !info2) return 0;
+  const auto* a = (const win_cert_info*)info1;
+  const auto* b = (const win_cert_info*)info2;
+  if (!crypt_CertCompareCertificateName(encoding, &a->Issuer, &b->Issuer))
+    return 0;
+  if (a->SerialNumber.cbData != b->SerialNumber.cbData) return 0;
+  if (a->SerialNumber.cbData == 0) return 1;
+  if (!a->SerialNumber.pbData || !b->SerialNumber.pbData) return 0;
+  return memcmp(a->SerialNumber.pbData, b->SerialNumber.pbData,
+                a->SerialNumber.cbData) == 0 ? 1 : 0;
+}
+
+int TRT_GUEST_ABI crypt_CertVerifyTimeValidity(const void* time_to_verify,
+                                               const void* cert_info_ptr) {
+  if (!cert_info_ptr) return 0;
+  const auto* ci = (const win_cert_info*)cert_info_ptr;
+  u64 now_ft = 0;
+  if (time_to_verify) {
+    memcpy(&now_ft, time_to_verify, 8);
+  } else {
+    const u64 unix_s = (u64)time(nullptr);
+    now_ft = (unix_s + 11644473600ull) * 10000000ull;
+  }
+  if (ci->NotBefore && now_ft < ci->NotBefore) return -1;
+  if (ci->NotAfter && now_ft > ci->NotAfter) return 1;
+  return 0;
+}
+
+void* TRT_GUEST_ABI crypt_CryptMemAlloc(u32 cb) {
+  return malloc(cb ? cb : 1u);
+}
+
+void* TRT_GUEST_ABI crypt_CryptMemRealloc(void* pv, u32 cb) {
+  return realloc(pv, cb ? cb : 1u);
+}
+
+void TRT_GUEST_ABI crypt_CryptMemFree(void* pv) {
+  free(pv);
+}
+
+int TRT_GUEST_ABI crypt_CryptHashCertificate(void* hprov, u32 alg_id, u32 flags,
+                                             const u8* encoded, u32 cb_encoded,
+                                             u8* hash_out, u32* pcb_hash) {
+  (void)hprov; (void)flags;
+  if (!pcb_hash || (!encoded && cb_encoded > 0)) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  u32 alg = TRT_HASH_SHA1;
+  if (alg_id == 0x8003u) alg = TRT_HASH_MD5;
+  else if (alg_id == 0x8004u || alg_id == 0) alg = TRT_HASH_SHA1;
+  else if (alg_id == 0x800Cu) alg = TRT_HASH_SHA256;
+  else { trt_SetLastError(0x80090008u); return 0; }
+  const u32 dlen = trt_hash_digest_len(alg);
+  if (!hash_out) {
+    *pcb_hash = dlen;
+    return 1;
+  }
+  if (*pcb_hash < dlen) {
+    *pcb_hash = dlen;
+    trt_SetLastError(234);
+    return 0;
+  }
+  trt_hash_ctx ctx{};
+  trt_hash_init(&ctx, alg);
+  if (cb_encoded > 0) trt_hash_update(&ctx, encoded, cb_encoded);
+  trt_hash_final(&ctx, hash_out);
+  *pcb_hash = dlen;
+  return 1;
+}
+
 int trt_bridge_register_crypt32(void) {
   static const trt_named_fn k_fns[] = {
       {"CertOpenSystemStoreW", (void*)&crypt_CertOpenSystemStoreW},
@@ -3879,6 +4187,22 @@ int trt_bridge_register_crypt32(void) {
       {"PFXImportCertStore", (void*)&crypt_PFXImportCertStore},
       {"PFXIsPFXBlob", (void*)&crypt_PFXIsPFXBlob},
       {"PFXVerifyPassword", (void*)&crypt_PFXVerifyPassword},
+      // Wine POSIX-to-MSIX completion batch (Lane 7)
+      {"CryptBinaryToStringW", (void*)&crypt_CryptBinaryToStringW},
+      {"CryptEncodeObjectEx", (void*)&crypt_CryptEncodeObjectEx},
+      {"CryptProtectMemory", (void*)&crypt_CryptProtectMemory},
+      {"CryptUnprotectMemory", (void*)&crypt_CryptUnprotectMemory},
+      {"CertDeleteCertificateFromStore",
+       (void*)&crypt_CertDeleteCertificateFromStore},
+      {"CertDuplicateStore", (void*)&crypt_CertDuplicateStore},
+      {"CertControlStore", (void*)&crypt_CertControlStore},
+      {"CertCompareCertificate", (void*)&crypt_CertCompareCertificate},
+      {"CertCompareCertificateName", (void*)&crypt_CertCompareCertificateName},
+      {"CertVerifyTimeValidity", (void*)&crypt_CertVerifyTimeValidity},
+      {"CryptMemAlloc", (void*)&crypt_CryptMemAlloc},
+      {"CryptMemRealloc", (void*)&crypt_CryptMemRealloc},
+      {"CryptMemFree", (void*)&crypt_CryptMemFree},
+      {"CryptHashCertificate", (void*)&crypt_CryptHashCertificate},
   };
   trt_module_register("crypt32.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

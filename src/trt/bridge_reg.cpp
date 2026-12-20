@@ -3954,6 +3954,543 @@ int TRT_GUEST_ABI trt_AddConditionalAce(void* acl, u32 revision, u32 ace_flags,
   return 1;
 }
 
+
+// ============================================================================
+// Wine POSIX-to-MSIX completion batch (advapi32 registry/SID/priv/ETW/crypto)
+// ============================================================================
+
+static int reg_copy_tree_recursive(reg_key* src, reg_key* dst, int depth) {
+  if (!src || !dst || depth > 32) return REG_SUCCESS;
+  for (reg_value* v = src->values; v; v = v->next) {
+    set_value(dst, v->name, v->type, v->data, v->size);
+  }
+  std::vector<reg_key*> kids;
+  for (reg_key* c = src->child; c; c = c->next_sibling) {
+    if (c == dst) continue;
+    kids.push_back(c);
+  }
+  for (reg_key* c : kids) {
+    reg_key* dc = open_path(dst, c->name, true);
+    if (!dc) return REG_ERROR_NOT_ENOUGH_MEMORY;
+    const int rc = reg_copy_tree_recursive(c, dc, depth + 1);
+    if (rc != REG_SUCCESS) return rc;
+  }
+  return REG_SUCCESS;
+}
+
+int TRT_GUEST_ABI trt_RegSetKeyValueW(u64 hkey, const u16* subkey,
+                                      const u16* value_name, u32 type,
+                                      const void* data, u32 cbData) {
+  if (subkey && subkey[0]) {
+    void* sk = nullptr;
+    const int rc = trt_RegCreateKeyExW(hkey, subkey, 0, nullptr, 0, 0, nullptr,
+                                       &sk, nullptr);
+    if (rc != REG_SUCCESS || !sk)
+      return rc != REG_SUCCESS ? rc : REG_ERROR_INVALID_HANDLE;
+    const u64 hk = (u64)(uintptr_t)sk;
+    const int wrc = trt_RegSetValueExW(hk, value_name, 0, type,
+                                       (const u8*)data, cbData);
+    trt_RegCloseKey(hk);
+    return wrc;
+  }
+  return trt_RegSetValueExW(hkey, value_name, 0, type, (const u8*)data, cbData);
+}
+
+int TRT_GUEST_ABI trt_RegSetKeyValueA(u64 hkey, const char* subkey,
+                                      const char* value_name, u32 type,
+                                      const void* data, u32 cbData) {
+  if (subkey && subkey[0]) {
+    void* sk = nullptr;
+    const int rc = trt_RegCreateKeyExA(hkey, subkey, 0, nullptr, 0, 0, nullptr,
+                                       &sk, nullptr);
+    if (rc != REG_SUCCESS || !sk)
+      return rc != REG_SUCCESS ? rc : REG_ERROR_INVALID_HANDLE;
+    const u64 hk = (u64)(uintptr_t)sk;
+    const int wrc = trt_RegSetValueExA(hk, value_name, 0, type,
+                                       (const u8*)data, cbData);
+    trt_RegCloseKey(hk);
+    return wrc;
+  }
+  return trt_RegSetValueExA(hkey, value_name, 0, type, (const u8*)data, cbData);
+}
+
+int TRT_GUEST_ABI trt_RegDeleteKeyValueW(u64 hkey, const u16* subkey,
+                                         const u16* value_name) {
+  if (subkey && subkey[0]) {
+    void* sk = nullptr;
+    const int rc = trt_RegOpenKeyExW(hkey, subkey, 0, 0, &sk);
+    if (rc != REG_SUCCESS || !sk)
+      return rc != REG_SUCCESS ? rc : REG_ERROR_FILE_NOT_FOUND;
+    const u64 hk = (u64)(uintptr_t)sk;
+    const int drc = trt_RegDeleteValueW(hk, value_name);
+    trt_RegCloseKey(hk);
+    return drc;
+  }
+  return trt_RegDeleteValueW(hkey, value_name);
+}
+
+int TRT_GUEST_ABI trt_RegDeleteKeyValueA(u64 hkey, const char* subkey,
+                                         const char* value_name) {
+  if (subkey && subkey[0]) {
+    void* sk = nullptr;
+    const int rc = trt_RegOpenKeyExA(hkey, subkey, 0, 0, &sk);
+    if (rc != REG_SUCCESS || !sk)
+      return rc != REG_SUCCESS ? rc : REG_ERROR_FILE_NOT_FOUND;
+    const u64 hk = (u64)(uintptr_t)sk;
+    const int drc = trt_RegDeleteValueA(hk, value_name);
+    trt_RegCloseKey(hk);
+    return drc;
+  }
+  return trt_RegDeleteValueA(hkey, value_name);
+}
+
+int TRT_GUEST_ABI trt_RegCopyTreeW(u64 hkey_src, const u16* subkey,
+                                   u64 hkey_dest) {
+  load_hive();
+  reg_key* src = key_for_handle(hkey_src);
+  reg_key* dst = key_for_handle(hkey_dest);
+  if (!src || !dst) return REG_ERROR_INVALID_HANDLE;
+  if (subkey && subkey[0]) {
+    char path[256];
+    reg_to_utf8(subkey, path, sizeof(path));
+    src = open_path(src, path, false);
+    if (!src) return REG_ERROR_FILE_NOT_FOUND;
+  }
+  if (src == dst) return REG_SUCCESS;
+  const int rc = reg_copy_tree_recursive(src, dst, 0);
+  if (rc == REG_SUCCESS) write_hive();
+  return rc;
+}
+
+int TRT_GUEST_ABI trt_RegCopyTreeA(u64 hkey_src, const char* subkey,
+                                   u64 hkey_dest) {
+  u16 wsub[256];
+  if (subkey) ascii_to_u16(subkey, wsub, 256);
+  return trt_RegCopyTreeW(hkey_src, subkey ? wsub : nullptr, hkey_dest);
+}
+
+int TRT_GUEST_ABI trt_RegNotifyChangeKeyValue(u64 hkey, int watch_subtree,
+                                              u32 notify_filter, void* hevent,
+                                              int async) {
+  (void)watch_subtree; (void)notify_filter;
+  if (!key_for_handle(hkey)) return REG_ERROR_INVALID_HANDLE;
+  if (async && !hevent) return 87;  // ERROR_INVALID_PARAMETER
+  return REG_SUCCESS;
+}
+
+int TRT_GUEST_ABI trt_RegSetValueW(u64 hkey, const u16* subkey, u32 type,
+                                   const u16* data, u32 cbData) {
+  void* key = nullptr;
+  const int rc = trt_RegCreateKeyExW(hkey, subkey, 0, nullptr, 0, 0, nullptr,
+                                     &key, nullptr);
+  if (rc != REG_SUCCESS || !key)
+    return rc != REG_SUCCESS ? rc : REG_ERROR_INVALID_HANDLE;
+  const u64 hk = (u64)(uintptr_t)key;
+  static const u16 k_default[] = {'(', 'D', 'e', 'f', 'a', 'u', 'l', 't', ')', 0};
+  u32 bytes = cbData;
+  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ) && data && bytes == 0) {
+    u32 n = 0;
+    while (data[n]) ++n;
+    bytes = (n + 1) * 2;
+  }
+  const int out_rc = trt_RegSetValueExW(hk, k_default, 0, type,
+                                        (const u8*)data, bytes);
+  trt_RegCloseKey(hk);
+  return out_rc;
+}
+
+int TRT_GUEST_ABI trt_RegOpenKeyTransactedA(u64 hkey, const char* subkey,
+                                            u32 options, u32 sam, void** out,
+                                            void* tx, void* ext) {
+  (void)tx; (void)ext;
+  return trt_RegOpenKeyExA(hkey, subkey, options, sam, out);
+}
+
+int TRT_GUEST_ABI trt_RegDeleteKeyTransactedW(u64 hkey, const u16* subkey,
+                                              u32 sam, u32 reserved, void* tx,
+                                              void* ext) {
+  (void)tx; (void)ext;
+  return trt_RegDeleteKeyExW(hkey, subkey, sam, reserved);
+}
+
+int TRT_GUEST_ABI trt_RegDeleteKeyTransactedA(u64 hkey, const char* subkey,
+                                              u32 sam, u32 reserved, void* tx,
+                                              void* ext) {
+  (void)tx; (void)ext;
+  return trt_RegDeleteKeyExA(hkey, subkey, sam, reserved);
+}
+
+// VALENTW / VALENTA layout (x64):
+//   +0  const u16*/char* ve_valuename (8)
+//   +8  u32 ve_valuelen (4)
+//   +12 u32 pad (4)
+//   +16 uintptr_t ve_valueptr (8)
+//   +24 u32 ve_type (4)
+//   +28 u32 pad (4)  -> sizeof = 32
+int TRT_GUEST_ABI trt_RegQueryMultipleValuesW(u64 hkey, void* val_list,
+                                              u32 num_vals, u16* val_buf,
+                                              u32* tot_size) {
+  if (!tot_size || (num_vals > 0 && !val_list)) return 87;
+  load_hive();
+  reg_key* key = key_for_handle(hkey);
+  if (!key) return REG_ERROR_INVALID_HANDLE;
+  u8* entries = (u8*)val_list;
+  u32 need = 0;
+  for (u32 i = 0; i < num_vals; ++i) {
+    const u16* vname_w = nullptr;
+    memcpy(&vname_w, entries + i * 32, 8);
+    char vname[128];
+    reg_to_utf8(vname_w, vname, sizeof(vname));
+    reg_value* v = find_value(key, vname);
+    if (!v) return REG_ERROR_FILE_NOT_FOUND;
+    need += v->size;
+  }
+  if (!val_buf || *tot_size < need) {
+    *tot_size = need;
+    return 234;  // ERROR_MORE_DATA
+  }
+  u8* out = (u8*)val_buf;
+  u32 off = 0;
+  for (u32 i = 0; i < num_vals; ++i) {
+    const u16* vname_w = nullptr;
+    memcpy(&vname_w, entries + i * 32, 8);
+    char vname[128];
+    reg_to_utf8(vname_w, vname, sizeof(vname));
+    reg_value* v = find_value(key, vname);
+    if (v->size > 0 && v->data) memcpy(out + off, v->data, v->size);
+    const u32 vlen = v->size;
+    const uintptr_t vptr = (uintptr_t)(out + off);
+    const u32 vtype = v->type;
+    memcpy(entries + i * 32 + 8, &vlen, 4);
+    memcpy(entries + i * 32 + 16, &vptr, 8);
+    memcpy(entries + i * 32 + 24, &vtype, 4);
+    off += v->size;
+  }
+  *tot_size = off;
+  return REG_SUCCESS;
+}
+
+int TRT_GUEST_ABI trt_RegQueryMultipleValuesA(u64 hkey, void* val_list,
+                                              u32 num_vals, char* val_buf,
+                                              u32* tot_size) {
+  if (!tot_size || (num_vals > 0 && !val_list)) return 87;
+  load_hive();
+  reg_key* key = key_for_handle(hkey);
+  if (!key) return REG_ERROR_INVALID_HANDLE;
+  u8* entries = (u8*)val_list;
+  u32 need = 0;
+  for (u32 i = 0; i < num_vals; ++i) {
+    const char* vname = nullptr;
+    memcpy(&vname, entries + i * 32, 8);
+    u32 cb = 0;
+    const int rc = trt_RegQueryValueExA(hkey, vname, nullptr, nullptr, nullptr, &cb);
+    if (rc != REG_SUCCESS) return rc;
+    need += cb;
+  }
+  if (!val_buf || *tot_size < need) {
+    *tot_size = need;
+    return 234;  // ERROR_MORE_DATA
+  }
+  u8* out = (u8*)val_buf;
+  u32 off = 0;
+  for (u32 i = 0; i < num_vals; ++i) {
+    const char* vname = nullptr;
+    memcpy(&vname, entries + i * 32, 8);
+    u32 ty = 0;
+    u32 cb = *tot_size - off;
+    const int rc = trt_RegQueryValueExA(hkey, vname, nullptr, &ty, out + off, &cb);
+    if (rc != REG_SUCCESS) return rc;
+    const uintptr_t vptr = (uintptr_t)(out + off);
+    memcpy(entries + i * 32 + 8, &cb, 4);
+    memcpy(entries + i * 32 + 16, &vptr, 8);
+    memcpy(entries + i * 32 + 24, &ty, 4);
+    off += cb;
+  }
+  *tot_size = off;
+  return REG_SUCCESS;
+}
+
+int TRT_GUEST_ABI trt_RegLoadMUIStringW(u64 hkey, const u16* value,
+                                        u16* out_buf, u32 cb_out, u32* pcb_data,
+                                        u32 flags, const u16* directory) {
+  (void)directory;
+  if (!key_for_handle(hkey)) return REG_ERROR_INVALID_HANDLE;
+  u32 ty = 0;
+  u32 cb = 0;
+  const int qrc = trt_RegQueryValueExW(hkey, value, nullptr, &ty, nullptr, &cb);
+  if (qrc != REG_SUCCESS) return qrc;
+  if (ty != TRT_REG_SZ && ty != TRT_REG_EXPAND_SZ) return 13;  // ERROR_INVALID_DATA
+  if (pcb_data) *pcb_data = cb;
+  if (!out_buf || cb_out < cb) {
+    if ((flags & 1u) && out_buf && cb_out >= 2) {  // REG_MUI_STRING_TRUNCATE
+      std::vector<u8> tmp(cb);
+      u32 got = cb;
+      if (trt_RegQueryValueExW(hkey, value, nullptr, &ty, tmp.data(), &got) == REG_SUCCESS) {
+        const u32 copy_bytes = ((cb_out / 2) - 1) * 2;
+        if (copy_bytes > 0) memcpy(out_buf, tmp.data(), copy_bytes);
+        out_buf[(cb_out / 2) - 1] = 0;
+      }
+    }
+    return 234;  // ERROR_MORE_DATA
+  }
+  u32 got = cb_out;
+  const int rc = trt_RegQueryValueExW(hkey, value, nullptr, &ty, (u8*)out_buf, &got);
+  if (rc == REG_SUCCESS && pcb_data) *pcb_data = got;
+  return rc;
+}
+
+int TRT_GUEST_ABI trt_RegDisableReflectionKey(u64 hkey) {
+  return key_for_handle(hkey) ? REG_SUCCESS : REG_ERROR_INVALID_HANDLE;
+}
+
+int TRT_GUEST_ABI trt_RegEnableReflectionKey(u64 hkey) {
+  return key_for_handle(hkey) ? REG_SUCCESS : REG_ERROR_INVALID_HANDLE;
+}
+
+int TRT_GUEST_ABI trt_RegQueryReflectionKey(u64 hkey, int* disabled) {
+  if (!key_for_handle(hkey)) return REG_ERROR_INVALID_HANDLE;
+  if (!disabled) return 87;
+  *disabled = 1;  // Reflection disabled on 64-bit MSIX virtual registry
+  return REG_SUCCESS;
+}
+
+int TRT_GUEST_ABI trt_GetCurrentHwProfileW(void* info) {
+  if (!info) { token_set_last_error(87); return 0; }
+  memset(info, 0, 244);
+  *(u32*)info = 0x1;  // DOCKINFO_UNDOCKED
+  static const char k_guid[] = "{tiramisu-0000-0000-0000-xboxseries}";
+  static const char k_name[] = "TiramisuXbox";
+  u16* g = (u16*)((u8*)info + 4);
+  for (size_t i = 0; k_guid[i]; ++i) g[i] = (u16)(u8)k_guid[i];
+  u16* n = (u16*)((u8*)info + 4 + 39 * 2);
+  for (size_t i = 0; k_name[i]; ++i) n[i] = (u16)(u8)k_name[i];
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_LookupPrivilegeNameW(const u16* sys, const void* luid,
+                                           u16* name, u32* cch) {
+  (void)sys;
+  if (!luid || !cch) { token_set_last_error(87); return 0; }
+  u32 lo = 0, hi = 0;
+  memcpy(&lo, luid, 4);
+  memcpy(&hi, (const u8*)luid + 4, 4);
+  if (hi != 0) { token_set_last_error(1313); return 0; }
+  const char* found = nullptr;
+  for (const auto& p : k_priv_names) {
+    if (p.luid == lo) { found = p.name; break; }
+  }
+  if (!found) { token_set_last_error(1313); return 0; }
+  const u32 len = (u32)strlen(found);
+  if (!name || *cch < len + 1) {
+    *cch = len + 1;
+    token_set_last_error(122);
+    return 0;
+  }
+  for (u32 i = 0; i <= len; ++i) name[i] = (u16)(u8)found[i];
+  *cch = len;
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_LookupPrivilegeNameA(const char* sys, const void* luid,
+                                           char* name, u32* cch) {
+  (void)sys;
+  if (!luid || !cch) { token_set_last_error(87); return 0; }
+  u32 lo = 0, hi = 0;
+  memcpy(&lo, luid, 4);
+  memcpy(&hi, (const u8*)luid + 4, 4);
+  if (hi != 0) { token_set_last_error(1313); return 0; }
+  const char* found = nullptr;
+  for (const auto& p : k_priv_names) {
+    if (p.luid == lo) { found = p.name; break; }
+  }
+  if (!found) { token_set_last_error(1313); return 0; }
+  const u32 len = (u32)strlen(found);
+  if (!name || *cch < len + 1) {
+    *cch = len + 1;
+    token_set_last_error(122);
+    return 0;
+  }
+  memcpy(name, found, len + 1);
+  *cch = len;
+  return 1;
+}
+
+u32 TRT_GUEST_ABI trt_GetSidLengthRequired(u8 sub_auth_count) {
+  return 8u + 4u * (u32)sub_auth_count;
+}
+
+int TRT_GUEST_ABI trt_EqualPrefixSid(const void* s1, const void* s2) {
+  if (!trt_IsValidSid(s1) || !trt_IsValidSid(s2)) {
+    token_set_last_error(1337);
+    return 0;
+  }
+  const u8* a = (const u8*)s1;
+  const u8* b = (const u8*)s2;
+  if (a[0] != b[0] || a[1] != b[1]) return 0;
+  if (memcmp(a + 2, b + 2, 6) != 0) return 0;
+  if (a[1] <= 1) return 1;
+  return memcmp(a + 8, b + 8, (size_t)(a[1] - 1) * 4) == 0 ? 1 : 0;
+}
+
+int TRT_GUEST_ABI trt_IsWellKnownSid(const void* sid, u32 well_known_type) {
+  if (!trt_IsValidSid(sid)) return 0;
+  u8 buf[68];
+  u32 cb = sizeof(buf);
+  if (!trt_CreateWellKnownSid(well_known_type, nullptr, buf, &cb)) return 0;
+  return trt_EqualSid(sid, buf);
+}
+
+int TRT_GUEST_ABI trt_GetFileSecurityA(const char* file, u32 sec_info,
+                                       void* sd_out, u32 len, u32* needed) {
+  u16 wfile[260];
+  if (file) ascii_to_u16(file, wfile, 260);
+  return trt_GetFileSecurityW(file ? wfile : nullptr, sec_info, sd_out, len,
+                              needed);
+}
+
+int TRT_GUEST_ABI trt_SetFileSecurityA(const char* file, u32 sec_info,
+                                       const void* sd) {
+  u16 wfile[260];
+  if (file) ascii_to_u16(file, wfile, 260);
+  return trt_SetFileSecurityW(file ? wfile : nullptr, sec_info, sd);
+}
+
+u32 TRT_GUEST_ABI trt_GetNamedSecurityInfoA(const char* name, u32 obj_type,
+                                            u32 sec_info, void** owner,
+                                            void** group, void** dacl,
+                                            void** sacl, void** sd) {
+  u16 wname[260];
+  if (name) ascii_to_u16(name, wname, 260);
+  return trt_GetNamedSecurityInfoW(name ? wname : nullptr, obj_type, sec_info,
+                                   owner, group, dacl, sacl, sd);
+}
+
+u32 TRT_GUEST_ABI trt_SetNamedSecurityInfoA(const char* name, u32 obj_type,
+                                            u32 sec_info, void* owner,
+                                            void* group, void* dacl,
+                                            void* sacl) {
+  u16 wname[260];
+  if (name) ascii_to_u16(name, wname, 260);
+  return trt_SetNamedSecurityInfoW(name ? wname : nullptr, obj_type, sec_info,
+                                   owner, group, dacl, sacl);
+}
+
+static u64 g_next_trace_reg = 0xE7100001ull;
+
+u32 TRT_GUEST_ABI trt_RegisterTraceGuidsW(void* request_addr, void* request_ctx,
+                                          const void* ctrl_guid, u32 guid_count,
+                                          void* trace_guid_reg,
+                                          const u16* mof_image,
+                                          const u16* mof_res,
+                                          u64* reg_handle) {
+  (void)request_addr; (void)request_ctx; (void)ctrl_guid; (void)guid_count;
+  (void)trace_guid_reg; (void)mof_image; (void)mof_res;
+  if (!reg_handle) return 87;
+  *reg_handle = g_next_trace_reg++;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_RegisterTraceGuidsA(void* request_addr, void* request_ctx,
+                                          const void* ctrl_guid, u32 guid_count,
+                                          void* trace_guid_reg,
+                                          const char* mof_image,
+                                          const char* mof_res,
+                                          u64* reg_handle) {
+  (void)request_addr; (void)request_ctx; (void)ctrl_guid; (void)guid_count;
+  (void)trace_guid_reg; (void)mof_image; (void)mof_res;
+  if (!reg_handle) return 87;
+  *reg_handle = g_next_trace_reg++;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_UnregisterTraceGuids(u64 reg_handle) {
+  (void)reg_handle;
+  return 0;
+}
+
+u64 TRT_GUEST_ABI trt_GetTraceLoggerHandle(void* buf) {
+  (void)buf;
+  return 0;
+}
+
+u8 TRT_GUEST_ABI trt_GetTraceEnableLevel(u64 session_handle) {
+  (void)session_handle;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_GetTraceEnableFlags(u64 session_handle) {
+  (void)session_handle;
+  return 0;
+}
+
+int TRT_GUEST_ABI trt_CryptDuplicateHash(void* hHash, u32* reserved, u32 flags,
+                                         void** phHash) {
+  if (reserved || flags || !phHash) { token_set_last_error(87); return 0; }
+  const u32 h = (u32)(uintptr_t)hHash;
+  if ((h >> 16) != 0xC41Au || (h & 0xFFFFu) >= 32 ||
+      !g_crypt_hashes[h & 0xFFFFu].used) {
+    token_set_last_error(6);
+    return 0;
+  }
+  for (u32 i = 0; i < 32; ++i) {
+    if (!g_crypt_hashes[i].used) {
+      g_crypt_hashes[i] = g_crypt_hashes[h & 0xFFFFu];
+      *phHash = (void*)(uintptr_t)((0xC41Au << 16) | i);
+      return 1;
+    }
+  }
+  token_set_last_error(8);
+  return 0;
+}
+
+int TRT_GUEST_ABI trt_CryptContextAddRef(void* hProv, u32* reserved, u32 flags) {
+  if (reserved || flags) { token_set_last_error(87); return 0; }
+  if (!hProv) { token_set_last_error(6); return 0; }
+  return 1;
+}
+
+static void rtl_mem_feistel(u8* buf, u32 len, bool encrypt) {
+  static const u32 k_key[4] = {0x54495241u, 0x4D495355u, 0x58424F58u, 0x4D534958u};
+  for (u32 off = 0; off + 8 <= len; off += 8) {
+    u32 l = 0, r = 0;
+    memcpy(&l, buf + off, 4);
+    memcpy(&r, buf + off + 4, 4);
+    if (encrypt) {
+      for (int rd = 0; rd < 4; ++rd) {
+        const u32 f = ((r << 5) ^ (r >> 3)) + (r ^ k_key[rd] ^ (off + (u32)rd));
+        const u32 nl = r;
+        const u32 nr = l ^ f;
+        l = nl; r = nr;
+      }
+    } else {
+      for (int rd = 3; rd >= 0; --rd) {
+        const u32 f = ((l << 5) ^ (l >> 3)) + (l ^ k_key[rd] ^ (off + (u32)rd));
+        const u32 nr = l;
+        const u32 nl = r ^ f;
+        l = nl; r = nr;
+      }
+    }
+    memcpy(buf + off, &l, 4);
+    memcpy(buf + off + 4, &r, 4);
+  }
+}
+
+u32 TRT_GUEST_ABI trt_SystemFunction040(void* mem, u32 len, u32 flags) {
+  (void)flags;
+  if (!mem && len > 0) return 0xC000000Du;
+  if ((len & 7u) != 0) return 0xC000000Du;
+  if (len > 0) rtl_mem_feistel((u8*)mem, len, true);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI trt_SystemFunction041(void* mem, u32 len, u32 flags) {
+  (void)flags;
+  if (!mem && len > 0) return 0xC000000Du;
+  if ((len & 7u) != 0) return 0xC000000Du;
+  if (len > 0) rtl_mem_feistel((u8*)mem, len, false);
+  return 0;
+}
+
 int trt_bridge_register_registry(void) {
   static const trt_named_fn k_advapi32_fns[] = {
       {"RegOpenKeyExW", (void*)&trt_RegOpenKeyExW},
@@ -4150,6 +4687,44 @@ int trt_bridge_register_registry(void) {
       {"GetEffectiveRightsFromAclW", (void*)&trt_GetEffectiveRightsFromAclW},
       {"CreateProcessWithLogonW", (void*)&trt_CreateProcessWithLogonW},
       {"AddConditionalAce", (void*)&trt_AddConditionalAce},
+      // Wine POSIX-to-MSIX completion batch (Lane 7)
+      {"RegSetKeyValueW", (void*)&trt_RegSetKeyValueW},
+      {"RegSetKeyValueA", (void*)&trt_RegSetKeyValueA},
+      {"RegDeleteKeyValueW", (void*)&trt_RegDeleteKeyValueW},
+      {"RegDeleteKeyValueA", (void*)&trt_RegDeleteKeyValueA},
+      {"RegCopyTreeW", (void*)&trt_RegCopyTreeW},
+      {"RegCopyTreeA", (void*)&trt_RegCopyTreeA},
+      {"RegNotifyChangeKeyValue", (void*)&trt_RegNotifyChangeKeyValue},
+      {"RegSetValueW", (void*)&trt_RegSetValueW},
+      {"RegOpenKeyTransactedA", (void*)&trt_RegOpenKeyTransactedA},
+      {"RegDeleteKeyTransactedW", (void*)&trt_RegDeleteKeyTransactedW},
+      {"RegDeleteKeyTransactedA", (void*)&trt_RegDeleteKeyTransactedA},
+      {"RegQueryMultipleValuesW", (void*)&trt_RegQueryMultipleValuesW},
+      {"RegQueryMultipleValuesA", (void*)&trt_RegQueryMultipleValuesA},
+      {"RegLoadMUIStringW", (void*)&trt_RegLoadMUIStringW},
+      {"RegDisableReflectionKey", (void*)&trt_RegDisableReflectionKey},
+      {"RegEnableReflectionKey", (void*)&trt_RegEnableReflectionKey},
+      {"RegQueryReflectionKey", (void*)&trt_RegQueryReflectionKey},
+      {"GetCurrentHwProfileW", (void*)&trt_GetCurrentHwProfileW},
+      {"LookupPrivilegeNameW", (void*)&trt_LookupPrivilegeNameW},
+      {"LookupPrivilegeNameA", (void*)&trt_LookupPrivilegeNameA},
+      {"GetSidLengthRequired", (void*)&trt_GetSidLengthRequired},
+      {"EqualPrefixSid", (void*)&trt_EqualPrefixSid},
+      {"IsWellKnownSid", (void*)&trt_IsWellKnownSid},
+      {"GetFileSecurityA", (void*)&trt_GetFileSecurityA},
+      {"SetFileSecurityA", (void*)&trt_SetFileSecurityA},
+      {"GetNamedSecurityInfoA", (void*)&trt_GetNamedSecurityInfoA},
+      {"SetNamedSecurityInfoA", (void*)&trt_SetNamedSecurityInfoA},
+      {"RegisterTraceGuidsW", (void*)&trt_RegisterTraceGuidsW},
+      {"RegisterTraceGuidsA", (void*)&trt_RegisterTraceGuidsA},
+      {"UnregisterTraceGuids", (void*)&trt_UnregisterTraceGuids},
+      {"GetTraceLoggerHandle", (void*)&trt_GetTraceLoggerHandle},
+      {"GetTraceEnableLevel", (void*)&trt_GetTraceEnableLevel},
+      {"GetTraceEnableFlags", (void*)&trt_GetTraceEnableFlags},
+      {"CryptDuplicateHash", (void*)&trt_CryptDuplicateHash},
+      {"CryptContextAddRef", (void*)&trt_CryptContextAddRef},
+      {"SystemFunction040", (void*)&trt_SystemFunction040},
+      {"SystemFunction041", (void*)&trt_SystemFunction041},
   };
   const int n_adv = (int)(sizeof(k_advapi32_fns) / sizeof(k_advapi32_fns[0]));
   trt_module_register("advapi32.dll", TRT_ROUTE_BUILTIN, k_advapi32_fns, n_adv);

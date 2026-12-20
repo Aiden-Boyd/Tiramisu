@@ -42,6 +42,10 @@ struct tx_rec {
   bool committed;
   u64 id_lo;     // stable pseudo-UOW so GetTransactionId has an answer
   u64 id_hi;
+  u32 isolation_level;
+  u32 isolation_flags;
+  u32 timeout;
+  u16 description[128];
 };
 
 tx_rec g_tx[KTM_MAX_TRANSACTIONS];
@@ -95,6 +99,18 @@ void* TRT_STDCALL trt_CreateTransaction(void* attrs, const void* uow,
   g_tx[slot].committed = false;
   g_tx[slot].id_lo = h ^ 0x5458525458494d41ull;  // "AMIXTRXT"
   g_tx[slot].id_hi = 0x5553494d41524954ull;      // "TIRAMISU"
+  g_tx[slot].isolation_level = isolation_level;
+  g_tx[slot].isolation_flags = isolation_flags;
+  g_tx[slot].timeout = timeout;
+  g_tx[slot].description[0] = 0;
+  if (description) {
+    u32 n = 0;
+    while (n < 127 && description[n]) {
+      g_tx[slot].description[n] = description[n];
+      ++n;
+    }
+    g_tx[slot].description[n] = 0;
+  }
   char buf[160];
   snprintf(buf, sizeof(buf),
            "ktmw32: CreateTransaction -> 0x%llx (real handle; VFS writes are "
@@ -168,12 +184,99 @@ int TRT_STDCALL trt_GetTransactionId(void* handle, void* guid_out) {
   return 1;
 }
 
+void* TRT_STDCALL trt_OpenTransaction(u32 desired_access, const void* uow) {
+  (void)desired_access;
+  if (!uow) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return invalid_handle();
+  }
+  const u8* g = (const u8*)uow;
+  u64 lo = 0, hi = 0;
+  for (int b = 0; b < 8; ++b) {
+    lo |= ((u64)g[b]) << (8 * b);
+    hi |= ((u64)g[8 + b]) << (8 * b);
+  }
+  std::lock_guard<std::mutex> lk(g_tx_mu);
+  for (u32 i = 0; i < KTM_MAX_TRANSACTIONS; ++i) {
+    if (g_tx[i].used && g_tx[i].id_lo == lo && g_tx[i].id_hi == hi) {
+      return (void*)(uintptr_t)g_tx[i].handle;
+    }
+  }
+  trt_SetLastError(6700);  // ERROR_TRANSACTION_NOT_FOUND
+  return invalid_handle();
+}
+
+int TRT_STDCALL trt_CommitTransactionAsync(void* handle) {
+  return trt_CommitTransaction(handle);
+}
+
+int TRT_STDCALL trt_RollbackTransactionAsync(void* handle) {
+  return trt_RollbackTransaction(handle);
+}
+
+int TRT_STDCALL trt_GetTransactionInformation(void* handle, u32* outcome,
+                                              u32* isolation_level,
+                                              u32* isolation_flags,
+                                              u32* timeout, u32 buf_len,
+                                              u16* desc) {
+  const u64 h = (u64)(uintptr_t)handle;
+  std::lock_guard<std::mutex> lk(g_tx_mu);
+  const int i = find_tx_locked(h);
+  if (i < 0) {
+    trt_SetLastError(KTM_ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  if (outcome) *outcome = g_tx[i].committed ? 2u : 1u;  // Committed : Undecided
+  if (isolation_level) *isolation_level = g_tx[i].isolation_level;
+  if (isolation_flags) *isolation_flags = g_tx[i].isolation_flags;
+  if (timeout) *timeout = g_tx[i].timeout;
+  if (desc && buf_len >= 2) {
+    const u32 max_chars = buf_len / 2;
+    u32 n = 0;
+    while (n + 1 < max_chars && g_tx[i].description[n]) {
+      desc[n] = g_tx[i].description[n];
+      ++n;
+    }
+    desc[n] = 0;
+  }
+  return 1;
+}
+
+int TRT_STDCALL trt_SetTransactionInformation(void* handle, u32 isolation_level,
+                                              u32 isolation_flags, u32 timeout,
+                                              const u16* desc) {
+  const u64 h = (u64)(uintptr_t)handle;
+  std::lock_guard<std::mutex> lk(g_tx_mu);
+  const int i = find_tx_locked(h);
+  if (i < 0) {
+    trt_SetLastError(KTM_ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  g_tx[i].isolation_level = isolation_level;
+  g_tx[i].isolation_flags = isolation_flags;
+  g_tx[i].timeout = timeout;
+  if (desc) {
+    u32 n = 0;
+    while (n < 127 && desc[n]) {
+      g_tx[i].description[n] = desc[n];
+      ++n;
+    }
+    g_tx[i].description[n] = 0;
+  }
+  return 1;
+}
+
 int trt_bridge_register_ktmw32(void) {
   static const trt_named_fn k_fns[] = {
       {"CreateTransaction", (void*)&trt_CreateTransaction},
+      {"OpenTransaction", (void*)&trt_OpenTransaction},
       {"CommitTransaction", (void*)&trt_CommitTransaction},
+      {"CommitTransactionAsync", (void*)&trt_CommitTransactionAsync},
       {"RollbackTransaction", (void*)&trt_RollbackTransaction},
+      {"RollbackTransactionAsync", (void*)&trt_RollbackTransactionAsync},
       {"GetTransactionId", (void*)&trt_GetTransactionId},
+      {"GetTransactionInformation", (void*)&trt_GetTransactionInformation},
+      {"SetTransactionInformation", (void*)&trt_SetTransactionInformation},
   };
   trt_module_register("ktmw32.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
