@@ -1263,5 +1263,76 @@ static int x86_special_crt_fileio(x86_context* ctx, const char* module,
     return 1;
   }
 
+
+  // Lane 3 PE32 CRT parity (_popen/_pclose, _localtime64_s, _mktime64/_mkgmtime64,
+  // _chsize_s/_eof/_commit/_tell/_umask/_getdrive/_get_timezone/_get_daylight)
+  if (sym_eq(symbol, "_popen") || sym_eq(symbol, "_wpopen")) {
+    trt_crt_errno_set(13); // EACCES (MSIX sandbox safe fallback)
+    *out = 0; return 1;
+  }
+  if (sym_eq(symbol, "_pclose")) {
+    trt_crt_errno_set(9); // EBADF
+    *out = (uint32_t)-1; return 1;
+  }
+  if (sym_eq(symbol, "_localtime64_s")) {
+    uint32_t dst_va = args[0], t_va = args[1];
+    if (!dst_va || !t_va || !x86_span_mapped(ctx, dst_va, 36) || !x86_span_mapped(ctx, t_va, 8)) {
+      *out = 22; return 1;
+    }
+    i64 secs = 0; memcpy(&secs, ctx->mem.base + t_va, 8);
+    trt_crt_tm tm_out{}; int err = 0;
+    if (trt_crt_localtime64_fill(&secs, &tm_out, &err) != 0) { *out = (uint32_t)(err ? err : 22); return 1; }
+    memcpy(ctx->mem.base + dst_va, &tm_out, 36);
+    *out = 0; return 1;
+  }
+  if (sym_eq(symbol, "_mktime64") || sym_eq(symbol, "mktime") ||
+      sym_eq(symbol, "_mkgmtime64") || sym_eq(symbol, "_mkgmtime")) {
+    uint32_t tm_va = args[0];
+    if (!tm_va || !x86_span_mapped(ctx, tm_va, 36)) {
+      *out = (uint32_t)-1; ctx->regs.edx = (uint32_t)-1; return 1;
+    }
+    trt_crt_tm tm_in{}; memcpy(&tm_in, ctx->mem.base + tm_va, 36);
+    int err = 0;
+    i64 r = (symbol[1] == 'm' && symbol[2] == 'k' && symbol[3] == 'g')
+                ? trt_crt_mkgmtime64(&tm_in, &err)
+                : trt_crt_mktime64(&tm_in, &err);
+    if (err) trt_crt_errno_set(err);
+    memcpy(ctx->mem.base + tm_va, &tm_in, 36);
+    *out = (uint32_t)(uint64_t)r;
+    ctx->regs.edx = (uint32_t)((uint64_t)r >> 32);
+    return 1;
+  }
+  if (sym_eq(symbol, "_get_timezone") || sym_eq(symbol, "_get_daylight")) {
+    uint32_t out_va = args[0];
+    if (!out_va || !x86_span_mapped(ctx, out_va, 4)) { *out = 22; return 1; }
+    i32 v = sym_eq(symbol, "_get_timezone") ? trt_crt_timezone() : trt_crt_daylight();
+    x86_mem_write32(ctx, out_va, (uint32_t)v);
+    *out = 0; return 1;
+  }
+  if (sym_eq(symbol, "_getdrive")) { *out = 3u; return 1; }
+  if (sym_eq(symbol, "_getdrives")) { *out = (1u << 2) | (1u << 25); return 1; }
+  if (sym_eq(symbol, "_chdrive")) { *out = (args[0] >= 1 && args[0] <= 26) ? 0u : (uint32_t)-1; return 1; }
+  if (sym_eq(symbol, "_commit")) {
+    int hfd = x86_crt_host_fd(ctx, (int)args[0]);
+    if (hfd < 0) { trt_crt_errno_set(9); *out = (uint32_t)-1; return 1; }
+#ifdef _WIN32
+    *out = (::_commit(hfd) == 0) ? 0u : (uint32_t)-1;
+#else
+    *out = (::fsync(hfd) == 0 || errno == EINVAL || errno == EROFS) ? 0u : (uint32_t)-1;
+#endif
+    return 1;
+  }
+  if (sym_eq(symbol, "_chsize_s")) {
+    int hfd = x86_crt_host_fd(ctx, (int)args[0]);
+    i64 sz = (i64)(((uint64_t)args[2] << 32) | (uint64_t)args[1]);
+    if (sz < 0) { *out = 22; return 1; }
+    if (hfd < 0) { *out = 9; return 1; }
+#ifdef _WIN32
+    *out = (uint32_t)::_chsize_s(hfd, sz);
+#else
+    *out = (::ftruncate(hfd, (off_t)sz) == 0) ? 0u : (uint32_t)(errno ? errno : 5);
+#endif
+    return 1;
+  }
   return 0;
 }

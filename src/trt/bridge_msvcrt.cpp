@@ -19,12 +19,15 @@
 #  include <io.h>
 #  include <fcntl.h>
 #  include <sys/stat.h>
+#  include <sys/utime.h>
+#  include <sys/locking.h>
 #  include <setjmp.h>
 #else
 #  include <fcntl.h>
 #  include <pthread.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
+#  include <utime.h>
 #endif
 
 #include "bridge_msvcrt.h"
@@ -3480,6 +3483,779 @@ static i32 TRT_GUEST_ABI crt___wgetmainargs(i32* argc, u16*** argv, u16*** env,
   return 0;
 }
 
+
+// ============================================================================
+// Lane 3 Part 1: Wine POSIX File I/O (VFS/MSIX) & Time exports
+// ============================================================================
+struct win64_stat32i64 {
+  u32 st_dev; u16 st_ino; u16 st_mode; i16 st_nlink; i16 st_uid; i16 st_gid;
+  u16 _pad; u32 st_rdev; u32 _pad2; i64 st_size;
+  i32 w_atime; i32 w_mtime; i32 w_ctime; i32 _pad3;
+};
+struct win_utimbuf32 { i32 actime; i32 modtime; };
+struct win_utimbuf64 { i64 actime; i64 modtime; };
+struct win_timeb32 { i32 time; u16 millitm; i16 timezone; i16 dstflag; };
+struct win_timeb64 { i64 time; u16 millitm; i16 timezone; i16 dstflag; };
+struct win_timespec32 { i32 tv_sec; i32 tv_nsec; };
+struct win_timespec64 { i64 tv_sec; i32 tv_nsec; i32 _pad; };
+
+static std::atomic<i32> g_msvcrt_umask{0};
+static std::atomic<i32> g_msvcrt_drive{3};
+static std::atomic<i32> g_msvcrt_mbcp{1252};
+static std::atomic<u32> g_msvcrt_mktemp_seq{1};
+static i32 g_msvcrt_dstbias = 0;
+
+static i32 TRT_GUEST_ABI crt__wopen(const u16* path, i32 oflags, ...) {
+  if (!path) { set_errno_from_host(EINVAL); return -1; }
+  i32 pmode = 0;
+  if (oflags & 0x0100) {
+    ms_va_list ap; ms_va_start(ap, oflags); pmode = ms_va_arg(ap, i32); ms_va_end(ap);
+  }
+  char p8[1024]; utf16_to_utf8(path, p8, sizeof(p8));
+  return crt__open(p8, oflags, pmode);
+}
+static i32 TRT_GUEST_ABI crt__sopen_s(i32* pfh, const char* path, i32 oflag, i32, i32 pmode) {
+  if (!pfh) { set_errno_from_host(EINVAL); return EINVAL; }
+  *pfh = -1;
+  if (!path) { set_errno_from_host(EINVAL); return EINVAL; }
+  i32 fd = crt__open(path, oflag, pmode);
+  if (fd < 0) return t_msvcrt_errno ? t_msvcrt_errno : ENOENT;
+  *pfh = fd; return 0;
+}
+static i32 TRT_GUEST_ABI crt__wsopen_s(i32* pfh, const u16* path, i32 oflag, i32 shflag, i32 pmode) {
+  if (!pfh) { set_errno_from_host(EINVAL); return EINVAL; }
+  *pfh = -1;
+  if (!path) { set_errno_from_host(EINVAL); return EINVAL; }
+  char p8[1024]; utf16_to_utf8(path, p8, sizeof(p8));
+  return crt__sopen_s(pfh, p8, oflag, shflag, pmode);
+}
+static i32 TRT_GUEST_ABI crt__creat(const char* path, i32 pmode) { return crt__open(path, 0x0302, pmode); }
+static i32 TRT_GUEST_ABI crt__wcreat(const u16* path, i32 pmode) { return crt__wopen(path, 0x0302, pmode); }
+static i32 TRT_GUEST_ABI crt__tell(i32 gfd) { i64 p = crt__telli64(gfd); return p < 0 ? -1 : (i32)p; }
+static i32 TRT_GUEST_ABI crt__eof(i32 gfd) {
+  if (host_fd_of(gfd) < 0) { set_errno_from_host(EBADF); return -1; }
+  i64 pos = crt__telli64(gfd), len = crt__filelengthi64(gfd);
+  if (pos < 0 || len < 0) { set_errno_from_host(EBADF); return -1; }
+  return pos >= len ? 1 : 0;
+}
+static i32 TRT_GUEST_ABI crt__commit(i32 gfd) {
+  int hfd = host_fd_of(gfd);
+  if (hfd < 0) { set_errno_from_host(EBADF); return -1; }
+#ifdef _WIN32
+  int r = ::_commit(hfd);
+#else
+  int r = ::fsync(hfd);
+  if (r != 0 && (errno == EINVAL || errno == EROFS)) r = 0;
+#endif
+  if (r != 0) { set_errno_from_host(errno ? errno : EBADF); return -1; }
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__chsize_s(i32 gfd, i64 size) {
+  if (size < 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  int hfd = host_fd_of(gfd);
+  if (hfd < 0) { set_errno_from_host(EBADF); return EBADF; }
+#ifdef _WIN32
+  errno_t r = ::_chsize_s(hfd, size);
+  if (r != 0) set_errno_from_host(r);
+  return (i32)r;
+#else
+  if (::ftruncate(hfd, (off_t)size) != 0) { int e = errno ? errno : EIO; set_errno_from_host(e); return e; }
+  return 0;
+#endif
+}
+static i32 TRT_GUEST_ABI crt__locking(i32 gfd, i32 mode, i32 nbytes) {
+  int hfd = host_fd_of(gfd);
+  if (hfd < 0) { set_errno_from_host(EBADF); return -1; }
+  if (mode < 0 || mode > 4 || nbytes < 0) { set_errno_from_host(EINVAL); return -1; }
+#ifdef _WIN32
+  int r = ::_locking(hfd, mode, (long)nbytes);
+  if (r != 0) set_errno_from_host(errno ? errno : EACCES);
+  return r;
+#else
+  struct flock fl; memset(&fl, 0, sizeof(fl));
+  fl.l_whence = SEEK_CUR; fl.l_start = 0; fl.l_len = (off_t)nbytes;
+  fl.l_type = (mode == 0) ? F_UNLCK : F_WRLCK;
+  int cmd = (mode == 1 || mode == 3) ? F_SETLKW : F_SETLK;
+  if (::fcntl(hfd, cmd, &fl) != 0) {
+    if (errno == EINVAL || errno == ENOLCK || errno == EOPNOTSUPP) return 0;
+    set_errno_from_host(errno); return -1;
+  }
+  return 0;
+#endif
+}
+static i32 TRT_GUEST_ABI crt__dup2(i32 fd1, i32 fd2) {
+  if (fd1 < 0 || fd1 >= k_max_files || fd2 < 0 || fd2 >= k_max_files) { set_errno_from_host(EBADF); return -1; }
+  file_lock(); init_files_locked();
+  int h1 = g_os_fds[fd1];
+  if (h1 < 0 && g_os_files[fd1]) h1 = fileno(g_os_files[fd1]);
+  file_unlock();
+  if (h1 < 0) { set_errno_from_host(EBADF); return -1; }
+  if (fd1 == fd2) return 0;
+#ifdef _WIN32
+  int nh = ::_dup(h1);
+#else
+  int nh = ::dup(h1);
+#endif
+  if (nh < 0) { set_errno_from_host(errno ? errno : EBADF); return -1; }
+  file_lock(); init_files_locked();
+  FILE* os = (fd2 >= 3) ? g_os_files[fd2] : nullptr;
+  int of = (fd2 >= 3) ? g_os_fds[fd2] : -1;
+  g_os_files[fd2] = nullptr; g_os_fds[fd2] = nh; g_os_textmode[fd2] = g_os_textmode[fd1];
+  file_unlock();
+  if (os) trt_crt_close_host(os, -1, nullptr); else if (of >= 0) trt_crt_close_host(nullptr, of, nullptr);
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__pipe(i32* pfds, u32 psize, i32 textmode) {
+  if (!pfds) { set_errno_from_host(EINVAL); return -1; }
+  int h[2] = {-1, -1};
+#ifdef _WIN32
+  if (::_pipe(h, psize ? psize : 4096u, textmode) != 0) { set_errno_from_host(errno ? errno : EMFILE); return -1; }
+#else
+  (void)psize;
+  if (::pipe(h) != 0) { set_errno_from_host(errno ? errno : EMFILE); return -1; }
+#endif
+  const i32 tm = (textmode & 0x4000) ? 0x4000 : 0x8000;
+  int s0 = alloc_file_slot(nullptr, h[0], tm), s1 = (s0 >= 0) ? alloc_file_slot(nullptr, h[1], tm) : -1;
+  if (s0 < 0 || s1 < 0) {
+    if (s0 >= 0) crt__close(s0); else trt_crt_close_host(nullptr, h[0], nullptr);
+    if (s1 >= 0) crt__close(s1); else trt_crt_close_host(nullptr, h[1], nullptr);
+    set_errno_from_host(EMFILE); return -1;
+  }
+  pfds[0] = s0; pfds[1] = s1; return 0;
+}
+static i32 TRT_GUEST_ABI crt__umask(i32 pmode) { return g_msvcrt_umask.exchange(pmode & 0x0180); }
+static i32 TRT_GUEST_ABI crt__umask_s(i32 mode, i32* old_mode) {
+  if (!old_mode) { set_errno_from_host(EINVAL); return EINVAL; }
+  *old_mode = g_msvcrt_umask.exchange(mode & 0x0180); return 0;
+}
+static i32 stat32i64_path_impl(const char* p8, const u16* p16, win64_stat32i64* o) {
+  if ((!p8 && !p16) || !o) { set_errno_from_host(EINVAL); return -1; }
+  char host[1024]; resolve_guest_path(p8, p16, false, host, sizeof(host));
+#ifdef _WIN32
+  struct _stat64 st; if (::_stat64(host, &st) != 0) { set_errno_from_host(errno); return -1; }
+#else
+  struct stat st; if (::stat(host, &st) != 0) { set_errno_from_host(errno); return -1; }
+#endif
+  memset(o, 0, sizeof(*o));
+  o->st_mode = (u16)st.st_mode; o->st_nlink = (i16)st.st_nlink; o->st_size = (i64)st.st_size;
+  o->w_atime = (i32)st.st_atime; o->w_mtime = (i32)st.st_mtime; o->w_ctime = (i32)st.st_ctime;
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__stat32i64(const char* p, win64_stat32i64* o) { return stat32i64_path_impl(p, nullptr, o); }
+static i32 TRT_GUEST_ABI crt__wstat32i64(const u16* p, win64_stat32i64* o) { return stat32i64_path_impl(nullptr, p, o); }
+static i32 TRT_GUEST_ABI crt__fstat64i32(i32 gfd, win64_stat64i32* o) {
+  int hfd = host_fd_of(gfd);
+  if (hfd < 0 || !o) { set_errno_from_host(!o ? EINVAL : EBADF); return -1; }
+#ifdef _WIN32
+  struct _stat64 st; if (::_fstat64(hfd, &st) != 0) { set_errno_from_host(errno); return -1; }
+#else
+  struct stat st; if (::fstat(hfd, &st) != 0) { set_errno_from_host(errno); return -1; }
+#endif
+  memset(o, 0, sizeof(*o));
+  o->st_mode = (u16)st.st_mode; o->st_nlink = (i16)st.st_nlink; o->st_size = (i32)st.st_size;
+  o->w_atime = (i64)st.st_atime; o->w_mtime = (i64)st.st_mtime; o->w_ctime = (i64)st.st_ctime;
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__fstat32i64(i32 gfd, win64_stat32i64* o) {
+  int hfd = host_fd_of(gfd);
+  if (hfd < 0 || !o) { set_errno_from_host(!o ? EINVAL : EBADF); return -1; }
+#ifdef _WIN32
+  struct _stat64 st; if (::_fstat64(hfd, &st) != 0) { set_errno_from_host(errno); return -1; }
+#else
+  struct stat st; if (::fstat(hfd, &st) != 0) { set_errno_from_host(errno); return -1; }
+#endif
+  memset(o, 0, sizeof(*o));
+  o->st_mode = (u16)st.st_mode; o->st_nlink = (i16)st.st_nlink; o->st_size = (i64)st.st_size;
+  o->w_atime = (i32)st.st_atime; o->w_mtime = (i32)st.st_mtime; o->w_ctime = (i32)st.st_ctime;
+  return 0;
+}
+static i32 utime_path_impl(const char* p8, const u16* p16, bool has, i64 at, i64 mt) {
+  if (!p8 && !p16) { set_errno_from_host(EINVAL); return -1; }
+  char host[1024]; resolve_guest_path(p8, p16, true, host, sizeof(host));
+#ifdef _WIN32
+  struct __utimbuf64 ub{at, mt}; int r = ::_utime64(host, has ? &ub : nullptr);
+#else
+  struct utimbuf ub{(time_t)at, (time_t)mt}; int r = ::utime(host, has ? &ub : nullptr);
+#endif
+  if (r != 0) { set_errno_from_host(errno ? errno : ENOENT); return -1; }
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__utime64(const char* p, const win_utimbuf64* t) { return utime_path_impl(p, nullptr, t != nullptr, t ? t->actime : 0, t ? t->modtime : 0); }
+static i32 TRT_GUEST_ABI crt__utime32(const char* p, const win_utimbuf32* t) { return utime_path_impl(p, nullptr, t != nullptr, t ? (i64)t->actime : 0, t ? (i64)t->modtime : 0); }
+static i32 TRT_GUEST_ABI crt__wutime64(const u16* p, const win_utimbuf64* t) { return utime_path_impl(nullptr, p, t != nullptr, t ? t->actime : 0, t ? t->modtime : 0); }
+static i32 TRT_GUEST_ABI crt__wutime32(const u16* p, const win_utimbuf32* t) { return utime_path_impl(nullptr, p, t != nullptr, t ? (i64)t->actime : 0, t ? (i64)t->modtime : 0); }
+static i32 futime_impl(i32 gfd, bool has, i64 at, i64 mt) {
+  int hfd = host_fd_of(gfd);
+  if (hfd < 0) { set_errno_from_host(EBADF); return -1; }
+#ifdef _WIN32
+  struct __utimbuf64 ub{at, mt}; int r = ::_futime64(hfd, has ? &ub : nullptr);
+#else
+  struct timespec ts[2] = {{(time_t)at, 0}, {(time_t)mt, 0}};
+  int r = ::futimens(hfd, has ? ts : nullptr);
+#endif
+  if (r != 0) { set_errno_from_host(errno ? errno : EBADF); return -1; }
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__futime64(i32 gfd, const win_utimbuf64* t) { return futime_impl(gfd, t != nullptr, t ? t->actime : 0, t ? t->modtime : 0); }
+static i32 TRT_GUEST_ABI crt__futime32(i32 gfd, const win_utimbuf32* t) { return futime_impl(gfd, t != nullptr, t ? (i64)t->actime : 0, t ? (i64)t->modtime : 0); }
+static i32 TRT_GUEST_ABI crt__access_s(const char* p, i32 mode) {
+  if (!p) { set_errno_from_host(EINVAL); return EINVAL; }
+  return access_path_impl(p, nullptr, mode) == 0 ? 0 : (t_msvcrt_errno ? t_msvcrt_errno : ENOENT);
+}
+static i32 TRT_GUEST_ABI crt__waccess_s(const u16* p, i32 mode) {
+  if (!p) { set_errno_from_host(EINVAL); return EINVAL; }
+  return access_path_impl(nullptr, p, mode) == 0 ? 0 : (t_msvcrt_errno ? t_msvcrt_errno : ENOENT);
+}
+static i32 TRT_GUEST_ABI crt__getdrive(void) { return g_msvcrt_drive.load(); }
+static i32 TRT_GUEST_ABI crt__chdrive(i32 d) { if (d < 1 || d > 26) { set_errno_from_host(EACCES); return -1; } g_msvcrt_drive.store(d); return 0; }
+static u32 TRT_GUEST_ABI crt__getdrives(void) { return (1u << 2) | (1u << 25); }
+static char* TRT_GUEST_ABI crt__getdcwd(i32, char* b, i32 m) { return crt__getcwd(b, m); }
+static u16* TRT_GUEST_ABI crt__wgetdcwd(i32, u16* b, i32 m) { return crt__wgetcwd(b, m); }
+static i32 TRT_GUEST_ABI crt__splitpath_s(const char* path, char* drv, u64 dsz, char* dir, u64 dirsz, char* fn, u64 fsz, char* ext, u64 esz) {
+  if (!path) { set_errno_from_host(EINVAL); return EINVAL; }
+  auto put = [](char* d, u64 c, const char* s, size_t n) -> bool {
+    if (!d) return true;
+    if (c == 0 || n + 1 > c) { if (c) d[0] = 0; return false; }
+    if (n) memcpy(d, s, n);
+    d[n] = 0; return true;
+  };
+  const char* p = path; const char* ds = p; size_t dn = 0;
+  if (p[0] && p[1] == ':') { dn = 2; p += 2; }
+  const char* sep = nullptr;
+  for (const char* q = p; *q; ++q) if (*q == '\\' || *q == '/') sep = q;
+  const char* dirs = p; size_t dirn = sep ? (size_t)(sep - p + 1) : 0;
+  const char* base = sep ? (sep + 1) : p;
+  const char* dot = strrchr(base, '.'); size_t bl = strlen(base);
+  size_t fnn = dot ? (size_t)(dot - base) : bl;
+  if (!put(drv, dsz, ds, dn) || !put(dir, dirsz, dirs, dirn) || !put(fn, fsz, base, fnn) || !put(ext, esz, dot ? dot : "", dot ? strlen(dot) : 0)) {
+    set_errno_from_host(ERANGE); return ERANGE;
+  }
+  return 0;
+}
+static void TRT_GUEST_ABI crt__splitpath(const char* p, char* d, char* dir, char* fn, char* ext) {
+  crt__splitpath_s(p, d, d ? 3 : 0, dir, dir ? 256 : 0, fn, fn ? 256 : 0, ext, ext ? 256 : 0);
+}
+static i32 TRT_GUEST_ABI crt__wsplitpath_s(const u16* path, u16* drv, u64 dsz, u16* dir, u64 dirsz, u16* fn, u64 fsz, u16* ext, u64 esz) {
+  if (!path) { set_errno_from_host(EINVAL); return EINVAL; }
+  auto put = [](u16* d, u64 c, const u16* s, size_t n) -> bool {
+    if (!d) return true;
+    if (c == 0 || n + 1 > c) { if (c) d[0] = 0; return false; }
+    if (n) memcpy(d, s, n * sizeof(u16));
+    d[n] = 0; return true;
+  };
+  const u16* p = path; const u16* ds = p; size_t dn = 0;
+  if (p[0] && p[1] == ':') { dn = 2; p += 2; }
+  const u16* sep = nullptr;
+  for (const u16* q = p; *q; ++q) if (*q == '\\' || *q == '/') sep = q;
+  const u16* dirs = p; size_t dirn = sep ? (size_t)(sep - p + 1) : 0;
+  const u16* base = sep ? (sep + 1) : p;
+  const u16* dot = nullptr; size_t bl = 0;
+  for (; base[bl]; ++bl) if (base[bl] == '.') dot = base + bl;
+  size_t fnn = dot ? (size_t)(dot - base) : bl;
+  if (!put(drv, dsz, ds, dn) || !put(dir, dirsz, dirs, dirn) || !put(fn, fsz, base, fnn) || !put(ext, esz, dot ? dot : base + bl, dot ? bl - fnn : 0)) {
+    set_errno_from_host(ERANGE); return ERANGE;
+  }
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__wmakepath_s(u16* out, u64 cap, const u16* drv, const u16* dir, const u16* fn, const u16* ext) {
+  if (!out || cap == 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  u64 pos = 0;
+  auto pc = [&](u16 c) { if (pos + 1 >= cap) return false; out[pos++] = c; return true; };
+  auto ps = [&](const u16* s) { if (!s) return true; for (; *s; ++s) if (!pc(*s)) return false; return true; };
+  bool ok = true;
+  if (drv && drv[0]) ok = ok && pc(drv[0]) && pc(':');
+  if (ok && dir && dir[0]) { ok = ps(dir); if (ok && pos > 0 && out[pos - 1] != '\\' && out[pos - 1] != '/') ok = pc('\\'); }
+  if (ok) ok = ps(fn);
+  if (ok && ext && ext[0]) { if (ext[0] != '.') ok = pc('.'); if (ok) ok = ps(ext); }
+  if (!ok) { out[0] = 0; set_errno_from_host(ERANGE); return ERANGE; }
+  out[pos] = 0; return 0;
+}
+static void TRT_GUEST_ABI crt__makepath(char* out, const char* drv, const char* dir, const char* fn, const char* ext) {
+  if (!out) return;
+  size_t pos = 0;
+  auto ps = [&](const char* s) { if (!s) return; while (*s && pos < 259) out[pos++] = *s++; };
+  if (drv && drv[0]) { out[pos++] = drv[0]; if (pos < 259) out[pos++] = ':'; }
+  if (dir && dir[0]) { ps(dir); if (pos > 0 && out[pos - 1] != '\\' && out[pos - 1] != '/' && pos < 259) out[pos++] = '\\'; }
+  ps(fn);
+  if (ext && ext[0]) { if (ext[0] != '.' && pos < 259) out[pos++] = '.'; ps(ext); }
+  out[pos] = '\0';
+}
+static void TRT_GUEST_ABI crt__wmakepath(u16* out, const u16* d, const u16* dir, const u16* fn, const u16* ext) { crt__wmakepath_s(out, 260, d, dir, fn, ext); }
+static i32 TRT_GUEST_ABI crt__mktemp_s(char* tmpl, u64 size) {
+  if (!tmpl || size == 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  size_t len = strnlen(tmpl, (size_t)size);
+  if (len == (size_t)size || len < 6) { set_errno_from_host(EINVAL); return EINVAL; }
+  for (size_t i = len - 6; i < len; ++i) if (tmpl[i] != 'X') { set_errno_from_host(EINVAL); return EINVAL; }
+  char tag[8]; snprintf(tag, sizeof(tag), "%06u", (unsigned)(g_msvcrt_mktemp_seq.fetch_add(1) % 1000000u));
+  memcpy(tmpl + len - 6, tag, 6); return 0;
+}
+static char* TRT_GUEST_ABI crt__mktemp(char* t) { return (t && crt__mktemp_s(t, strlen(t) + 1) == 0) ? t : nullptr; }
+static i32 TRT_GUEST_ABI crt__wmktemp_s(u16* tmpl, u64 size) {
+  if (!tmpl || size == 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  size_t len = 0; while (len < size && tmpl[len]) ++len;
+  if (len == size || len < 6) { set_errno_from_host(EINVAL); return EINVAL; }
+  for (size_t i = len - 6; i < len; ++i) if (tmpl[i] != 'X') { set_errno_from_host(EINVAL); return EINVAL; }
+  char tag[8]; snprintf(tag, sizeof(tag), "%06u", (unsigned)(g_msvcrt_mktemp_seq.fetch_add(1) % 1000000u));
+  for (int i = 0; i < 6; ++i) tmpl[len - 6 + i] = (u16)(u8)tag[i];
+  return 0;
+}
+static u16* TRT_GUEST_ABI crt__wmktemp(u16* t) {
+  if (!t) { set_errno_from_host(EINVAL); return nullptr; }
+  size_t l = 0; while (t[l]) ++l;
+  return crt__wmktemp_s(t, l + 1) == 0 ? t : nullptr;
+}
+static u16* TRT_GUEST_ABI crt__wtempnam(const u16* dir, const u16* pfx) {
+  char d8[512] = {0}, p8[256] = {0};
+  if (dir) utf16_to_utf8(dir, d8, sizeof(d8));
+  if (pfx) utf16_to_utf8(pfx, p8, sizeof(p8));
+  char* r = crt__tempnam(dir ? d8 : nullptr, pfx ? p8 : nullptr);
+  if (!r) return nullptr;
+  size_t n = strlen(r);
+  u16* out = (u16*)crt_malloc((n + 1) * sizeof(u16));
+  if (out) for (size_t i = 0; i <= n; ++i) out[i] = (u16)(u8)r[i];
+  crt_free(r); return out;
+}
+
+// ---- Lane 3 Part 2: Time & C99/C11/POSIX Math ------------------------------
+static i32 TRT_GUEST_ABI crt__time32(i32* t) { i64 n = crt__time64(nullptr); if (t) *t = (i32)n; return (i32)n; }
+static double TRT_GUEST_ABI crt_difftime(i64 t1, i64 t0) { return (double)(t1 - t0); }
+static double TRT_GUEST_ABI crt__difftime32(i32 t1, i32 t0) { return (double)((i64)t1 - (i64)t0); }
+static i32 TRT_GUEST_ABI crt__localtime64_s(win_tm* out, const i64* t) {
+  if (!out || !t) { set_errno_from_host(EINVAL); return EINVAL; }
+  int err = 0;
+  if (trt_crt_localtime64_fill(t, (trt_crt_tm*)out, &err) != 0) { int e = err ? err : EINVAL; set_errno_from_host(e); return e; }
+  return 0;
+}
+static win_tm* TRT_GUEST_ABI crt__localtime32(const i32* t) {
+  if (!t) { set_errno_from_host(EINVAL); return nullptr; }
+  i64 t64 = (i64)*t; return crt__localtime64(&t64);
+}
+static i32 TRT_GUEST_ABI crt__localtime32_s(win_tm* out, const i32* t) {
+  if (!out || !t) { set_errno_from_host(EINVAL); return EINVAL; }
+  i64 t64 = (i64)*t; return crt__localtime64_s(out, &t64);
+}
+static win_tm* TRT_GUEST_ABI crt__gmtime32(const i32* t) {
+  if (!t) { set_errno_from_host(EINVAL); return nullptr; }
+  i64 t64 = (i64)*t; return crt__gmtime64(&t64);
+}
+static i32 TRT_GUEST_ABI crt__gmtime64_s(win_tm* out, const i64* t) {
+  if (!out || !t) { set_errno_from_host(EINVAL); return EINVAL; }
+  if (trt_crt_gmtime64_fill(t, (trt_crt_tm*)out) != 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__gmtime32_s(win_tm* out, const i32* t) {
+  if (!out || !t) { set_errno_from_host(EINVAL); return EINVAL; }
+  i64 t64 = (i64)*t; return crt__gmtime64_s(out, &t64);
+}
+static i32 TRT_GUEST_ABI crt__mktime32(win_tm* tm_in) {
+  i64 r = crt_mktime(tm_in); return (r < 0 || r > 0x7FFFFFFFLL) ? -1 : (i32)r;
+}
+static i64 TRT_GUEST_ABI crt__mkgmtime64(win_tm* tm_in) {
+  int err = 0; i64 r = trt_crt_mkgmtime64((trt_crt_tm*)tm_in, &err);
+  if (err) set_errno_from_host(err); return r;
+}
+static i32 TRT_GUEST_ABI crt__mkgmtime32(win_tm* tm_in) {
+  i64 r = crt__mkgmtime64(tm_in); return (r < 0 || r > 0x7FFFFFFFLL) ? -1 : (i32)r;
+}
+static char* TRT_GUEST_ABI crt__ctime32(const i32* t) {
+  if (!t) { set_errno_from_host(EINVAL); return nullptr; }
+  i64 t64 = (i64)*t; return crt_ctime(&t64);
+}
+static i32 TRT_GUEST_ABI crt__ctime64_s(char* buf, u64 cap, const i64* t) {
+  if (!buf || cap < 26 || !t) { if (buf && cap) buf[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  win_tm lt; i32 rc = crt__localtime64_s(&lt, t);
+  if (rc != 0) { buf[0] = 0; return rc; }
+  crt_format_asctime(&lt, buf, cap); return 0;
+}
+static i32 TRT_GUEST_ABI crt__ctime32_s(char* buf, u64 cap, const i32* t) {
+  if (!t) { if (buf && cap) buf[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  i64 t64 = (i64)*t; return crt__ctime64_s(buf, cap, &t64);
+}
+static u16* TRT_GUEST_ABI crt__wctime32(const i32* t) {
+  if (!t) { set_errno_from_host(EINVAL); return nullptr; }
+  i64 t64 = (i64)*t; return crt__wctime(&t64);
+}
+static i32 TRT_GUEST_ABI crt__wctime64_s(u16* buf, u64 cap, const i64* t) {
+  if (!buf || cap < 26 || !t) { if (buf && cap) buf[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  char tmp[32]; i32 rc = crt__ctime64_s(tmp, sizeof(tmp), t);
+  if (rc != 0) { buf[0] = 0; return rc; }
+  for (int i = 0; i < 26; ++i) buf[i] = (u16)(u8)tmp[i];
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__wctime32_s(u16* buf, u64 cap, const i32* t) {
+  if (!t) { if (buf && cap) buf[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  i64 t64 = (i64)*t; return crt__wctime64_s(buf, cap, &t64);
+}
+static i32 TRT_GUEST_ABI crt_asctime_s(char* buf, u64 cap, const win_tm* t) {
+  if (!buf || cap < 26 || !t) { if (buf && cap) buf[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  crt_format_asctime(t, buf, cap); return 0;
+}
+static u16* TRT_GUEST_ABI crt__wasctime(const win_tm* t) {
+  static thread_local u16 wbuf[32];
+  if (!t) { set_errno_from_host(EINVAL); return nullptr; }
+  char tmp[32]; crt_format_asctime(t, tmp, sizeof(tmp));
+  for (int i = 0; i < 26; ++i) wbuf[i] = (u16)(u8)tmp[i];
+  return wbuf;
+}
+static i32 TRT_GUEST_ABI crt__wasctime_s(u16* buf, u64 cap, const win_tm* t) {
+  if (!buf || cap < 26 || !t) { if (buf && cap) buf[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  char tmp[32]; crt_format_asctime(t, tmp, sizeof(tmp));
+  for (int i = 0; i < 26; ++i) buf[i] = (u16)(u8)tmp[i];
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__ftime64_s(win_timeb64* tb) {
+  if (!tb) { set_errno_from_host(EINVAL); return EINVAL; }
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  tb->time = (i64)(ms / 1000); tb->millitm = (u16)(ms % 1000);
+  tb->timezone = (i16)(g_msvcrt_timezone / 60); tb->dstflag = (i16)(g_msvcrt_daylight ? 1 : 0);
+  return 0;
+}
+static void TRT_GUEST_ABI crt__ftime64(win_timeb64* tb) { crt__ftime64_s(tb); }
+static i32 TRT_GUEST_ABI crt__ftime32_s(win_timeb32* tb) {
+  if (!tb) { set_errno_from_host(EINVAL); return EINVAL; }
+  win_timeb64 b; crt__ftime64_s(&b);
+  tb->time = (i32)b.time; tb->millitm = b.millitm; tb->timezone = b.timezone; tb->dstflag = b.dstflag;
+  return 0;
+}
+static void TRT_GUEST_ABI crt__ftime32(win_timeb32* tb) { crt__ftime32_s(tb); }
+static i32 TRT_GUEST_ABI crt__get_timezone(i32* o) { if (!o) { set_errno_from_host(EINVAL); return EINVAL; } *o = g_msvcrt_timezone; return 0; }
+static i32 TRT_GUEST_ABI crt__get_daylight(i32* o) { if (!o) { set_errno_from_host(EINVAL); return EINVAL; } *o = g_msvcrt_daylight; return 0; }
+static i32 TRT_GUEST_ABI crt__get_dstbias(i32* o) { if (!o) { set_errno_from_host(EINVAL); return EINVAL; } *o = g_msvcrt_dstbias; return 0; }
+static i32 TRT_GUEST_ABI crt__get_tzname(u64* ret, char* buf, u64 cap, i32 idx) {
+  if (!ret || (idx != 0 && idx != 1) || (buf && cap == 0)) { set_errno_from_host(EINVAL); return EINVAL; }
+  const char* src = g_msvcrt_tzname[idx] ? g_msvcrt_tzname[idx] : "UTC";
+  size_t need = strlen(src) + 1; *ret = need;
+  if (!buf) return 0;
+  if (need > cap) { memcpy(buf, src, cap - 1); buf[cap - 1] = 0; set_errno_from_host(ERANGE); return ERANGE; }
+  memcpy(buf, src, need); return 0;
+}
+static i32 TRT_GUEST_ABI crt__timespec64_get(win_timespec64* ts, i32 base) {
+  if (!ts || base != 1) return 0;
+  auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  ts->tv_sec = (i64)(ns / 1000000000LL); ts->tv_nsec = (i32)(ns % 1000000000LL); ts->_pad = 0;
+  return base;
+}
+static i32 TRT_GUEST_ABI crt__timespec32_get(win_timespec32* ts, i32 base) {
+  if (!ts || base != 1) return 0;
+  win_timespec64 b; if (!crt__timespec64_get(&b, base)) return 0;
+  ts->tv_sec = (i32)b.tv_sec; ts->tv_nsec = b.tv_nsec; return base;
+}
+static u64 TRT_GUEST_ABI crt__strftime_l(char* b, u64 m, const char* f, const win_tm* t, void*) { return crt_strftime(b, m, f, t); }
+static u64 TRT_GUEST_ABI crt__wcsftime_l(u16* b, u64 m, const u16* f, const win_tm* t, void*) { return crt_wcsftime(b, m, f, t); }
+
+// ---- C99 / C11 / POSIX Math ------------------------------------------------
+static double TRT_GUEST_ABI crt_cbrt(double x) { return ::cbrt(x); }
+static float  TRT_GUEST_ABI crt_cbrtf(float x) { return ::cbrtf(x); }
+static double TRT_GUEST_ABI crt_expm1(double x) { return ::expm1(x); }
+static float  TRT_GUEST_ABI crt_expm1f(float x) { return ::expm1f(x); }
+static double TRT_GUEST_ABI crt_log1p(double x) { return ::log1p(x); }
+static float  TRT_GUEST_ABI crt_log1pf(float x) { return ::log1pf(x); }
+static float  TRT_GUEST_ABI crt_log2f(float x) { return ::log2f(x); }
+static double TRT_GUEST_ABI crt_acosh(double x) { return ::acosh(x); }
+static float  TRT_GUEST_ABI crt_acoshf(float x) { return ::acoshf(x); }
+static double TRT_GUEST_ABI crt_asinh(double x) { return ::asinh(x); }
+static float  TRT_GUEST_ABI crt_asinhf(float x) { return ::asinhf(x); }
+static double TRT_GUEST_ABI crt_atanh(double x) { return ::atanh(x); }
+static float  TRT_GUEST_ABI crt_atanhf(float x) { return ::atanhf(x); }
+static double TRT_GUEST_ABI crt_erf(double x) { return ::erf(x); }
+static float  TRT_GUEST_ABI crt_erff(float x) { return ::erff(x); }
+static double TRT_GUEST_ABI crt_erfc(double x) { return ::erfc(x); }
+static float  TRT_GUEST_ABI crt_erfcf(float x) { return ::erfcf(x); }
+static double TRT_GUEST_ABI crt_tgamma(double x) { return ::tgamma(x); }
+static float  TRT_GUEST_ABI crt_tgammaf(float x) { return ::tgammaf(x); }
+static double TRT_GUEST_ABI crt_lgamma(double x) { return ::lgamma(x); }
+static float  TRT_GUEST_ABI crt_lgammaf(float x) { return ::lgammaf(x); }
+static double TRT_GUEST_ABI crt_fma(double a, double b, double c) { return ::fma(a, b, c); }
+static float  TRT_GUEST_ABI crt_fmaf(float a, float b, float c) { return ::fmaf(a, b, c); }
+static double TRT_GUEST_ABI crt_fmax(double a, double b) { return ::fmax(a, b); }
+static float  TRT_GUEST_ABI crt_fmaxf(float a, float b) { return ::fmaxf(a, b); }
+static double TRT_GUEST_ABI crt_fmin(double a, double b) { return ::fmin(a, b); }
+static float  TRT_GUEST_ABI crt_fminf(float a, float b) { return ::fminf(a, b); }
+static double TRT_GUEST_ABI crt_fdim(double a, double b) { return ::fdim(a, b); }
+static float  TRT_GUEST_ABI crt_fdimf(float a, float b) { return ::fdimf(a, b); }
+static double TRT_GUEST_ABI crt_remquo(double x, double y, i32* q) { int qi = 0; double r = ::remquo(x, y, &qi); if (q) *q = qi; return r; }
+static float  TRT_GUEST_ABI crt_remquof(float x, float y, i32* q) { int qi = 0; float r = ::remquof(x, y, &qi); if (q) *q = qi; return r; }
+static double TRT_GUEST_ABI crt_remainder(double x, double y) { return ::remainder(x, y); }
+static float  TRT_GUEST_ABI crt_remainderf(float x, float y) { return ::remainderf(x, y); }
+static double TRT_GUEST_ABI crt_nextafter(double x, double y) { return ::nextafter(x, y); }
+static float  TRT_GUEST_ABI crt_nextafterf(float x, float y) { return ::nextafterf(x, y); }
+static double TRT_GUEST_ABI crt_copysign(double x, double y) { return ::copysign(x, y); }
+static float  TRT_GUEST_ABI crt_copysignf(float x, float y) { return ::copysignf(x, y); }
+static double TRT_GUEST_ABI crt_scalbn(double x, i32 n) { return ::scalbn(x, n); }
+static float  TRT_GUEST_ABI crt_scalbnf(float x, i32 n) { return ::scalbnf(x, n); }
+static double TRT_GUEST_ABI crt_scalbln(double x, i32 n) { return ::scalbln(x, (long)n); }
+static float  TRT_GUEST_ABI crt_scalblnf(float x, i32 n) { return ::scalblnf(x, (long)n); }
+static i32    TRT_GUEST_ABI crt_ilogb(double x) { return (i32)::ilogb(x); }
+static i32    TRT_GUEST_ABI crt_ilogbf(float x) { return (i32)::ilogbf(x); }
+static double TRT_GUEST_ABI crt_logb(double x) { return ::logb(x); }
+static float  TRT_GUEST_ABI crt_logbf(float x) { return ::logbf(x); }
+static double TRT_GUEST_ABI crt_nearbyint(double x) { return ::nearbyint(x); }
+static float  TRT_GUEST_ABI crt_nearbyintf(float x) { return ::nearbyintf(x); }
+static double TRT_GUEST_ABI crt_rint(double x) { return ::rint(x); }
+static float  TRT_GUEST_ABI crt_rintf(float x) { return ::rintf(x); }
+static i32    TRT_GUEST_ABI crt_lrint(double x) { return (i32)::lrint(x); }
+static i32    TRT_GUEST_ABI crt_lrintf(float x) { return (i32)::lrintf(x); }
+static i64    TRT_GUEST_ABI crt_llrint(double x) { return (i64)::llrint(x); }
+static i64    TRT_GUEST_ABI crt_llrintf(float x) { return (i64)::llrintf(x); }
+static i32    TRT_GUEST_ABI crt_lround(double x) { return (i32)::lround(x); }
+static i32    TRT_GUEST_ABI crt_lroundf(float x) { return (i32)::lroundf(x); }
+static i64    TRT_GUEST_ABI crt_llround(double x) { return (i64)::llround(x); }
+static i64    TRT_GUEST_ABI crt_llroundf(float x) { return (i64)::llroundf(x); }
+static float  TRT_GUEST_ABI crt_roundf(float x) { return ::roundf(x); }
+static float  TRT_GUEST_ABI crt_truncf(float x) { return ::truncf(x); }
+static double TRT_GUEST_ABI crt_hypot(double x, double y) { return ::hypot(x, y); }
+static float  TRT_GUEST_ABI crt_hypotf(float x, float y) { return ::hypotf(x, y); }
+#ifdef _WIN32
+static double TRT_GUEST_ABI crt__j0(double x) { return ::_j0(x); }
+static double TRT_GUEST_ABI crt__j1(double x) { return ::_j1(x); }
+static double TRT_GUEST_ABI crt__jn(i32 n, double x) { return ::_jn(n, x); }
+static double TRT_GUEST_ABI crt__y0(double x) { return ::_y0(x); }
+static double TRT_GUEST_ABI crt__y1(double x) { return ::_y1(x); }
+static double TRT_GUEST_ABI crt__yn(i32 n, double x) { return ::_yn(n, x); }
+#else
+static double TRT_GUEST_ABI crt__j0(double x) { return ::j0(x); }
+static double TRT_GUEST_ABI crt__j1(double x) { return ::j1(x); }
+static double TRT_GUEST_ABI crt__jn(i32 n, double x) { return ::jn(n, x); }
+static double TRT_GUEST_ABI crt__y0(double x) { return ::y0(x); }
+static double TRT_GUEST_ABI crt__y1(double x) { return ::y1(x); }
+static double TRT_GUEST_ABI crt__yn(i32 n, double x) { return ::yn(n, x); }
+#endif
+static double TRT_GUEST_ABI crt__chgsign(double x) { u64 b = 0; memcpy(&b, &x, 8); b ^= (1ull << 63); memcpy(&x, &b, 8); return x; }
+static float  TRT_GUEST_ABI crt__chgsignf(float x) { u32 b = 0; memcpy(&b, &x, 4); b ^= (1u << 31); memcpy(&x, &b, 4); return x; }
+static i32 TRT_GUEST_ABI crt__isnanf(float x) { return std::isnan(x) ? 1 : 0; }
+static i32 TRT_GUEST_ABI crt__finitef(float x) { return std::isfinite(x) ? 1 : 0; }
+static i32 TRT_GUEST_ABI crt__fpclassf(float x) {
+  u32 bits = 0; memcpy(&bits, &x, 4);
+  const bool neg = (bits >> 31) != 0; const u32 exp = (bits >> 23) & 0xFFu; const u32 frac = bits & 0x7FFFFFu;
+  if (exp == 0xFFu) return frac == 0 ? (neg ? 0x0004 : 0x0200) : ((frac & 0x400000u) ? 0x0002 : 0x0001);
+  if (exp == 0) return frac == 0 ? (neg ? 0x0020 : 0x0040) : (neg ? 0x0010 : 0x0080);
+  return neg ? 0x0008 : 0x0100;
+}
+static i16 TRT_GUEST_ABI crt__dclass(double x) {
+  if (std::isnan(x)) return 2; if (std::isinf(x)) return 1; if (x == 0.0) return 0;
+  return std::fpclassify(x) == FP_SUBNORMAL ? -2 : -1;
+}
+static i16 TRT_GUEST_ABI crt__fdclass(float x) {
+  if (std::isnan(x)) return 2; if (std::isinf(x)) return 1; if (x == 0.0f) return 0;
+  return std::fpclassify(x) == FP_SUBNORMAL ? -2 : -1;
+}
+static i32 TRT_GUEST_ABI crt__dsign(double x) { return std::signbit(x) ? 1 : 0; }
+static i32 TRT_GUEST_ABI crt__fdsign(float x) { return std::signbit(x) ? 1 : 0; }
+static i16 TRT_GUEST_ABI crt__dtest(double* px) { return px ? crt__dclass(*px) : 0; }
+static i16 TRT_GUEST_ABI crt__fdtest(float* px) { return px ? crt__fdclass(*px) : 0; }
+static double TRT_GUEST_ABI crt_nan(const char* tag) { return ::nan(tag ? tag : ""); }
+static float  TRT_GUEST_ABI crt_nanf(const char* tag) { return ::nanf(tag ? tag : ""); }
+
+// ---- Lane 3 Part 3: _mb* Multibyte & _l Locale Variants --------------------
+static i32 TRT_GUEST_ABI crt__getmbcp(void) { return g_msvcrt_mbcp.load(); }
+static i32 TRT_GUEST_ABI crt__setmbcp(i32 cp) {
+  if (cp == 0 || cp == -2 || cp == -3 || cp == -4) { g_msvcrt_mbcp.store(cp == 0 ? 0 : 1252); return 0; }
+  if (cp > 0) { g_msvcrt_mbcp.store(cp); return 0; }
+  set_errno_from_host(EINVAL); return -1;
+}
+static i32 TRT_GUEST_ABI crt__ismbbtrail(u32) { return 0; }
+static i32 TRT_GUEST_ABI crt__ismbcalnum(u32 c) { return (c < 256) ? isalnum((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbcalpha(u32 c) { return (c < 256) ? isalpha((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbcdigit(u32 c) { return (c < 256) ? isdigit((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbcspace(u32 c) { return (c < 256) ? isspace((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbclower(u32 c) { return (c < 256) ? islower((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbcupper(u32 c) { return (c < 256) ? isupper((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbcprint(u32 c) { return (c < 256) ? isprint((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__ismbcpunct(u32 c) { return (c < 256) ? ispunct((u8)c) : 0; }
+static u32 TRT_GUEST_ABI crt__mbctolower(u32 c) { return (c < 256) ? (u32)tolower((u8)c) : c; }
+static u32 TRT_GUEST_ABI crt__mbctoupper(u32 c) { return (c < 256) ? (u32)toupper((u8)c) : c; }
+static u8* TRT_GUEST_ABI crt__mbschr(const u8* s, u32 c) { return s ? (u8*)strchr((const char*)s, (int)(c & 0xFFu)) : nullptr; }
+static u8* TRT_GUEST_ABI crt__mbsrchr(const u8* s, u32 c) { return s ? (u8*)strrchr((const char*)s, (int)(c & 0xFFu)) : nullptr; }
+static i32 TRT_GUEST_ABI crt__mbsicmp(const u8* a, const u8* b) { return crt__stricmp((const char*)a, (const char*)b); }
+static i32 TRT_GUEST_ABI crt__mbsncmp(const u8* a, const u8* b, u64 n) {
+  if (!a || !b) return a ? 1 : (b ? -1 : 0);
+  return strncmp((const char*)a, (const char*)b, (size_t)n);
+}
+static i32 TRT_GUEST_ABI crt__mbsnicmp(const u8* a, const u8* b, u64 n) { return crt__strnicmp((const char*)a, (const char*)b, n); }
+static u64 TRT_GUEST_ABI crt__mbslen(const u8* s) { return s ? strlen((const char*)s) : 0; }
+static u64 TRT_GUEST_ABI crt__mbsnlen(const u8* s, u64 m) { return s ? strnlen((const char*)s, (size_t)m) : 0; }
+static u8* TRT_GUEST_ABI crt__mbscpy(u8* d, const u8* s) { return (d && s) ? (u8*)strcpy((char*)d, (const char*)s) : d; }
+static i32 TRT_GUEST_ABI crt__mbscpy_s(u8* d, u64 cap, const u8* s) {
+  if (!d || cap == 0 || !s) { if (d && cap) d[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  size_t n = strlen((const char*)s);
+  if (n + 1 > cap) { d[0] = 0; set_errno_from_host(ERANGE); return ERANGE; }
+  memcpy(d, s, n + 1); return 0;
+}
+static u8* TRT_GUEST_ABI crt__mbsncpy(u8* d, const u8* s, u64 n) { return (d && s) ? (u8*)strncpy((char*)d, (const char*)s, (size_t)n) : d; }
+static i32 TRT_GUEST_ABI crt__mbsncpy_s(u8* d, u64 cap, const u8* s, u64 cnt) {
+  if (!d || cap == 0 || !s) { if (d && cap) d[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  size_t sl = strlen((const char*)s), n = (cnt == (u64)-1) ? sl : (sl < cnt ? sl : (size_t)cnt);
+  if (n + 1 > cap) {
+    if (cnt == (u64)-1) { memcpy(d, s, cap - 1); d[cap - 1] = 0; return 80; }
+    d[0] = 0; set_errno_from_host(ERANGE); return ERANGE;
+  }
+  memcpy(d, s, n); d[n] = 0; return 0;
+}
+static u8* TRT_GUEST_ABI crt__mbscat(u8* d, const u8* s) { return (d && s) ? (u8*)strcat((char*)d, (const char*)s) : d; }
+static i32 TRT_GUEST_ABI crt__mbscat_s(u8* d, u64 cap, const u8* s) {
+  if (!d || cap == 0 || !s) { if (d && cap) d[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  size_t dl = strnlen((const char*)d, (size_t)cap), sl = strlen((const char*)s);
+  if (dl + sl + 1 > cap) { d[0] = 0; set_errno_from_host(ERANGE); return ERANGE; }
+  memcpy(d + dl, s, sl + 1); return 0;
+}
+static u8* TRT_GUEST_ABI crt__mbsncat(u8* d, const u8* s, u64 n) { return (d && s) ? (u8*)strncat((char*)d, (const char*)s, (size_t)n) : d; }
+static i32 TRT_GUEST_ABI crt__mbsncat_s(u8* d, u64 cap, const u8* s, u64 cnt) {
+  if (!d || cap == 0 || !s) { if (d && cap) d[0] = 0; set_errno_from_host(EINVAL); return EINVAL; }
+  size_t dl = strnlen((const char*)d, (size_t)cap), sl = strlen((const char*)s);
+  size_t n = (cnt == (u64)-1) ? sl : (sl < cnt ? sl : (size_t)cnt);
+  if (dl + n + 1 > cap) { d[0] = 0; set_errno_from_host(ERANGE); return ERANGE; }
+  memcpy(d + dl, s, n); d[dl + n] = 0; return 0;
+}
+static u8* TRT_GUEST_ABI crt__mbsinc(const u8* s) { return s ? (u8*)(s + 1) : nullptr; }
+static u8* TRT_GUEST_ABI crt__mbsdec(const u8* a, const u8* c) { return (a && c && c > a) ? (u8*)(c - 1) : nullptr; }
+static u32 TRT_GUEST_ABI crt__mbsnextc(const u8* s) { return s ? (u32)*s : 0; }
+static u8* TRT_GUEST_ABI crt__mbsninc(const u8* s, u64 n) { if (!s) return nullptr; for (u64 i = 0; i < n && *s; ++i) ++s; return (u8*)s; }
+static u64 TRT_GUEST_ABI crt__mbsnbcnt(const u8* s, u64 n) { if (!s) return 0; u64 i = 0; while (i < n && s[i]) ++i; return i; }
+static u64 TRT_GUEST_ABI crt__mbsnccnt(const u8* s, u64 n) { return crt__mbsnbcnt(s, n); }
+static u8* TRT_GUEST_ABI crt__mbspbrk(const u8* s, const u8* t) { return (s && t) ? (u8*)strpbrk((const char*)s, (const char*)t) : nullptr; }
+static u64 TRT_GUEST_ABI crt__mbsspn(const u8* s, const u8* t) { return (s && t) ? strspn((const char*)s, (const char*)t) : 0; }
+static u64 TRT_GUEST_ABI crt__mbscspn(const u8* s, const u8* t) { return (s && t) ? strcspn((const char*)s, (const char*)t) : 0; }
+static u8* TRT_GUEST_ABI crt__mbstok_s(u8* str, const u8* delim, u8** ctx) {
+  if (!delim || !ctx) { set_errno_from_host(EINVAL); return nullptr; }
+  u8* p = str ? str : *ctx; if (!p) return nullptr;
+  p += strspn((const char*)p, (const char*)delim);
+  if (!*p) { *ctx = nullptr; return nullptr; }
+  u8* tok = p; p += strcspn((const char*)p, (const char*)delim);
+  if (*p) { *p = 0; *ctx = p + 1; } else { *ctx = nullptr; }
+  return tok;
+}
+static u8* TRT_GUEST_ABI crt__mbstok(u8* str, const u8* delim) {
+  static thread_local u8* t_ctx = nullptr; return crt__mbstok_s(str, delim, &t_ctx);
+}
+static u8* TRT_GUEST_ABI crt__mbslwr(u8* s) { return (u8*)crt__strlwr((char*)s); }
+static i32 TRT_GUEST_ABI crt__mbslwr_s(u8* s, u64 cap) {
+  if (!s || cap == 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  for (u64 i = 0; i < cap && s[i]; ++i) s[i] = (u8)tolower(s[i]);
+  return 0;
+}
+static u8* TRT_GUEST_ABI crt__mbsupr(u8* s) { if (!s) return nullptr; for (u8* p = s; *p; ++p) *p = (u8)toupper(*p); return s; }
+static i32 TRT_GUEST_ABI crt__mbsupr_s(u8* s, u64 cap) {
+  if (!s || cap == 0) { set_errno_from_host(EINVAL); return EINVAL; }
+  for (u64 i = 0; i < cap && s[i]; ++i) s[i] = (u8)toupper(s[i]);
+  return 0;
+}
+
+// ---- _l Locale Variants ----------------------------------------------------
+static i32 TRT_GUEST_ABI crt__stricmp_l(const char* a, const char* b, void*) { return crt__stricmp(a, b); }
+static i32 TRT_GUEST_ABI crt__strnicmp_l(const char* a, const char* b, u64 n, void*) { return crt__strnicmp(a, b, n); }
+static i32 TRT_GUEST_ABI crt__strcoll_l(const char* a, const char* b, void*) { return crt_strcoll(a, b); }
+static i32 TRT_GUEST_ABI crt__stricoll_l(const char* a, const char* b, void*) { return crt__stricmp(a, b); }
+static i32 TRT_GUEST_ABI crt__strncoll_l(const char* a, const char* b, u64 n, void*) { return strncmp(a ? a : "", b ? b : "", (size_t)n); }
+static i32 TRT_GUEST_ABI crt__strnicoll_l(const char* a, const char* b, u64 n, void*) { return crt__strnicmp(a, b, n); }
+static u64 TRT_GUEST_ABI crt__strxfrm_l(char* d, const char* s, u64 n, void*) { return crt_strxfrm(d, s, n); }
+static char* TRT_GUEST_ABI crt__strlwr_l(char* s, void*) { return crt__strlwr(s); }
+static char* TRT_GUEST_ABI crt__strupr_l(char* s, void*) { return (char*)crt__mbsupr((u8*)s); }
+static i32 TRT_GUEST_ABI crt__strlwr_s_l(char* s, u64 c, void*) { return crt__mbslwr_s((u8*)s, c); }
+static i32 TRT_GUEST_ABI crt__strupr_s_l(char* s, u64 c, void*) { return crt__mbsupr_s((u8*)s, c); }
+static double TRT_GUEST_ABI crt__strtod_l(const char* s, char** e, void*) { return crt_s4_strtod(s, e); }
+static float  TRT_GUEST_ABI crt__strtof_l(const char* s, char** e, void*) { return s ? strtof(s, e) : 0.0f; }
+static i64    TRT_GUEST_ABI crt__strtol_l(const char* s, char** e, i32 b, void*) { return crt_strtol(s, e, b); }
+static u32    TRT_GUEST_ABI crt__strtoul_l(const char* s, char** e, i32 b, void*) { return crt_strtoul(s, e, b); }
+static i64    TRT_GUEST_ABI crt__strtoi64_l(const char* s, char** e, i32 b, void*) { return crt__strtoi64(s, e, b); }
+static u64    TRT_GUEST_ABI crt__strtoui64_l(const char* s, char** e, i32 b, void*) { return crt__strtoui64(s, e, b); }
+static i32    TRT_GUEST_ABI crt__atoi_l(const char* s, void*) { return crt_atoi(s); }
+static i32    TRT_GUEST_ABI crt__atol_l(const char* s, void*) { return crt_atol(s); }
+static double TRT_GUEST_ABI crt__atof_l(const char* s, void*) { return crt_atof(s); }
+static i64    TRT_GUEST_ABI crt__atoi64_l(const char* s, void*) { return s ? (i64)strtoll(s, nullptr, 10) : 0; }
+static i32 TRT_GUEST_ABI crt__wcsicmp_l(const u16* a, const u16* b, void*) { return crt__wcsicmp(a, b); }
+static i32 TRT_GUEST_ABI crt__wcsnicmp_l(const u16* a, const u16* b, u64 n, void*) { return crt__wcsnicmp(a, b, n); }
+static i32 TRT_GUEST_ABI crt__wcscoll_l(const u16* a, const u16* b, void*) { return crt_wcscoll(a, b); }
+static i32 TRT_GUEST_ABI crt__wcsicoll_l(const u16* a, const u16* b, void*) { return crt__wcsicmp(a, b); }
+static i32 TRT_GUEST_ABI crt__wcsncoll_l(const u16* a, const u16* b, u64 n, void*) {
+  if (!a || !b) return a ? 1 : (b ? -1 : 0);
+  for (u64 i = 0; i < n; ++i) { if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; if (!a[i]) break; }
+  return 0;
+}
+static i32 TRT_GUEST_ABI crt__wcsnicoll_l(const u16* a, const u16* b, u64 n, void*) { return crt__wcsnicmp(a, b, n); }
+static u64 TRT_GUEST_ABI crt__wcsxfrm_l(u16* d, const u16* s, u64 n, void*) { return crt_wcsxfrm(d, s, n); }
+static u16* TRT_GUEST_ABI crt__wcslwr_l(u16* s, void*) { return crt__wcslwr(s); }
+static u16* TRT_GUEST_ABI crt__wcsupr_l(u16* s, void*) { if (!s) return nullptr; for (u16* p = s; *p; ++p) *p = crt_towupper(*p); return s; }
+static i32 TRT_GUEST_ABI crt__wcslwr_s_l(u16* s, u64 c, void*) { if (!s || !c) { set_errno_from_host(EINVAL); return EINVAL; } for (u64 i = 0; i < c && s[i]; ++i) s[i] = crt_towlower(s[i]); return 0; }
+static i32 TRT_GUEST_ABI crt__wcsupr_s_l(u16* s, u64 c, void*) { if (!s || !c) { set_errno_from_host(EINVAL); return EINVAL; } for (u64 i = 0; i < c && s[i]; ++i) s[i] = crt_towupper(s[i]); return 0; }
+static double TRT_GUEST_ABI crt__wcstod_l(const u16* s, u16** endp, void*) {
+  if (!s) { if (endp) *endp = nullptr; return 0.0; }
+  char t[128]; size_t n = 0; while (n + 1 < sizeof(t) && s[n] && s[n] < 128) { t[n] = (char)s[n]; ++n; } t[n] = 0;
+  char* e8 = nullptr; double v = strtod(t, &e8);
+  if (endp) *endp = (u16*)(s + (e8 ? (size_t)(e8 - t) : 0));
+  return v;
+}
+static float TRT_GUEST_ABI crt__wcstof_l(const u16* s, u16** e, void*) { return (float)crt__wcstod_l(s, e, nullptr); }
+static i64 TRT_GUEST_ABI crt__wcstol_l(const u16* s, u16** e, i32 b, void*) { return crt_wcstol(s, e, b); }
+static u64 TRT_GUEST_ABI crt__wcstoul_l(const u16* s, u16** e, i32 b, void*) { return crt_wcstoul(s, e, b); }
+static i64 TRT_GUEST_ABI crt__wcstoi64_l(const u16* s, u16** e, i32 b, void*) { return crt__wcstoi64(s, e, b); }
+static u64 TRT_GUEST_ABI crt__wcstoui64_l(const u16* s, u16** e, i32 b, void*) { return crt__wcstoui64(s, e, b); }
+static i32 TRT_GUEST_ABI crt__wtoi_l(const u16* s, void*) { return (i32)crt_wcstol(s, nullptr, 10); }
+static i32 TRT_GUEST_ABI crt__wtol_l(const u16* s, void*) { return (i32)crt_wcstol(s, nullptr, 10); }
+static double TRT_GUEST_ABI crt__wtof_l(const u16* s, void*) { return crt__wcstod_l(s, nullptr, nullptr); }
+static i64 TRT_GUEST_ABI crt__wtoi64_l(const u16* s, void*) { return crt__wcstoi64(s, nullptr, 10); }
+static i32 TRT_GUEST_ABI crt__isalnum_l(i32 c, void*) { return crt_isalnum(c); }
+static i32 TRT_GUEST_ABI crt__isalpha_l(i32 c, void*) { return crt_isalpha(c); }
+static i32 TRT_GUEST_ABI crt__isdigit_l(i32 c, void*) { return crt_isdigit(c); }
+static i32 TRT_GUEST_ABI crt__isxdigit_l(i32 c, void*) { return crt_isxdigit(c); }
+static i32 TRT_GUEST_ABI crt__isspace_l(i32 c, void*) { return crt_isspace(c); }
+static i32 TRT_GUEST_ABI crt__islower_l(i32 c, void*) { return crt_islower(c); }
+static i32 TRT_GUEST_ABI crt__isupper_l(i32 c, void*) { return crt_isupper(c); }
+static i32 TRT_GUEST_ABI crt__isprint_l(i32 c, void*) { return crt_isprint(c); }
+static i32 TRT_GUEST_ABI crt__ispunct_l(i32 c, void*) { return crt_ispunct(c); }
+static i32 TRT_GUEST_ABI crt__iscntrl_l(i32 c, void*) { return crt_iscntrl(c); }
+static i32 TRT_GUEST_ABI crt__isgraph_l(i32 c, void*) { return crt_isgraph(c); }
+static i32 TRT_GUEST_ABI crt__tolower_l(i32 c, void*) { return crt_tolower(c); }
+static i32 TRT_GUEST_ABI crt__toupper_l(i32 c, void*) { return crt_toupper(c); }
+static i32 TRT_GUEST_ABI crt__iswalnum_l(u16 c, void*) { return crt_iswalnum(c); }
+static i32 TRT_GUEST_ABI crt__iswalpha_l(u16 c, void*) { return crt_iswalpha(c); }
+static i32 TRT_GUEST_ABI crt__iswdigit_l(u16 c, void*) { return crt_iswdigit(c); }
+static i32 TRT_GUEST_ABI crt__iswxdigit_l(u16 c, void*) { return crt_iswxdigit(c); }
+static i32 TRT_GUEST_ABI crt__iswspace_l(u16 c, void*) { return crt_iswspace(c); }
+static i32 TRT_GUEST_ABI crt__iswlower_l(u16 c, void*) { return crt_iswlower(c); }
+static i32 TRT_GUEST_ABI crt__iswupper_l(u16 c, void*) { return crt_iswupper(c); }
+static i32 TRT_GUEST_ABI crt__iswprint_l(u16 c, void*) { return crt_iswprint(c); }
+static i32 TRT_GUEST_ABI crt__iswpunct_l(u16 c, void*) { return crt_iswpunct(c); }
+static i32 TRT_GUEST_ABI crt__iswcntrl_l(u16 c, void*) { return (c < 128) ? iscntrl((u8)c) : 0; }
+static i32 TRT_GUEST_ABI crt__iswgraph_l(u16 c, void*) { return (c < 128) ? isgraph((u8)c) : 0; }
+static u16 TRT_GUEST_ABI crt__towlower_l(u16 c, void*) { return crt_towlower(c); }
+static u16 TRT_GUEST_ABI crt__towupper_l(u16 c, void*) { return crt_towupper(c); }
+static u64 TRT_GUEST_ABI crt__mbstowcs_l(u16* d, const char* s, u64 n, void*) { return crt_mbstowcs(d, s, n); }
+static i32 TRT_GUEST_ABI crt__mbstowcs_s_l(u64* ret, u16* d, u64 cap, const char* s, u64 cnt, void*) {
+  if (!s || (d && !cap)) { set_errno_from_host(EINVAL); return EINVAL; }
+  size_t sl = strlen(s), tc = (cnt == (u64)-1) ? sl : (sl < cnt ? sl : (size_t)cnt);
+  if (!d) { if (ret) *ret = sl + 1; return 0; }
+  if (tc + 1 > cap) {
+    if (cnt == (u64)-1) { for (size_t i = 0; i + 1 < cap; ++i) d[i] = (u16)(u8)s[i]; d[cap - 1] = 0; if (ret) *ret = cap; return 80; }
+    d[0] = 0; set_errno_from_host(ERANGE); return ERANGE;
+  }
+  for (size_t i = 0; i < tc; ++i) d[i] = (u16)(u8)s[i];
+  d[tc] = 0; if (ret) *ret = tc + 1; return 0;
+}
+static u64 TRT_GUEST_ABI crt__wcstombs_l(char* d, const u16* s, u64 n, void*) { return crt_wcstombs(d, s, n); }
+static i32 TRT_GUEST_ABI crt__wcstombs_s_l(u64* ret, char* d, u64 cap, const u16* s, u64 cnt, void*) {
+  if (!s || (d && !cap)) { set_errno_from_host(EINVAL); return EINVAL; }
+  size_t sl = 0; while (s[sl]) ++sl;
+  size_t tc = (cnt == (u64)-1) ? sl : (sl < cnt ? sl : (size_t)cnt);
+  if (!d) { if (ret) *ret = sl + 1; return 0; }
+  if (tc + 1 > cap) {
+    if (cnt == (u64)-1) { for (size_t i = 0; i + 1 < cap; ++i) d[i] = (char)(s[i] & 0xFFu); d[cap - 1] = 0; if (ret) *ret = cap; return 80; }
+    d[0] = 0; set_errno_from_host(ERANGE); return ERANGE;
+  }
+  for (size_t i = 0; i < tc; ++i) d[i] = (char)(s[i] & 0xFFu);
+  d[tc] = 0; if (ret) *ret = tc + 1; return 0;
+}
+static i32 TRT_GUEST_ABI crt__mbtowc_l(u16* wc, const char* s, u64 n, void*) { return crt_mbtowc(wc, s, n); }
+static i32 TRT_GUEST_ABI crt__wctomb_l(char* s, u16 wc, void*) { return crt_wctomb(s, wc); }
+static i32 TRT_GUEST_ABI crt__wctomb_s_l(i32* ret, char* s, u64 cap, u16 wc, void*) {
+  if (!s) { if (ret) *ret = 0; return 0; }
+  if (cap < 1) { set_errno_from_host(ERANGE); return ERANGE; }
+  s[0] = (char)(wc & 0xFFu); if (ret) *ret = 1; return 0;
+}
+
+
+
 const trt_named_fn k_msvcrt_fns[] = {
     // CRT globals (data pointers)
     {"abs", (void*)&crt_abs},
@@ -3908,6 +4684,301 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"_wsopen",            (void*)&crt__wsopen},
     {"_sopen",             (void*)&crt__sopen},
     {"__wgetmainargs",     (void*)&crt___wgetmainargs},
+
+    // Lane 3: Wine POSIX-to-MSIX CRT exports
+    {"_wopen", (void*)&crt__wopen},
+    {"_sopen_s", (void*)&crt__sopen_s},
+    {"_wsopen_s", (void*)&crt__wsopen_s},
+    {"_creat", (void*)&crt__creat},
+    {"_wcreat", (void*)&crt__wcreat},
+    {"_tell", (void*)&crt__tell},
+    {"_eof", (void*)&crt__eof},
+    {"_commit", (void*)&crt__commit},
+    {"_chsize_s", (void*)&crt__chsize_s},
+    {"_locking", (void*)&crt__locking},
+    {"_dup2", (void*)&crt__dup2},
+    {"_pipe", (void*)&crt__pipe},
+    {"_umask", (void*)&crt__umask},
+    {"_umask_s", (void*)&crt__umask_s},
+    {"_stat32", (void*)&crt__stat},
+    {"_stat32i64", (void*)&crt__stat32i64},
+    {"_wstat32", (void*)&crt__wstat},
+    {"_wstat32i64", (void*)&crt__wstat32i64},
+    {"_fstat32", (void*)&crt__fstat},
+    {"_fstat64i32", (void*)&crt__fstat64i32},
+    {"_fstat32i64", (void*)&crt__fstat32i64},
+    {"_utime", (void*)&crt__utime64},
+    {"_utime32", (void*)&crt__utime32},
+    {"_utime64", (void*)&crt__utime64},
+    {"_wutime", (void*)&crt__wutime64},
+    {"_wutime32", (void*)&crt__wutime32},
+    {"_wutime64", (void*)&crt__wutime64},
+    {"_futime", (void*)&crt__futime64},
+    {"_futime32", (void*)&crt__futime32},
+    {"_futime64", (void*)&crt__futime64},
+    {"_access_s", (void*)&crt__access_s},
+    {"_waccess_s", (void*)&crt__waccess_s},
+    {"_getdrive", (void*)&crt__getdrive},
+    {"_chdrive", (void*)&crt__chdrive},
+    {"_getdrives", (void*)&crt__getdrives},
+    {"_getdcwd", (void*)&crt__getdcwd},
+    {"_wgetdcwd", (void*)&crt__wgetdcwd},
+    {"_splitpath", (void*)&crt__splitpath},
+    {"_splitpath_s", (void*)&crt__splitpath_s},
+    {"_wsplitpath_s", (void*)&crt__wsplitpath_s},
+    {"_makepath", (void*)&crt__makepath},
+    {"_wmakepath", (void*)&crt__wmakepath},
+    {"_wmakepath_s", (void*)&crt__wmakepath_s},
+    {"_mktemp", (void*)&crt__mktemp},
+    {"_wmktemp", (void*)&crt__wmktemp},
+    {"_mktemp_s", (void*)&crt__mktemp_s},
+    {"_wmktemp_s", (void*)&crt__wmktemp_s},
+    {"_wtempnam", (void*)&crt__wtempnam},
+    {"unlink", (void*)&crt__unlink},
+    {"_wremove", (void*)&crt__wunlink},
+    {"_time32", (void*)&crt__time32},
+    {"difftime", (void*)&crt_difftime},
+    {"_difftime32", (void*)&crt__difftime32},
+    {"_difftime64", (void*)&crt_difftime},
+    {"_localtime32", (void*)&crt__localtime32},
+    {"_localtime32_s", (void*)&crt__localtime32_s},
+    {"_localtime64_s", (void*)&crt__localtime64_s},
+    {"_gmtime32", (void*)&crt__gmtime32},
+    {"_gmtime32_s", (void*)&crt__gmtime32_s},
+    {"_gmtime64_s", (void*)&crt__gmtime64_s},
+    {"_mktime32", (void*)&crt__mktime32},
+    {"_mkgmtime", (void*)&crt__mkgmtime64},
+    {"_mkgmtime32", (void*)&crt__mkgmtime32},
+    {"_mkgmtime64", (void*)&crt__mkgmtime64},
+    {"_ctime32", (void*)&crt__ctime32},
+    {"_ctime64", (void*)&crt_ctime},
+    {"_ctime32_s", (void*)&crt__ctime32_s},
+    {"_ctime64_s", (void*)&crt__ctime64_s},
+    {"_wctime32", (void*)&crt__wctime32},
+    {"_wctime64", (void*)&crt__wctime},
+    {"_wctime32_s", (void*)&crt__wctime32_s},
+    {"_wctime64_s", (void*)&crt__wctime64_s},
+    {"asctime_s", (void*)&crt_asctime_s},
+    {"_wasctime", (void*)&crt__wasctime},
+    {"_wasctime_s", (void*)&crt__wasctime_s},
+    {"_ftime", (void*)&crt__ftime64},
+    {"_ftime32", (void*)&crt__ftime32},
+    {"_ftime64", (void*)&crt__ftime64},
+    {"_ftime32_s", (void*)&crt__ftime32_s},
+    {"_ftime64_s", (void*)&crt__ftime64_s},
+    {"_get_timezone", (void*)&crt__get_timezone},
+    {"_get_daylight", (void*)&crt__get_daylight},
+    {"_get_dstbias", (void*)&crt__get_dstbias},
+    {"_get_tzname", (void*)&crt__get_tzname},
+    {"timespec_get", (void*)&crt__timespec64_get},
+    {"_timespec32_get", (void*)&crt__timespec32_get},
+    {"_timespec64_get", (void*)&crt__timespec64_get},
+    {"_strftime_l", (void*)&crt__strftime_l},
+    {"_wcsftime_l", (void*)&crt__wcsftime_l},
+    {"cbrt", (void*)&crt_cbrt},
+    {"cbrtf", (void*)&crt_cbrtf},
+    {"cbrtl", (void*)&crt_cbrt},
+    {"expm1", (void*)&crt_expm1},
+    {"expm1f", (void*)&crt_expm1f},
+    {"log1p", (void*)&crt_log1p},
+    {"log1pf", (void*)&crt_log1pf},
+    {"log2f", (void*)&crt_log2f},
+    {"acosh", (void*)&crt_acosh},
+    {"acoshf", (void*)&crt_acoshf},
+    {"asinh", (void*)&crt_asinh},
+    {"asinhf", (void*)&crt_asinhf},
+    {"atanh", (void*)&crt_atanh},
+    {"atanhf", (void*)&crt_atanhf},
+    {"erf", (void*)&crt_erf},
+    {"erff", (void*)&crt_erff},
+    {"erfc", (void*)&crt_erfc},
+    {"erfcf", (void*)&crt_erfcf},
+    {"tgamma", (void*)&crt_tgamma},
+    {"tgammaf", (void*)&crt_tgammaf},
+    {"lgamma", (void*)&crt_lgamma},
+    {"lgammaf", (void*)&crt_lgammaf},
+    {"fma", (void*)&crt_fma},
+    {"fmaf", (void*)&crt_fmaf},
+    {"fmax", (void*)&crt_fmax},
+    {"fmaxf", (void*)&crt_fmaxf},
+    {"fmin", (void*)&crt_fmin},
+    {"fminf", (void*)&crt_fminf},
+    {"fdim", (void*)&crt_fdim},
+    {"fdimf", (void*)&crt_fdimf},
+    {"remquo", (void*)&crt_remquo},
+    {"remquof", (void*)&crt_remquof},
+    {"remainder", (void*)&crt_remainder},
+    {"remainderf", (void*)&crt_remainderf},
+    {"nextafter", (void*)&crt_nextafter},
+    {"nextafterf", (void*)&crt_nextafterf},
+    {"_nextafterf", (void*)&crt_nextafterf},
+    {"copysign", (void*)&crt_copysign},
+    {"copysignf", (void*)&crt_copysignf},
+    {"_copysignf", (void*)&crt_copysignf},
+    {"scalbn", (void*)&crt_scalbn},
+    {"scalbnf", (void*)&crt_scalbnf},
+    {"scalbln", (void*)&crt_scalbln},
+    {"scalblnf", (void*)&crt_scalblnf},
+    {"ilogb", (void*)&crt_ilogb},
+    {"ilogbf", (void*)&crt_ilogbf},
+    {"logb", (void*)&crt_logb},
+    {"logbf", (void*)&crt_logbf},
+    {"_logb", (void*)&crt_logb},
+    {"_logbf", (void*)&crt_logbf},
+    {"nearbyint", (void*)&crt_nearbyint},
+    {"nearbyintf", (void*)&crt_nearbyintf},
+    {"rint", (void*)&crt_rint},
+    {"rintf", (void*)&crt_rintf},
+    {"lrint", (void*)&crt_lrint},
+    {"lrintf", (void*)&crt_lrintf},
+    {"llrint", (void*)&crt_llrint},
+    {"llrintf", (void*)&crt_llrintf},
+    {"lround", (void*)&crt_lround},
+    {"lroundf", (void*)&crt_lroundf},
+    {"llround", (void*)&crt_llround},
+    {"llroundf", (void*)&crt_llroundf},
+    {"roundf", (void*)&crt_roundf},
+    {"truncf", (void*)&crt_truncf},
+    {"hypot", (void*)&crt_hypot},
+    {"hypotf", (void*)&crt_hypotf},
+    {"_hypotf", (void*)&crt_hypotf},
+    {"_j0", (void*)&crt__j0},
+    {"_j1", (void*)&crt__j1},
+    {"_jn", (void*)&crt__jn},
+    {"_y0", (void*)&crt__y0},
+    {"_y1", (void*)&crt__y1},
+    {"_yn", (void*)&crt__yn},
+    {"_chgsign", (void*)&crt__chgsign},
+    {"_chgsignf", (void*)&crt__chgsignf},
+    {"_isnanf", (void*)&crt__isnanf},
+    {"_finitef", (void*)&crt__finitef},
+    {"_fpclassf", (void*)&crt__fpclassf},
+    {"_dclass", (void*)&crt__dclass},
+    {"_fdclass", (void*)&crt__fdclass},
+    {"_dsign", (void*)&crt__dsign},
+    {"_fdsign", (void*)&crt__fdsign},
+    {"_dtest", (void*)&crt__dtest},
+    {"_fdtest", (void*)&crt__fdtest},
+    {"nan", (void*)&crt_nan},
+    {"nanf", (void*)&crt_nanf},
+    {"_getmbcp", (void*)&crt__getmbcp},
+    {"_setmbcp", (void*)&crt__setmbcp},
+    {"_ismbbtrail", (void*)&crt__ismbbtrail},
+    {"_ismbcalnum", (void*)&crt__ismbcalnum},
+    {"_ismbcalpha", (void*)&crt__ismbcalpha},
+    {"_ismbcdigit", (void*)&crt__ismbcdigit},
+    {"_ismbcspace", (void*)&crt__ismbcspace},
+    {"_ismbclower", (void*)&crt__ismbclower},
+    {"_ismbcupper", (void*)&crt__ismbcupper},
+    {"_ismbcprint", (void*)&crt__ismbcprint},
+    {"_ismbcpunct", (void*)&crt__ismbcpunct},
+    {"_mbctolower", (void*)&crt__mbctolower},
+    {"_mbctoupper", (void*)&crt__mbctoupper},
+    {"_mbschr", (void*)&crt__mbschr},
+    {"_mbsrchr", (void*)&crt__mbsrchr},
+    {"_mbsicmp", (void*)&crt__mbsicmp},
+    {"_mbsncmp", (void*)&crt__mbsncmp},
+    {"_mbsnicmp", (void*)&crt__mbsnicmp},
+    {"_mbslen", (void*)&crt__mbslen},
+    {"_mbsnlen", (void*)&crt__mbsnlen},
+    {"_mbscpy", (void*)&crt__mbscpy},
+    {"_mbscpy_s", (void*)&crt__mbscpy_s},
+    {"_mbsncpy", (void*)&crt__mbsncpy},
+    {"_mbsncpy_s", (void*)&crt__mbsncpy_s},
+    {"_mbscat", (void*)&crt__mbscat},
+    {"_mbscat_s", (void*)&crt__mbscat_s},
+    {"_mbsncat", (void*)&crt__mbsncat},
+    {"_mbsncat_s", (void*)&crt__mbsncat_s},
+    {"_mbsinc", (void*)&crt__mbsinc},
+    {"_mbsdec", (void*)&crt__mbsdec},
+    {"_mbsnextc", (void*)&crt__mbsnextc},
+    {"_mbsninc", (void*)&crt__mbsninc},
+    {"_mbsnbcnt", (void*)&crt__mbsnbcnt},
+    {"_mbsnccnt", (void*)&crt__mbsnccnt},
+    {"_mbspbrk", (void*)&crt__mbspbrk},
+    {"_mbsspn", (void*)&crt__mbsspn},
+    {"_mbscspn", (void*)&crt__mbscspn},
+    {"_mbstok", (void*)&crt__mbstok},
+    {"_mbstok_s", (void*)&crt__mbstok_s},
+    {"_mbslwr", (void*)&crt__mbslwr},
+    {"_mbslwr_s", (void*)&crt__mbslwr_s},
+    {"_mbsupr", (void*)&crt__mbsupr},
+    {"_mbsupr_s", (void*)&crt__mbsupr_s},
+    {"_stricmp_l", (void*)&crt__stricmp_l},
+    {"_strnicmp_l", (void*)&crt__strnicmp_l},
+    {"_strcoll_l", (void*)&crt__strcoll_l},
+    {"_stricoll_l", (void*)&crt__stricoll_l},
+    {"_strncoll_l", (void*)&crt__strncoll_l},
+    {"_strnicoll_l", (void*)&crt__strnicoll_l},
+    {"_strxfrm_l", (void*)&crt__strxfrm_l},
+    {"_strlwr_l", (void*)&crt__strlwr_l},
+    {"_strupr_l", (void*)&crt__strupr_l},
+    {"_strlwr_s_l", (void*)&crt__strlwr_s_l},
+    {"_strupr_s_l", (void*)&crt__strupr_s_l},
+    {"_strtod_l", (void*)&crt__strtod_l},
+    {"_strtof_l", (void*)&crt__strtof_l},
+    {"_strtol_l", (void*)&crt__strtol_l},
+    {"_strtoul_l", (void*)&crt__strtoul_l},
+    {"_strtoi64_l", (void*)&crt__strtoi64_l},
+    {"_strtoui64_l", (void*)&crt__strtoui64_l},
+    {"_atoi_l", (void*)&crt__atoi_l},
+    {"_atol_l", (void*)&crt__atol_l},
+    {"_atof_l", (void*)&crt__atof_l},
+    {"_atoi64_l", (void*)&crt__atoi64_l},
+    {"_wcsicmp_l", (void*)&crt__wcsicmp_l},
+    {"_wcsnicmp_l", (void*)&crt__wcsnicmp_l},
+    {"_wcscoll_l", (void*)&crt__wcscoll_l},
+    {"_wcsicoll_l", (void*)&crt__wcsicoll_l},
+    {"_wcsncoll_l", (void*)&crt__wcsncoll_l},
+    {"_wcsnicoll_l", (void*)&crt__wcsnicoll_l},
+    {"_wcsxfrm_l", (void*)&crt__wcsxfrm_l},
+    {"_wcslwr_l", (void*)&crt__wcslwr_l},
+    {"_wcsupr_l", (void*)&crt__wcsupr_l},
+    {"_wcslwr_s_l", (void*)&crt__wcslwr_s_l},
+    {"_wcsupr_s_l", (void*)&crt__wcsupr_s_l},
+    {"_wcstod_l", (void*)&crt__wcstod_l},
+    {"_wcstof_l", (void*)&crt__wcstof_l},
+    {"_wcstol_l", (void*)&crt__wcstol_l},
+    {"_wcstoul_l", (void*)&crt__wcstoul_l},
+    {"_wcstoi64_l", (void*)&crt__wcstoi64_l},
+    {"_wcstoui64_l", (void*)&crt__wcstoui64_l},
+    {"_wtoi_l", (void*)&crt__wtoi_l},
+    {"_wtol_l", (void*)&crt__wtol_l},
+    {"_wtof_l", (void*)&crt__wtof_l},
+    {"_wtoi64_l", (void*)&crt__wtoi64_l},
+    {"_isalnum_l", (void*)&crt__isalnum_l},
+    {"_isalpha_l", (void*)&crt__isalpha_l},
+    {"_isdigit_l", (void*)&crt__isdigit_l},
+    {"_isxdigit_l", (void*)&crt__isxdigit_l},
+    {"_isspace_l", (void*)&crt__isspace_l},
+    {"_islower_l", (void*)&crt__islower_l},
+    {"_isupper_l", (void*)&crt__isupper_l},
+    {"_isprint_l", (void*)&crt__isprint_l},
+    {"_ispunct_l", (void*)&crt__ispunct_l},
+    {"_iscntrl_l", (void*)&crt__iscntrl_l},
+    {"_isgraph_l", (void*)&crt__isgraph_l},
+    {"_tolower_l", (void*)&crt__tolower_l},
+    {"_toupper_l", (void*)&crt__toupper_l},
+    {"_iswalnum_l", (void*)&crt__iswalnum_l},
+    {"_iswalpha_l", (void*)&crt__iswalpha_l},
+    {"_iswdigit_l", (void*)&crt__iswdigit_l},
+    {"_iswxdigit_l", (void*)&crt__iswxdigit_l},
+    {"_iswspace_l", (void*)&crt__iswspace_l},
+    {"_iswlower_l", (void*)&crt__iswlower_l},
+    {"_iswupper_l", (void*)&crt__iswupper_l},
+    {"_iswprint_l", (void*)&crt__iswprint_l},
+    {"_iswpunct_l", (void*)&crt__iswpunct_l},
+    {"_iswcntrl_l", (void*)&crt__iswcntrl_l},
+    {"_iswgraph_l", (void*)&crt__iswgraph_l},
+    {"_towlower_l", (void*)&crt__towlower_l},
+    {"_towupper_l", (void*)&crt__towupper_l},
+    {"_mbstowcs_l", (void*)&crt__mbstowcs_l},
+    {"_mbstowcs_s_l", (void*)&crt__mbstowcs_s_l},
+    {"_wcstombs_l", (void*)&crt__wcstombs_l},
+    {"_wcstombs_s_l", (void*)&crt__wcstombs_s_l},
+    {"_mbtowc_l", (void*)&crt__mbtowc_l},
+    {"_wctomb_l", (void*)&crt__wctomb_l},
+    {"_wctomb_s_l", (void*)&crt__wctomb_s_l},
 };
 
 }  // namespace
@@ -4615,7 +5686,51 @@ extern "C" int trt_bridge_register_msvcrt(void) {
       {"__clean_type_info_names_internal", (void*)&crt_s3_clean_type_info_names_internal},
       {"_except_handler4_common", (void*)&trt_crt_C_specific_handler},
       {"_setjmp3", (void*)&crt__setjmp},
-  };
+      // Lane 3 Wine POSIX/CRT forwarding
+    {"_wopen", (void*)&crt__wopen},
+    {"_sopen_s", (void*)&crt__sopen_s},
+    {"_wsopen_s", (void*)&crt__wsopen_s},
+    {"_chsize_s", (void*)&crt__chsize_s},
+    {"_dup2", (void*)&crt__dup2},
+    {"_pipe", (void*)&crt__pipe},
+    {"_eof", (void*)&crt__eof},
+    {"_commit", (void*)&crt__commit},
+    {"_tell", (void*)&crt__tell},
+    {"_locking", (void*)&crt__locking},
+    {"_access_s", (void*)&crt__access_s},
+    {"_waccess_s", (void*)&crt__waccess_s},
+    {"_utime64", (void*)&crt__utime64},
+    {"_wutime64", (void*)&crt__wutime64},
+    {"_futime64", (void*)&crt__futime64},
+    {"_splitpath_s", (void*)&crt__splitpath_s},
+    {"_wsplitpath_s", (void*)&crt__wsplitpath_s},
+    {"_wmakepath_s", (void*)&crt__wmakepath_s},
+    {"_mktemp_s", (void*)&crt__mktemp_s},
+    {"_popen", (void*)&crt__popen},
+    {"_wpopen", (void*)&crt__wpopen},
+    {"_pclose", (void*)&crt__pclose},
+    {"_localtime64_s", (void*)&crt__localtime64_s},
+    {"_mkgmtime64", (void*)&crt__mkgmtime64},
+    {"_ftime64_s", (void*)&crt__ftime64_s},
+    {"_difftime64", (void*)&crt_difftime},
+    {"_strftime_l", (void*)&crt__strftime_l},
+    {"_get_timezone", (void*)&crt__get_timezone},
+    {"_get_daylight", (void*)&crt__get_daylight},
+    {"_stricmp_l", (void*)&crt__stricmp_l},
+    {"_strnicmp_l", (void*)&crt__strnicmp_l},
+    {"_strtod_l", (void*)&crt__strtod_l},
+    {"_wcsicmp_l", (void*)&crt__wcsicmp_l},
+    {"cbrt", (void*)&crt_cbrt},
+    {"expm1", (void*)&crt_expm1},
+    {"log1p", (void*)&crt_log1p},
+    {"fma", (void*)&crt_fma},
+    {"fmax", (void*)&crt_fmax},
+    {"fmin", (void*)&crt_fmin},
+    {"copysign", (void*)&crt_copysign},
+    {"nextafter", (void*)&crt_nextafter},
+    {"hypot", (void*)&crt_hypot},
+    {"_fpclassf", (void*)&crt__fpclassf},
+};
   trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
                       (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));
   // Wine forwarder pattern: msvcr80.dll forwards to the one msvcrt core.
@@ -4732,7 +5847,52 @@ extern "C" int trt_bridge_register_msvcrt(void) {
     {"strtod", (void*)&crt_s3_strtod},
     {"_wtoi", (void*)&crt_s3_wtoi},
     {"memcpy_s", (void*)&crt_s3_memcpy_s},
-  };
+      // Lane 3 Wine POSIX/CRT forwarding
+    {"_wopen", (void*)&crt__wopen},
+    {"_sopen_s", (void*)&crt__sopen_s},
+    {"_wsopen_s", (void*)&crt__wsopen_s},
+    {"_chsize_s", (void*)&crt__chsize_s},
+    {"_dup2", (void*)&crt__dup2},
+    {"_pipe", (void*)&crt__pipe},
+    {"_eof", (void*)&crt__eof},
+    {"_commit", (void*)&crt__commit},
+    {"_tell", (void*)&crt__tell},
+    {"_locking", (void*)&crt__locking},
+    {"_access_s", (void*)&crt__access_s},
+    {"_waccess_s", (void*)&crt__waccess_s},
+    {"_utime64", (void*)&crt__utime64},
+    {"_wutime64", (void*)&crt__wutime64},
+    {"_futime64", (void*)&crt__futime64},
+    {"_splitpath_s", (void*)&crt__splitpath_s},
+    {"_wsplitpath_s", (void*)&crt__wsplitpath_s},
+    {"_wmakepath_s", (void*)&crt__wmakepath_s},
+    {"_mktemp_s", (void*)&crt__mktemp_s},
+    {"_popen", (void*)&crt__popen},
+    {"_wpopen", (void*)&crt__wpopen},
+    {"_pclose", (void*)&crt__pclose},
+    {"_localtime64_s", (void*)&crt__localtime64_s},
+    {"_gmtime64_s", (void*)&crt__gmtime64_s},
+    {"_mkgmtime64", (void*)&crt__mkgmtime64},
+    {"_ftime64_s", (void*)&crt__ftime64_s},
+    {"_difftime64", (void*)&crt_difftime},
+    {"_strftime_l", (void*)&crt__strftime_l},
+    {"_get_timezone", (void*)&crt__get_timezone},
+    {"_get_daylight", (void*)&crt__get_daylight},
+    {"_stricmp_l", (void*)&crt__stricmp_l},
+    {"_strnicmp_l", (void*)&crt__strnicmp_l},
+    {"_strtod_l", (void*)&crt__strtod_l},
+    {"_wcsicmp_l", (void*)&crt__wcsicmp_l},
+    {"cbrt", (void*)&crt_cbrt},
+    {"expm1", (void*)&crt_expm1},
+    {"log1p", (void*)&crt_log1p},
+    {"fma", (void*)&crt_fma},
+    {"fmax", (void*)&crt_fmax},
+    {"fmin", (void*)&crt_fmin},
+    {"copysign", (void*)&crt_copysign},
+    {"nextafter", (void*)&crt_nextafter},
+    {"hypot", (void*)&crt_hypot},
+    {"_fpclassf", (void*)&crt__fpclassf},
+};
   trt_module_register("msvcr80.dll", TRT_ROUTE_BUILTIN, k_vc80_fns,
                       (int)(sizeof(k_vc80_fns) / sizeof(k_vc80_fns[0])));
   // Wine forwarder pattern: msvcr120.dll forwards to the one msvcrt core.
@@ -4814,7 +5974,51 @@ extern "C" int trt_bridge_register_msvcrt(void) {
     {"_unlock", (void*)&crt_s3_unlock},
     {"_except_handler4_common", (void*)&trt_crt_C_specific_handler},
     {"_setjmp3", (void*)&crt__setjmp},
-  };
+      // Lane 3 Wine POSIX/CRT forwarding
+    {"_wopen", (void*)&crt__wopen},
+    {"_sopen_s", (void*)&crt__sopen_s},
+    {"_wsopen_s", (void*)&crt__wsopen_s},
+    {"_chsize_s", (void*)&crt__chsize_s},
+    {"_dup2", (void*)&crt__dup2},
+    {"_pipe", (void*)&crt__pipe},
+    {"_eof", (void*)&crt__eof},
+    {"_commit", (void*)&crt__commit},
+    {"_tell", (void*)&crt__tell},
+    {"_locking", (void*)&crt__locking},
+    {"_access_s", (void*)&crt__access_s},
+    {"_waccess_s", (void*)&crt__waccess_s},
+    {"_utime64", (void*)&crt__utime64},
+    {"_wutime64", (void*)&crt__wutime64},
+    {"_futime64", (void*)&crt__futime64},
+    {"_splitpath_s", (void*)&crt__splitpath_s},
+    {"_wsplitpath_s", (void*)&crt__wsplitpath_s},
+    {"_wmakepath_s", (void*)&crt__wmakepath_s},
+    {"_mktemp_s", (void*)&crt__mktemp_s},
+    {"_popen", (void*)&crt__popen},
+    {"_wpopen", (void*)&crt__wpopen},
+    {"_pclose", (void*)&crt__pclose},
+    {"_localtime64_s", (void*)&crt__localtime64_s},
+    {"_mkgmtime64", (void*)&crt__mkgmtime64},
+    {"_ftime64_s", (void*)&crt__ftime64_s},
+    {"_difftime64", (void*)&crt_difftime},
+    {"_strftime_l", (void*)&crt__strftime_l},
+    {"_get_timezone", (void*)&crt__get_timezone},
+    {"_get_daylight", (void*)&crt__get_daylight},
+    {"_stricmp_l", (void*)&crt__stricmp_l},
+    {"_strnicmp_l", (void*)&crt__strnicmp_l},
+    {"_strtod_l", (void*)&crt__strtod_l},
+    {"_wcsicmp_l", (void*)&crt__wcsicmp_l},
+    {"cbrt", (void*)&crt_cbrt},
+    {"expm1", (void*)&crt_expm1},
+    {"log1p", (void*)&crt_log1p},
+    {"fma", (void*)&crt_fma},
+    {"fmax", (void*)&crt_fmax},
+    {"fmin", (void*)&crt_fmin},
+    {"copysign", (void*)&crt_copysign},
+    {"nextafter", (void*)&crt_nextafter},
+    {"hypot", (void*)&crt_hypot},
+    {"_fpclassf", (void*)&crt__fpclassf},
+};
   trt_module_register("msvcr120.dll", TRT_ROUTE_BUILTIN, k_vc12_fns,
                       (int)(sizeof(k_vc12_fns) / sizeof(k_vc12_fns[0])));
   // Sweep #3: register msvcr90.dll (gd_data / GeometryDash.exe), msvcr110.dll,

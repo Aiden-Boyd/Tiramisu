@@ -13501,6 +13501,229 @@ static void test_sweep4_patterns(void) {
         "sweep4: kernel32!SetSearchPathMode validates flags");
 }
 
+static void test_wine_crt_posix_msix_lane3() {
+  // 1. POSIX File I/O (VFS/MSIX routed)
+  {
+    using SopenS = i32 (TRT_GUEST_ABI*)(i32*, const char*, i32, i32, i32);
+    using WsopenS = i32 (TRT_GUEST_ABI*)(i32*, const u16*, i32, i32, i32);
+    using WriteFn = i32 (TRT_GUEST_ABI*)(i32, const void*, u32);
+    using ReadFn = i32 (TRT_GUEST_ABI*)(i32, void*, u32);
+    using LseekFn = i32 (TRT_GUEST_ABI*)(i32, i32, i32);
+    using CloseFn = i32 (TRT_GUEST_ABI*)(i32);
+    using TellFn = i32 (TRT_GUEST_ABI*)(i32);
+    using EofFn = i32 (TRT_GUEST_ABI*)(i32);
+    using CommitFn = i32 (TRT_GUEST_ABI*)(i32);
+    using ChsizeS = i32 (TRT_GUEST_ABI*)(i32, i64);
+    using LockFn = i32 (TRT_GUEST_ABI*)(i32, i32, i32);
+    using Dup2Fn = i32 (TRT_GUEST_ABI*)(i32, i32);
+    using PipeFn = i32 (TRT_GUEST_ABI*)(i32*, u32, i32);
+    using UmaskFn = i32 (TRT_GUEST_ABI*)(i32);
+    using UmaskSFn = i32 (TRT_GUEST_ABI*)(i32, i32*);
+    using AccessSFn = i32 (TRT_GUEST_ABI*)(const char*, i32);
+    using UnlinkFn = i32 (TRT_GUEST_ABI*)(const char*);
+    using GetDriveFn = i32 (TRT_GUEST_ABI*)(void);
+    using ChDriveFn = i32 (TRT_GUEST_ABI*)(i32);
+    using GetDrivesFn = u32 (TRT_GUEST_ABI*)(void);
+    using SplitPathS = i32 (TRT_GUEST_ABI*)(const char*, char*, u64, char*, u64, char*, u64, char*, u64);
+    using MakepathFn = void (TRT_GUEST_ABI*)(char*, const char*, const char*, const char*, const char*);
+    using MktempSFn = i32 (TRT_GUEST_ABI*)(char*, u64);
+    using PopenFn = void* (TRT_GUEST_ABI*)(const char*, const char*);
+    using PcloseFn = i32 (TRT_GUEST_ABI*)(void*);
+
+    auto sopen_s = resolve_fn<SopenS>("msvcrt.dll", "_sopen_s");
+    auto wsopen_s = resolve_fn<WsopenS>("msvcrt.dll", "_wsopen_s");
+    auto wr = resolve_fn<WriteFn>("msvcrt.dll", "_write");
+    auto rd = resolve_fn<ReadFn>("msvcrt.dll", "_read");
+    auto lseek_fn = resolve_fn<LseekFn>("msvcrt.dll", "_lseek");
+    auto cl = resolve_fn<CloseFn>("msvcrt.dll", "_close");
+    auto tell = resolve_fn<TellFn>("msvcrt.dll", "_tell");
+    auto eof = resolve_fn<EofFn>("msvcrt.dll", "_eof");
+    auto commit = resolve_fn<CommitFn>("msvcrt.dll", "_commit");
+    auto chsize_s = resolve_fn<ChsizeS>("msvcrt.dll", "_chsize_s");
+    auto locking = resolve_fn<LockFn>("msvcrt.dll", "_locking");
+    auto dup2_fn = resolve_fn<Dup2Fn>("msvcrt.dll", "_dup2");
+    auto pipe_fn = resolve_fn<PipeFn>("msvcrt.dll", "_pipe");
+    auto umask_fn = resolve_fn<UmaskFn>("msvcrt.dll", "_umask");
+    auto umask_s = resolve_fn<UmaskSFn>("msvcrt.dll", "_umask_s");
+    auto access_s = resolve_fn<AccessSFn>("msvcrt.dll", "_access_s");
+    auto unlink_fn = resolve_fn<UnlinkFn>("msvcrt.dll", "unlink");
+    auto getdrive = resolve_fn<GetDriveFn>("msvcrt.dll", "_getdrive");
+    auto chdrive = resolve_fn<ChDriveFn>("msvcrt.dll", "_chdrive");
+    auto getdrives = resolve_fn<GetDrivesFn>("msvcrt.dll", "_getdrives");
+    auto splitpath_s = resolve_fn<SplitPathS>("msvcrt.dll", "_splitpath_s");
+    auto makepath = resolve_fn<MakepathFn>("msvcrt.dll", "_makepath");
+    auto mktemp_s = resolve_fn<MktempSFn>("msvcrt.dll", "_mktemp_s");
+    auto popen_fn = resolve_fn<PopenFn>("msvcrt.dll", "_popen");
+    auto pclose_fn = resolve_fn<PcloseFn>("msvcrt.dll", "_pclose");
+
+    check(sopen_s && wsopen_s && wr && rd && lseek_fn && cl && tell && eof &&
+          commit && chsize_s && locking && dup2_fn && pipe_fn && umask_fn &&
+          umask_s && access_s && unlink_fn && getdrive && chdrive && getdrives &&
+          splitpath_s && makepath && mktemp_s && popen_fn && pclose_fn,
+          "lane3: POSIX file I/O exports resolve");
+
+    const char* tmp_path = "/tmp/tiramisu_lane3_crt_test.bin";
+    i32 fd = -1;
+    check(sopen_s(&fd, tmp_path, 0x0002 | 0x0100 | 0x0200 | 0x8000, 0x40, 0x0180) == 0 && fd >= 3,
+          "lane3: _sopen_s creates file");
+    check(wr(fd, "hello_msix", 10) == 10 && tell(fd) == 10 && eof(fd) == 1,
+          "lane3: _write/_tell/_eof at end");
+    check(commit(fd) == 0 && locking(fd, 2, 4) == 0 && locking(fd, 0, 4) == 0,
+          "lane3: _commit & _locking succeed");
+    check(chsize_s(fd, 5) == 0 && lseek_fn(fd, 0, 0) == 0 && eof(fd) == 0,
+          "lane3: _chsize_s truncates & _eof=0 at start");
+    char rbuf[16] = {0};
+    check(rd(fd, rbuf, 10) == 5 && memcmp(rbuf, "hello", 5) == 0, "lane3: _read truncated data");
+    check(dup2_fn(fd, fd + 1) == 0 && cl(fd + 1) == 0 && cl(fd) == 0, "lane3: _dup2 & _close");
+    check(access_s(tmp_path, 0) == 0 && unlink_fn(tmp_path) == 0 && access_s(tmp_path, 0) != 0,
+          "lane3: _access_s & unlink");
+
+    i32 pfds[2] = {-1, -1};
+    check(pipe_fn(pfds, 4096, 0x8000) == 0 && pfds[0] >= 3 && pfds[1] >= 3, "lane3: _pipe creates pair");
+    char pbuf[8] = {0};
+    check(wr(pfds[1], "PIPE", 4) == 4 && rd(pfds[0], pbuf, 4) == 4 && memcmp(pbuf, "PIPE", 4) == 0,
+          "lane3: _pipe write/read round-trip");
+    cl(pfds[0]); cl(pfds[1]);
+
+    i32 old_u = -1;
+    check(umask_s(0x0080, &old_u) == 0 && umask_fn(0) == 0x0080, "lane3: _umask/_umask_s");
+    check(getdrive() == 3 && (getdrives() & (1u << 2)) != 0 && chdrive(4) == 0 && getdrive() == 4 && chdrive(3) == 0,
+          "lane3: _getdrive/_chdrive/_getdrives");
+
+    char drv[8], dir[64], fn[64], ext[16], full[128];
+    check(splitpath_s("C:\\games\\hero.exe", drv, sizeof(drv), dir, sizeof(dir), fn, sizeof(fn), ext, sizeof(ext)) == 0 &&
+          strcmp(drv, "C:") == 0 && strcmp(dir, "\\games\\") == 0 && strcmp(fn, "hero") == 0 && strcmp(ext, ".exe") == 0,
+          "lane3: _splitpath_s");
+    makepath(full, "C", "\\games", "hero", "exe");
+    check(strcmp(full, "C:\\games\\hero.exe") == 0, "lane3: _makepath");
+
+    char tmpl[32] = "tmpXXXXXX";
+    check(mktemp_s(tmpl, sizeof(tmpl)) == 0 && strcmp(tmpl, "tmpXXXXXX") != 0, "lane3: _mktemp_s");
+    check(popen_fn("cmd", "r") == nullptr && pclose_fn(nullptr) == -1, "lane3: _popen/_pclose MSIX fallback");
+  }
+
+  // 2. Time & Locale-aware Time
+  {
+    struct TestTm { i32 sec, min, hour, mday, mon, year, wday, yday, isdst; };
+    using Localtime64S = i32 (TRT_GUEST_ABI*)(TestTm*, const i64*);
+    using Gmtime64S = i32 (TRT_GUEST_ABI*)(TestTm*, const i64*);
+    using Mkgmtime64 = i64 (TRT_GUEST_ABI*)(TestTm*);
+    using DifftimeFn = double (TRT_GUEST_ABI*)(i64, i64);
+    using StrftimeL = u64 (TRT_GUEST_ABI*)(char*, u64, const char*, const TestTm*, void*);
+    using TimespecGet = i32 (TRT_GUEST_ABI*)(void*, i32);
+    using GetTzFn = i32 (TRT_GUEST_ABI*)(i32*);
+
+    auto lt_s = resolve_fn<Localtime64S>("msvcrt.dll", "_localtime64_s");
+    auto gm_s = resolve_fn<Gmtime64S>("msvcrt.dll", "_gmtime64_s");
+    auto mkgm = resolve_fn<Mkgmtime64>("msvcrt.dll", "_mkgmtime64");
+    auto diff = resolve_fn<DifftimeFn>("msvcrt.dll", "difftime");
+    auto strf_l = resolve_fn<StrftimeL>("msvcrt.dll", "_strftime_l");
+    auto ts_get = resolve_fn<TimespecGet>("msvcrt.dll", "timespec_get");
+    auto get_tz = resolve_fn<GetTzFn>("msvcrt.dll", "_get_timezone");
+
+    check(lt_s && gm_s && mkgm && diff && strf_l && ts_get && get_tz, "lane3: time exports resolve");
+    i64 epoch = 1700000000LL;
+    TestTm gmt{};
+    check(gm_s(&gmt, &epoch) == 0 && mkgm(&gmt) == epoch, "lane3: _gmtime64_s / _mkgmtime64 round-trip");
+    TestTm loc{};
+    check(lt_s(&loc, &epoch) == 0 && diff(100, 40) == 60.0, "lane3: _localtime64_s / difftime");
+    char tbuf[64] = {0};
+    check(strf_l(tbuf, sizeof(tbuf), "%Y-%m-%d", &gmt, nullptr) == 10 && strcmp(tbuf, "2023-11-14") == 0,
+          "lane3: _strftime_l");
+    struct { i64 s; i32 ns; i32 pad; } ts{};
+    check(ts_get(&ts, 1) == 1 && ts.s > 1700000000LL, "lane3: timespec_get");
+    i32 tz = -1;
+    check(get_tz(&tz) == 0 && tz == 0, "lane3: _get_timezone");
+  }
+
+  // 3. C99 / C11 / POSIX Math
+  {
+    using D1 = double (TRT_GUEST_ABI*)(double);
+    using D2 = double (TRT_GUEST_ABI*)(double, double);
+    using D3 = double (TRT_GUEST_ABI*)(double, double, double);
+    using F1 = float (TRT_GUEST_ABI*)(float);
+    using F2 = float (TRT_GUEST_ABI*)(float, float);
+    using I1F = i32 (TRT_GUEST_ABI*)(float);
+    using S1D = i16 (TRT_GUEST_ABI*)(double);
+
+    auto cbrt_fn = resolve_fn<D1>("msvcrt.dll", "cbrt");
+    auto expm1_fn = resolve_fn<D1>("msvcrt.dll", "expm1");
+    auto log1p_fn = resolve_fn<D1>("msvcrt.dll", "log1p");
+    auto fma_fn = resolve_fn<D3>("msvcrt.dll", "fma");
+    auto fmax_fn = resolve_fn<D2>("msvcrt.dll", "fmax");
+    auto fmin_fn = resolve_fn<D2>("msvcrt.dll", "fmin");
+    auto hypot_fn = resolve_fn<D2>("msvcrt.dll", "hypot");
+    auto copysign_fn = resolve_fn<D2>("msvcrt.dll", "copysign");
+    auto chgsign_fn = resolve_fn<D1>("msvcrt.dll", "_chgsign");
+    auto roundf_fn = resolve_fn<F1>("msvcrt.dll", "roundf");
+    auto hypotf_fn = resolve_fn<F2>("msvcrt.dll", "hypotf");
+    auto fpclassf_fn = resolve_fn<I1F>("msvcrt.dll", "_fpclassf");
+    auto dclass_fn = resolve_fn<S1D>("msvcrt.dll", "_dclass");
+    auto j0_fn = resolve_fn<D1>("msvcrt.dll", "_j0");
+
+    check(cbrt_fn && expm1_fn && log1p_fn && fma_fn && fmax_fn && fmin_fn &&
+          hypot_fn && copysign_fn && chgsign_fn && roundf_fn && hypotf_fn &&
+          fpclassf_fn && dclass_fn && j0_fn, "lane3: C99/POSIX math exports resolve");
+    check(fabs(cbrt_fn(27.0) - 3.0) < 1e-9 && fabs(expm1_fn(0.0)) < 1e-12 &&
+          fabs(log1p_fn(0.0)) < 1e-12 && fma_fn(2.0, 3.0, 4.0) == 10.0,
+          "lane3: cbrt/expm1/log1p/fma");
+    check(fmax_fn(2.0, 5.0) == 5.0 && fmin_fn(2.0, 5.0) == 2.0 &&
+          hypot_fn(3.0, 4.0) == 5.0 && copysign_fn(3.0, -1.0) == -3.0 &&
+          chgsign_fn(4.0) == -4.0 && roundf_fn(2.6f) == 3.0f && hypotf_fn(3.0f, 4.0f) == 5.0f,
+          "lane3: fmax/fmin/hypot/copysign/_chgsign/roundf/hypotf");
+    check(fpclassf_fn(0.0f) == 0x0040 && dclass_fn(0.0) == 0 && fabs(j0_fn(0.0) - 1.0) < 1e-9,
+          "lane3: _fpclassf/_dclass/_j0");
+  }
+
+  // 4. _mb* Multibyte & _l Locale Variants & Legacy msvcr* Forwarding
+  {
+    using GetMbcp = i32 (TRT_GUEST_ABI*)(void);
+    using SetMbcp = i32 (TRT_GUEST_ABI*)(i32);
+    using MbsLen = u64 (TRT_GUEST_ABI*)(const u8*);
+    using MbsCpyS = i32 (TRT_GUEST_ABI*)(u8*, u64, const u8*);
+    using MbsUprS = i32 (TRT_GUEST_ABI*)(u8*, u64);
+    using MbsIcmp = i32 (TRT_GUEST_ABI*)(const u8*, const u8*);
+    using StricmpL = i32 (TRT_GUEST_ABI*)(const char*, const char*, void*);
+    using StrtodL = double (TRT_GUEST_ABI*)(const char*, char**, void*);
+    using TolowerL = i32 (TRT_GUEST_ABI*)(i32, void*);
+    using MbstowcsSL = i32 (TRT_GUEST_ABI*)(u64*, u16*, u64, const char*, u64, void*);
+
+    auto getmbcp = resolve_fn<GetMbcp>("msvcrt.dll", "_getmbcp");
+    auto setmbcp = resolve_fn<SetMbcp>("msvcrt.dll", "_setmbcp");
+    auto mbslen = resolve_fn<MbsLen>("msvcrt.dll", "_mbslen");
+    auto mbscpy_s = resolve_fn<MbsCpyS>("msvcrt.dll", "_mbscpy_s");
+    auto mbsupr_s = resolve_fn<MbsUprS>("msvcrt.dll", "_mbsupr_s");
+    auto mbsicmp = resolve_fn<MbsIcmp>("msvcrt.dll", "_mbsicmp");
+    auto stricmp_l = resolve_fn<StricmpL>("msvcrt.dll", "_stricmp_l");
+    auto strtod_l = resolve_fn<StrtodL>("msvcrt.dll", "_strtod_l");
+    auto tolower_l = resolve_fn<TolowerL>("msvcrt.dll", "_tolower_l");
+    auto mbstowcs_s_l = resolve_fn<MbstowcsSL>("msvcrt.dll", "_mbstowcs_s_l");
+
+    check(getmbcp && setmbcp && mbslen && mbscpy_s && mbsupr_s && mbsicmp &&
+          stricmp_l && strtod_l && tolower_l && mbstowcs_s_l,
+          "lane3: _mb* & _l locale exports resolve");
+    check(setmbcp(65001) == 0 && getmbcp() == 65001 && setmbcp(1252) == 0, "lane3: _setmbcp/_getmbcp");
+    u8 mb[32] = {0};
+    check(mbscpy_s(mb, sizeof(mb), (const u8*)"tiramisu") == 0 && mbslen(mb) == 8 &&
+          mbsupr_s(mb, sizeof(mb)) == 0 && mbsicmp(mb, (const u8*)"tiramisu") == 0,
+          "lane3: _mbscpy_s/_mbslen/_mbsupr_s/_mbsicmp");
+    check(stricmp_l("Alpha", "ALPHA", nullptr) == 0 && fabs(strtod_l("3.5", nullptr, nullptr) - 3.5) < 1e-9 &&
+          tolower_l('Z', nullptr) == 'z', "lane3: _stricmp_l/_strtod_l/_tolower_l");
+    u64 conv = 0; u16 wout[16] = {0};
+    check(mbstowcs_s_l(&conv, wout, 16, "abc", 15, nullptr) == 0 && conv == 4 && wout[0] == 'a' && wout[2] == 'c',
+          "lane3: _mbstowcs_s_l");
+
+    // Legacy msvcr80/90/100/110/120 forwarding
+    for (const char* dll : {"msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll", "msvcr120.dll"}) {
+      check(resolve_fn<void*>(dll, "_sopen_s") != nullptr &&
+            resolve_fn<void*>(dll, "_localtime64_s") != nullptr &&
+            resolve_fn<void*>(dll, "_chsize_s") != nullptr &&
+            resolve_fn<void*>(dll, "cbrt") != nullptr,
+            "lane3: legacy msvcr* forwarding resolves");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -13824,6 +14047,7 @@ int main(int argc, char** argv) {
   test_sweep2_patterns();
   test_sweep3_patterns();
   test_sweep4_patterns();
+  test_wine_crt_posix_msix_lane3();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
