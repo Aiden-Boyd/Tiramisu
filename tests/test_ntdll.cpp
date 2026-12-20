@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
+#include <thread>
+#include <atomic>
 
 extern "C" {
 int trt_bridge_register_kernel32(void);
@@ -515,6 +517,388 @@ int main(int argc, char** argv) {
       *(u32*)pe32w = sizeof(pe32w);
       CHECK(p32f((void*)(uintptr_t)0x1, pe32w) == 0,
             "Process32FirstW returns 0 safely instead of failing stub");
+    }
+  }
+
+
+  // ---- Wine POSIX-to-MSIX ntdll completion suite (Lane 2) ----
+  {
+    auto res_nt = [](const char* name) {
+      return trt_resolve_module(nullptr, "ntdll.dll", name, 0);
+    };
+
+    struct ustr_t { u16 len; u16 max_len; u32 pad; u16* buf; };
+    struct oa_t { u32 len; u32 pad0; void* root; ustr_t* name; u32 attrs; u32 pad1; void* sd; void* qos; };
+    struct iosb_t { u64 status; u64 info; };
+    struct guid_t { u32 d1; u16 d2; u16 d3; u8 d4[8]; };
+
+    typedef u32(TRT_GUEST_ABI *fn_close)(void*);
+    typedef u32(TRT_GUEST_ABI *fn_create_ev)(void**, u32, void*, u32, u8);
+    typedef u32(TRT_GUEST_ABI *fn_open_ev)(void**, u32, void*);
+    typedef u32(TRT_GUEST_ABI *fn_set_ev)(void*, i32*);
+    typedef u32(TRT_GUEST_ABI *fn_clear_ev)(void*);
+    typedef u32(TRT_GUEST_ABI *fn_query_ev)(void*, u32, void*, u32, u32*);
+    typedef u32(TRT_GUEST_ABI *fn_create_mut)(void**, u32, void*, u8);
+    typedef u32(TRT_GUEST_ABI *fn_open_mut)(void**, u32, void*);
+    typedef u32(TRT_GUEST_ABI *fn_rel_mut)(void*, i32*);
+    typedef u32(TRT_GUEST_ABI *fn_create_sem)(void**, u32, void*, i32, i32);
+    typedef u32(TRT_GUEST_ABI *fn_open_sem)(void**, u32, void*);
+    typedef u32(TRT_GUEST_ABI *fn_rel_sem)(void*, i32, i32*);
+    typedef u32(TRT_GUEST_ABI *fn_wait_one)(void*, u8, const i64*);
+    typedef u32(TRT_GUEST_ABI *fn_wait_multi)(u32, void* const*, u32, u8, const i64*);
+
+    auto* pClose = (fn_close)res_nt("ZwClose");
+    auto* pCreateEv = (fn_create_ev)res_nt("ZwCreateEvent");
+    auto* pOpenEv = (fn_open_ev)res_nt("NtOpenEvent");
+    auto* pSetEv = (fn_set_ev)res_nt("ZwSetEvent");
+    auto* pResetEv = (fn_set_ev)res_nt("NtResetEvent");
+    auto* pClearEv = (fn_clear_ev)res_nt("NtClearEvent");
+    auto* pPulseEv = (fn_set_ev)res_nt("NtPulseEvent");
+    auto* pQueryEv = (fn_query_ev)res_nt("NtQueryEvent");
+    auto* pCreateMut = (fn_create_mut)res_nt("NtCreateMutant");
+    auto* pOpenMut = (fn_open_mut)res_nt("NtOpenMutant");
+    auto* pRelMut = (fn_rel_mut)res_nt("NtReleaseMutant");
+    auto* pCreateSem = (fn_create_sem)res_nt("NtCreateSemaphore");
+    auto* pOpenSem = (fn_open_sem)res_nt("NtOpenSemaphore");
+    auto* pRelSem = (fn_rel_sem)res_nt("NtReleaseSemaphore");
+    auto* pWaitOne = (fn_wait_one)res_nt("ZwWaitForSingleObject");
+    auto* pWaitMulti = (fn_wait_multi)res_nt("NtWaitForMultipleObjects");
+
+    CHECK(pClose && pCreateEv && pOpenEv && pSetEv && pResetEv && pClearEv &&
+          pPulseEv && pQueryEv && pCreateMut && pOpenMut && pRelMut &&
+          pCreateSem && pOpenSem && pRelSem && pWaitOne && pWaitMulti,
+          "all Nt/Zw event, mutant, semaphore, and multi-wait exports resolved");
+
+    // Events + NtQueryEvent + NtOpenEvent + NtResetEvent/NtClearEvent/NtPulseEvent
+    {
+      u16 ename[] = {'L','a','n','e','2','E','v',0};
+      ustr_t us{14, 16, 0, ename};
+      oa_t oa{}; oa.len = sizeof(oa); oa.name = &us;
+      void* ev1 = nullptr; void* ev2 = nullptr;
+      CHECK(pCreateEv(&ev1, 0x1F0003u, &oa, 0, 1) == 0 && ev1 != nullptr,
+            "ZwCreateEvent(named, manual, signaled)");
+      CHECK(pOpenEv(&ev2, 0x1F0003u, &oa) == 0 && ev2 != nullptr,
+            "NtOpenEvent opens named event");
+      u32 qinfo[2]{99, 99}; u32 qlen = 0;
+      CHECK(pQueryEv(ev1, 0, qinfo, sizeof(qinfo), &qlen) == 0 && qinfo[1] == 1 && qlen == 8,
+            "NtQueryEvent reports signaled state");
+      i32 prev = -1;
+      CHECK(pResetEv(ev1, &prev) == 0 && prev == 1, "NtResetEvent clears and returns prev=1");
+      CHECK(pQueryEv(ev1, 0, qinfo, sizeof(qinfo), &qlen) == 0 && qinfo[1] == 0,
+            "NtQueryEvent reports unsignaled after reset");
+      CHECK(pSetEv(ev1, &prev) == 0 && prev == 0, "ZwSetEvent sets and returns prev=0");
+      CHECK(pClearEv(ev1) == 0, "NtClearEvent succeeds");
+      CHECK(pPulseEv(ev1, &prev) == 0 && prev == 0, "NtPulseEvent succeeds");
+      pClose(ev2); pClose(ev1);
+    }
+
+    // Mutants + Semaphores + NtWaitForMultipleObjects
+    {
+      u16 mname[] = {'L','a','n','e','2','M','u','t',0};
+      ustr_t mus{16, 18, 0, mname};
+      oa_t moa{}; moa.len = sizeof(moa); moa.name = &mus;
+      void* m1 = nullptr; void* m2 = nullptr;
+      CHECK(pCreateMut(&m1, 0x1F0001u, &moa, 1) == 0 && m1 != nullptr, "NtCreateMutant");
+      CHECK(pOpenMut(&m2, 0x1F0001u, &moa) == 0 && m2 != nullptr, "NtOpenMutant");
+      i32 prev = -1;
+      CHECK(pRelMut(m1, &prev) == 0, "NtReleaseMutant succeeds");
+      pClose(m2); pClose(m1);
+
+      u16 sname[] = {'L','a','n','e','2','S','e','m',0};
+      ustr_t sus{16, 18, 0, sname};
+      oa_t soa{}; soa.len = sizeof(soa); soa.name = &sus;
+      void* s1 = nullptr; void* s2 = nullptr;
+      CHECK(pCreateSem(&s1, 0x1F0003u, &soa, 1, 3) == 0 && s1 != nullptr, "NtCreateSemaphore");
+      CHECK(pOpenSem(&s2, 0x1F0003u, &soa) == 0 && s2 != nullptr, "NtOpenSemaphore");
+      CHECK(pRelSem(s1, 1, &prev) == 0 && prev == 1, "NtReleaseSemaphore returns prev=1");
+      i64 zero_to = 0;
+      void* hs[2] = {s1, s2};
+      CHECK(pWaitMulti(2, hs, 1 /*WaitAny*/, 0, &zero_to) == 0, "NtWaitForMultipleObjects(WaitAny)");
+      CHECK(pWaitMulti(2, hs, 0 /*WaitAll*/, 0, &zero_to) == 0x102u,
+            "NtWaitForMultipleObjects(WaitAll) times out when count exhausted");
+      pClose(s2); pClose(s1);
+    }
+
+    // Keyed Events
+    {
+      typedef u32(TRT_GUEST_ABI *fn_create_ke)(void**, u32, void*, u32);
+      typedef u32(TRT_GUEST_ABI *fn_open_ke)(void**, u32, void*);
+      typedef u32(TRT_GUEST_ABI *fn_ke_op)(void*, const void*, u8, const i64*);
+      auto* pCreateKE = (fn_create_ke)res_nt("NtCreateKeyedEvent");
+      auto* pOpenKE = (fn_open_ke)res_nt("NtOpenKeyedEvent");
+      auto* pWaitKE = (fn_ke_op)res_nt("NtWaitForKeyedEvent");
+      auto* pRelKE = (fn_ke_op)res_nt("NtReleaseKeyedEvent");
+      CHECK(pCreateKE && pOpenKE && pWaitKE && pRelKE, "KeyedEvent exports resolved");
+      u16 kname[] = {'L','a','n','e','2','K','E',0};
+      ustr_t kus{14, 16, 0, kname};
+      oa_t koa{}; koa.len = sizeof(koa); koa.name = &kus;
+      void* ke1 = nullptr; void* ke2 = nullptr;
+      CHECK(pCreateKE(&ke1, 3, &koa, 0) == 0 && ke1 != nullptr, "NtCreateKeyedEvent");
+      CHECK(pOpenKE(&ke2, 3, &koa) == 0 && ke2 != nullptr, "NtOpenKeyedEvent");
+      i64 zero_to = 0;
+      CHECK(pWaitKE(ke1, (void*)0x101, 0, &zero_to) == 0xC00000EFu, "KeyedEvent rejects odd key");
+      CHECK(pWaitKE(ke1, (void*)0x100, 0, &zero_to) == 0x102u, "KeyedEvent zero timeout -> STATUS_TIMEOUT");
+      std::atomic<u32> peer_rc{0xFFFFFFFFu};
+      std::thread t([&] {
+        i64 to = -5000000LL;  // 500ms
+        peer_rc.store(pRelKE(ke2, (void*)0x200, 0, &to));
+      });
+      i64 to = -5000000LL;
+      const u32 wrc = pWaitKE(ke1, (void*)0x200, 0, &to);
+      t.join();
+      CHECK(wrc == 0 && peer_rc.load() == 0, "KeyedEvent waiter/releaser rendezvous succeeds");
+      pClose(ke2); pClose(ke1);
+    }
+
+    // RtlWaitOnAddress NTSTATUS + SRWLock + CondVar + CriticalSection + RunOnce
+    {
+      typedef u32(TRT_STDCALL *fn_woa)(volatile void*, void*, u64, const i64*);
+      typedef void(TRT_GUEST_ABI *fn_srw)(void*);
+      typedef u8(TRT_GUEST_ABI *fn_try_srw)(void*);
+      typedef u32(TRT_GUEST_ABI *fn_sleep_srw)(void*, void*, const i64*, u32);
+      typedef u32(TRT_GUEST_ABI *fn_cs)(void*);
+      typedef u32(TRT_GUEST_ABI *fn_cs_spin)(void*, u32);
+      typedef u32(TRT_GUEST_ABI *fn_cs_ex)(void*, u32, u32);
+      typedef u8(TRT_GUEST_ABI *fn_try_cs)(void*);
+      typedef void(TRT_GUEST_ABI *fn_ro_init)(void*);
+      typedef u32(TRT_GUEST_ABI *fn_ro_begin)(void*, u32, void**);
+      typedef u32(TRT_GUEST_ABI *fn_ro_done)(void*, u32, void*);
+
+      auto* pWoa = (fn_woa)res_nt("RtlWaitOnAddress");
+      volatile u32 val = 42, cmp = 42, diff = 7;
+      i64 short_to = -10000LL;  // 1ms
+      CHECK(pWoa && pWoa(&val, (void*)&diff, 4, &short_to) == 0,
+            "RtlWaitOnAddress returns STATUS_SUCCESS when value differs");
+      CHECK(pWoa(&val, (void*)&cmp, 4, &short_to) == 0x102u,
+            "RtlWaitOnAddress returns STATUS_TIMEOUT on timeout");
+      CHECK(pWoa(&val, (void*)&cmp, 3, &short_to) == 0xC000000Du,
+            "RtlWaitOnAddress rejects invalid size");
+
+      auto* pInitSRW = (fn_srw)res_nt("RtlInitializeSRWLock");
+      auto* pAcqEx = (fn_srw)res_nt("RtlAcquireSRWLockExclusive");
+      auto* pRelEx = (fn_srw)res_nt("RtlReleaseSRWLockExclusive");
+      auto* pTryEx = (fn_try_srw)res_nt("RtlTryAcquireSRWLockExclusive");
+      auto* pAcqSh = (fn_srw)res_nt("RtlAcquireSRWLockShared");
+      auto* pRelSh = (fn_srw)res_nt("RtlReleaseSRWLockShared");
+      auto* pTrySh = (fn_try_srw)res_nt("RtlTryAcquireSRWLockShared");
+      auto* pInitCV = (fn_srw)res_nt("RtlInitializeConditionVariable");
+      auto* pSleepSRW = (fn_sleep_srw)res_nt("RtlSleepConditionVariableSRW");
+      auto* pWakeCV = (fn_srw)res_nt("RtlWakeConditionVariable");
+      auto* pWakeAllCV = (fn_srw)res_nt("RtlWakeAllConditionVariable");
+      u64 srw = 0, cv = 0;
+      pInitSRW(&srw); pInitCV(&cv);
+      CHECK(pTryEx(&srw) == 1 && pTryEx(&srw) == 0, "RtlTryAcquireSRWLockExclusive");
+      CHECK(pSleepSRW(&cv, &srw, &short_to, 0) == 0x102u, "RtlSleepConditionVariableSRW timeout -> STATUS_TIMEOUT");
+      pRelEx(&srw);
+      pAcqEx(&srw); pRelEx(&srw);
+      pAcqSh(&srw); CHECK(pTrySh(&srw) == 1, "RtlTryAcquireSRWLockShared"); pRelSh(&srw); pRelSh(&srw);
+      pWakeCV(&cv); pWakeAllCV(&cv);
+
+      auto* pInitCS = (fn_cs)res_nt("RtlInitializeCriticalSection");
+      auto* pInitCSSpin = (fn_cs_spin)res_nt("RtlInitializeCriticalSectionAndSpinCount");
+      auto* pInitCSEx = (fn_cs_ex)res_nt("RtlInitializeCriticalSectionEx");
+      auto* pEnterCS = (fn_cs)res_nt("RtlEnterCriticalSection");
+      auto* pTryCS = (fn_try_cs)res_nt("RtlTryEnterCriticalSection");
+      auto* pLeaveCS = (fn_cs)res_nt("RtlLeaveCriticalSection");
+      auto* pDelCS = (fn_cs)res_nt("RtlDeleteCriticalSection");
+      u8 cs_buf[64]{};
+      CHECK(pInitCS(cs_buf) == 0 && pEnterCS(cs_buf) == 0 && pTryCS(cs_buf) == 1 &&
+            pLeaveCS(cs_buf) == 0 && pLeaveCS(cs_buf) == 0 && pDelCS(cs_buf) == 0,
+            "Rtl*CriticalSection full lifecycle");
+      CHECK(pInitCSSpin(cs_buf, 100) == 0 && pDelCS(cs_buf) == 0, "RtlInitializeCriticalSectionAndSpinCount");
+      CHECK(pInitCSEx(cs_buf, 100, 0) == 0 && pDelCS(cs_buf) == 0, "RtlInitializeCriticalSectionEx");
+
+      auto* pRoInit = (fn_ro_init)res_nt("RtlRunOnceInitialize");
+      auto* pRoBegin = (fn_ro_begin)res_nt("RtlRunOnceBeginInitialize");
+      auto* pRoDone = (fn_ro_done)res_nt("RtlRunOnceComplete");
+      uintptr_t ro = 0; void* ctx = nullptr;
+      pRoInit(&ro);
+      CHECK(pRoBegin(&ro, 1 /*CHECK_ONLY*/, &ctx) == 0xC0000001u, "RtlRunOnce CHECK_ONLY before init");
+      CHECK(pRoBegin(&ro, 0, &ctx) == 0x103u, "RtlRunOnceBeginInitialize -> STATUS_PENDING");
+      void* sentinel = (void*)(uintptr_t)0x12340u;
+      CHECK(pRoDone(&ro, 0, sentinel) == 0, "RtlRunOnceComplete succeeds");
+      CHECK(pRoBegin(&ro, 0, &ctx) == 0 && ctx == sentinel, "RtlRunOnce returns cached context");
+    }
+
+    // Timing, QPC, Delay, Yield
+    {
+      typedef u32(TRT_GUEST_ABI *fn_delay)(u8, const i64*);
+      typedef u32(TRT_GUEST_ABI *fn_yield)(void);
+      typedef u32(TRT_GUEST_ABI *fn_nt_qpc)(i64*, i64*);
+      typedef u8(TRT_GUEST_ABI *fn_rtl_qpc)(i64*);
+      typedef u32(TRT_GUEST_ABI *fn_sys_time)(i64*);
+      typedef i64(TRT_GUEST_ABI *fn_precise)(void);
+      auto* pDelay = (fn_delay)res_nt("NtDelayExecution");
+      auto* pYield = (fn_yield)res_nt("NtYieldExecution");
+      auto* pNtQpc = (fn_nt_qpc)res_nt("NtQueryPerformanceCounter");
+      auto* pRtlQpc = (fn_rtl_qpc)res_nt("RtlQueryPerformanceCounter");
+      auto* pRtlQpf = (fn_rtl_qpc)res_nt("RtlQueryPerformanceFrequency");
+      auto* pSysTime = (fn_sys_time)res_nt("NtQuerySystemTime");
+      auto* pPrecise = (fn_precise)res_nt("RtlGetSystemTimePrecise");
+      i64 zero_iv = 0, c1 = 0, freq = 0, c2 = 0, f2 = 0, st1 = 0;
+      CHECK(pDelay(0, &zero_iv) == 0, "NtDelayExecution(0)");
+      CHECK(pYield() == 0 || pYield() == 0x40000024u, "NtYieldExecution");
+      CHECK(pNtQpc(&c1, &freq) == 0 && c1 > 0 && freq > 0, "NtQueryPerformanceCounter");
+      CHECK(pRtlQpc(&c2) == 1 && c2 >= c1 && pRtlQpf(&f2) == 1 && f2 == freq,
+            "RtlQueryPerformanceCounter/Frequency");
+      CHECK(pSysTime(&st1) == 0 && st1 > 116444736000000000LL && pPrecise() >= st1,
+            "NtQuerySystemTime & RtlGetSystemTimePrecise");
+    }
+
+    // Sections (NtCreateSection / NtOpenSection / NtMapViewOfSection / NtFlushVirtualMemory / NtUnmapViewOfSection)
+    {
+      typedef u32(TRT_GUEST_ABI *fn_csec)(void**, u32, void*, const i64*, u32, u32, void*);
+      typedef u32(TRT_GUEST_ABI *fn_osec)(void**, u32, void*);
+      typedef u32(TRT_GUEST_ABI *fn_map)(void*, void*, void**, u64, u64, i64*, u64*, u32, u32, u32);
+      typedef u32(TRT_GUEST_ABI *fn_unmap)(void*, void*);
+      typedef u32(TRT_GUEST_ABI *fn_flush)(void*, void**, u64*, void*);
+      auto* pCSec = (fn_csec)res_nt("NtCreateSection");
+      auto* pOSec = (fn_osec)res_nt("NtOpenSection");
+      auto* pMap = (fn_map)res_nt("NtMapViewOfSection");
+      auto* pUnmap = (fn_unmap)res_nt("NtUnmapViewOfSection");
+      auto* pFlush = (fn_flush)res_nt("NtFlushVirtualMemory");
+      u16 secname[] = {'L','a','n','e','2','S','e','c',0};
+      ustr_t sus{16, 18, 0, secname};
+      oa_t soa{}; soa.len = sizeof(soa); soa.name = &sus;
+      void* sh1 = nullptr; void* sh2 = nullptr;
+      i64 max_sz = 4096;
+      CHECK(pCSec(&sh1, 0xF001Fu, &soa, &max_sz, 0x04u, 0x08000000u, nullptr) == 0 && sh1,
+            "NtCreateSection");
+      CHECK(pOSec(&sh2, 0xF001Fu, &soa) == 0 && sh2, "NtOpenSection");
+      void* base = nullptr; u64 vsz = 4096; iosb_t iosb{};
+      CHECK(pMap(sh1, (void*)-1, &base, 0, 0, nullptr, &vsz, 2, 0, 0x04u) == 0 && base != nullptr,
+            "NtMapViewOfSection");
+      ((u8*)base)[0] = 0x5Au;
+      CHECK(pFlush((void*)-1, &base, &vsz, &iosb) == 0, "NtFlushVirtualMemory");
+      CHECK(pUnmap((void*)-1, base) == 0, "NtUnmapViewOfSection");
+      pClose(sh2); pClose(sh1);
+    }
+
+    // QuerySystemInformation / QueryInformationProcess / QueryInformationThread
+    {
+      typedef u32(TRT_GUEST_ABI *fn_qsi)(u32, void*, u32, u32*);
+      typedef u32(TRT_GUEST_ABI *fn_qip)(void*, u32, void*, u32, u32*);
+      auto* pQsi = (fn_qsi)res_nt("NtQuerySystemInformation");
+      auto* pQip = (fn_qip)res_nt("NtQueryInformationProcess");
+      auto* pQit = (fn_qip)res_nt("NtQueryInformationThread");
+      u8 buf[64]{}; u32 rlen = 0;
+      CHECK(pQsi(3, buf, 48, &rlen) == 0 && ((u64*)buf)[1] > 116444736000000000ULL,
+            "NtQuerySystemInformation(SystemTimeOfDayInformation) returns real FILETIME");
+      CHECK(pQsi(55, buf, 4, &rlen) == 0 && *(u32*)buf == 0,
+            "NtQuerySystemInformation(SystemNumaHighestNodeNumber)");
+      CHECK(pQsi(107, buf, 48, &rlen) == 0 && rlen == 48,
+            "NtQuerySystemInformation(SystemLogicalProcessorInformationEx)");
+      CHECK(pQip((void*)-1, 4, buf, 32, &rlen) == 0 && ((u64*)buf)[0] > 0,
+            "NtQueryInformationProcess(ProcessTimes)");
+      CHECK(pQip((void*)-1, 36, buf, 4, &rlen) == 0 && *(u32*)buf != 0,
+            "NtQueryInformationProcess(ProcessCookie)");
+      CHECK(pQit((void*)-2, 0, buf, 48, &rlen) == 0 && ((u32*)buf)[0] == 259u,
+            "NtQueryInformationThread(ThreadBasicInformation)");
+      CHECK(pQit((void*)-2, 16, buf, 4, &rlen) == 0, "NtQueryInformationThread(ThreadIsIoPending)");
+    }
+
+    // RTL Strings, Paths, GUID, CRC32, Random, Version, Heap, Wine compat
+    {
+      typedef u32(TRT_GUEST_ABI *fn_init_ex)(ustr_t*, const u16*);
+      typedef u32(TRT_GUEST_ABI *fn_app_w)(ustr_t*, const u16*);
+      typedef u32(TRT_GUEST_ABI *fn_app_u)(ustr_t*, const ustr_t*);
+      typedef void(TRT_GUEST_ABI *fn_copy_u)(ustr_t*, const ustr_t*);
+      typedef u8(TRT_GUEST_ABI *fn_create_u)(ustr_t*, const u16*);
+      typedef void(TRT_GUEST_ABI *fn_free_u)(ustr_t*);
+      typedef u16(TRT_GUEST_ABI *fn_case_c)(u16);
+      typedef u32(TRT_GUEST_ABI *fn_case_s)(ustr_t*, const ustr_t*, u8);
+      typedef u32(TRT_GUEST_ABI *fn_path_type)(const u16*);
+      typedef u8(TRT_GUEST_ABI *fn_dos2nt)(const u16*, ustr_t*, u16**, void*);
+      typedef u32(TRT_GUEST_ABI *fn_dos2nt_st)(const u16*, ustr_t*, u16**, void*);
+      typedef u32(TRT_GUEST_ABI *fn_sfg)(const void*, ustr_t*);
+      typedef u32(TRT_GUEST_ABI *fn_gfs)(const ustr_t*, void*);
+      typedef u32(TRT_GUEST_ABI *fn_crc32)(u32, const u8*, u32);
+      typedef u32(TRT_GUEST_ABI *fn_rand)(u32*);
+      typedef void(TRT_GUEST_ABI *fn_ntver)(u32*, u32*, u32*);
+      typedef void*(TRT_GUEST_ABI *fn_halloc)(void*, u32, u64);
+      typedef void*(TRT_GUEST_ABI *fn_hrealloc)(void*, u32, void*, u64);
+      typedef u64(TRT_GUEST_ABI *fn_hsize)(void*, u32, void*);
+      typedef u8(TRT_GUEST_ABI *fn_hfree)(void*, u32, void*);
+      typedef const char*(TRT_GUEST_ABI *fn_bid)(void);
+      typedef void(TRT_GUEST_ABI *fn_hver)(const char**, const char**);
+
+      auto* pInitEx = (fn_init_ex)res_nt("RtlInitUnicodeStringEx");
+      auto* pAppW = (fn_app_w)res_nt("RtlAppendUnicodeToString");
+      auto* pAppU = (fn_app_u)res_nt("RtlAppendUnicodeStringToString");
+      auto* pCopyU = (fn_copy_u)res_nt("RtlCopyUnicodeString");
+      auto* pCreateU = (fn_create_u)res_nt("RtlCreateUnicodeString");
+      auto* pFreeU = (fn_free_u)res_nt("RtlFreeUnicodeString");
+      auto* pUpC = (fn_case_c)res_nt("RtlUpcaseUnicodeChar");
+      auto* pDnC = (fn_case_c)res_nt("RtlDowncaseUnicodeChar");
+      auto* pUpS = (fn_case_s)res_nt("RtlUpcaseUnicodeString");
+      auto* pDnS = (fn_case_s)res_nt("RtlDowncaseUnicodeString");
+      auto* pPathType = (fn_path_type)res_nt("RtlDetermineDosPathNameType_U");
+      auto* pDos2Nt = (fn_dos2nt)res_nt("RtlDosPathNameToNtPathName_U");
+      auto* pDos2NtSt = (fn_dos2nt_st)res_nt("RtlDosPathNameToNtPathName_U_WithStatus");
+      auto* pSfg = (fn_sfg)res_nt("RtlStringFromGUID");
+      auto* pGfs = (fn_gfs)res_nt("RtlGUIDFromString");
+      auto* pCrc32 = (fn_crc32)res_nt("RtlComputeCrc32");
+      auto* pRand = (fn_rand)res_nt("RtlRandom");
+      auto* pRandEx = (fn_rand)res_nt("RtlRandomEx");
+      auto* pNtVer = (fn_ntver)res_nt("RtlGetNtVersionNumbers");
+      auto* pHAlloc = (fn_halloc)res_nt("RtlAllocateHeap");
+      auto* pHReAlloc = (fn_hrealloc)res_nt("RtlReAllocateHeap");
+      auto* pHSize = (fn_hsize)res_nt("RtlSizeHeap");
+      auto* pHFree = (fn_hfree)res_nt("RtlFreeHeap");
+      auto* pBid = (fn_bid)res_nt("wine_get_build_id");
+      auto* pHVer = (fn_hver)res_nt("wine_get_host_version");
+
+      u16 hi[] = {'H','i',0}; u16 wbuf[16]{};
+      ustr_t u1{}, u2{0, 32, 0, wbuf};
+      CHECK(pInitEx(&u1, hi) == 0 && u1.len == 4, "RtlInitUnicodeStringEx");
+      CHECK(pAppU(&u2, &u1) == 0 && pAppW(&u2, hi) == 0 && u2.len == 8,
+            "RtlAppendUnicodeStringToString & RtlAppendUnicodeToString");
+      ustr_t u3{};
+      CHECK(pCreateU(&u3, hi) == 1 && u3.len == 4, "RtlCreateUnicodeString");
+      pCopyU(&u2, &u3);
+      CHECK(u2.len == 4, "RtlCopyUnicodeString");
+      CHECK(pUpC('a') == 'A' && pDnC('Z') == 'z', "RtlUpcase/DowncaseUnicodeChar");
+      ustr_t up{}, dn{};
+      CHECK(pUpS(&up, &u3, 1) == 0 && up.buf[1] == 'I', "RtlUpcaseUnicodeString");
+      CHECK(pDnS(&dn, &up, 1) == 0 && dn.buf[0] == 'h', "RtlDowncaseUnicodeString");
+      pFreeU(&up); pFreeU(&dn); pFreeU(&u3);
+
+      u16 dpath[] = {'C',':','\\','g','a','m','e','\\','a','.','b',0};
+      CHECK(pPathType(dpath) == 2u, "RtlDetermineDosPathNameType_U(DriveAbsolute)");
+      ustr_t ntp{}; u16* part = nullptr;
+      CHECK(pDos2Nt(dpath, &ntp, &part, nullptr) == 1 && ntp.len == 30 && part && part[0] == 'a',
+            "RtlDosPathNameToNtPathName_U");
+      pFreeU(&ntp);
+      CHECK(pDos2NtSt(dpath, &ntp, &part, nullptr) == 0 && ntp.buf[0] == '\\' && ntp.buf[1] == '?',
+            "RtlDosPathNameToNtPathName_U_WithStatus");
+      pFreeU(&ntp);
+
+      guid_t g1{0x12345678u, 0x9ABCu, 0xDEF0u, {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88}};
+      guid_t g2{}; ustr_t gs{};
+      CHECK(pSfg(&g1, &gs) == 0 && gs.len == 76 && pGfs(&gs, &g2) == 0 &&
+            memcmp(&g1, &g2, sizeof(g1)) == 0, "RtlStringFromGUID & RtlGUIDFromString roundtrip");
+      pFreeU(&gs);
+
+      const u8 vec[9] = {'1','2','3','4','5','6','7','8','9'};
+      CHECK(pCrc32(0, vec, 9) == 0xCBF43926u, "RtlComputeCrc32 IEEE 802.3 vector");
+
+      u32 seed = 12345u;
+      const u32 r1 = pRand(&seed), r2 = pRandEx(&seed);
+      CHECK(r1 != 0 && r2 != r1, "RtlRandom & RtlRandomEx");
+
+      u32 maj = 0, min = 0, bld = 0;
+      pNtVer(&maj, &min, &bld);
+      CHECK(maj == 10 && min == 0 && (bld & 0xFFFFu) == 19045u, "RtlGetNtVersionNumbers");
+
+      void* hp = pHAlloc(nullptr, 0x08u /*HEAP_ZERO_MEMORY*/, 128);
+      CHECK(hp != nullptr && pHSize(nullptr, 0, hp) >= 128, "RtlAllocateHeap & RtlSizeHeap");
+      hp = pHReAlloc(nullptr, 0, hp, 256);
+      CHECK(hp != nullptr && pHSize(nullptr, 0, hp) >= 256 && pHFree(nullptr, 0, hp) == 1,
+            "RtlReAllocateHeap & RtlFreeHeap");
+
+      const char* sn = nullptr; const char* rl = nullptr;
+      pHVer(&sn, &rl);
+      CHECK(pBid() && strlen(pBid()) > 0 && sn && rl, "wine_get_build_id & wine_get_host_version");
     }
   }
 

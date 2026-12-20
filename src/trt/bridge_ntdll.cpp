@@ -14,9 +14,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <thread>
 #include <atomic>  // .242 DIAG: NTALLOC counters
 #include <unordered_set>
+#include <unordered_map>
+#include <vector>
+#include <condition_variable>
+#include <chrono>
+#include <deque>
+#include <memory>
 
 extern "C" {
 
@@ -74,11 +83,63 @@ int TRT_STDCALL trt_TerminateProcess(void* proc, u32 code);
 void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
                                   void* sa, u32 disposition, u32 flags,
                                   void* tmpl);
+u64 TRT_STDCALL trt_OpenEventW(u32 access, int inherit, const u16* name);
+int TRT_STDCALL trt_PulseEvent(u64 handle);
+u64 TRT_STDCALL trt_CreateMutexW(void* attrs, bool initial_owner, const u16* name);
+u64 TRT_STDCALL trt_OpenMutexW(u32 access, int inherit, const u16* name);
+int TRT_STDCALL trt_ReleaseMutex(u64 handle);
+u64 TRT_STDCALL trt_CreateSemaphoreW(void* attrs, u32 initial, u32 maximum, const u16* name);
+u64 TRT_STDCALL trt_OpenSemaphoreW(u32 access, int inherit, const u16* name);
+int TRT_STDCALL trt_ReleaseSemaphore(u64 handle, u32 count, u32* previous);
+u32 TRT_STDCALL trt_WaitForMultipleObjectsEx(u32 count, const u64* handles, int wait_all, u32 ms, int alertable);
+u32 TRT_STDCALL trt_SleepEx(u32 ms, int alertable);
+int TRT_STDCALL trt_SwitchToThread(void);
+int TRT_STDCALL trt_QueryPerformanceCounter(i64* out);
+int TRT_STDCALL trt_QueryPerformanceFrequency(i64* out);
+u32 TRT_STDCALL trt_GetCurrentProcessId(void);
+u32 TRT_STDCALL trt_GetCurrentThreadId(void);
+void TRT_STDCALL trt_InitializeSRWLock(void* srw);
+void* TRT_STDCALL trt_TryAcquireSRWLockExclusive(void* srw);
+void* TRT_STDCALL trt_AcquireSRWLockExclusive(void* srw);
+void* TRT_STDCALL trt_ReleaseSRWLockExclusive(void* srw);
+int TRT_STDCALL trt_TryAcquireSRWLockShared(void* srw);
+void* TRT_STDCALL trt_AcquireSRWLockShared(void* srw);
+void* TRT_STDCALL trt_ReleaseSRWLockShared(void* srw);
+void TRT_STDCALL trt_InitializeConditionVariable(void* cv);
+int TRT_STDCALL trt_SleepConditionVariableSRW(void* cv, void* srw, u32 ms, u32 flags);
+int TRT_STDCALL trt_SleepConditionVariableCS(void* cv, void* cs, u32 ms);
+void TRT_STDCALL trt_WakeConditionVariable(void* cv);
+void TRT_STDCALL trt_WakeAllConditionVariable(void* cv);
+int TRT_STDCALL trt_InitializeCriticalSection(void* cs);
+int TRT_STDCALL trt_InitializeCriticalSectionAndSpinCount2(void* cs, u32 spin);
+int TRT_STDCALL trt_TryEnterCriticalSection(void* cs);
+int TRT_STDCALL trt_EnterCriticalSection(void* cs);
+int TRT_STDCALL trt_LeaveCriticalSection(void* cs);
+int TRT_STDCALL trt_DeleteCriticalSection(void* cs);
+u64 TRT_STDCALL trt_CreateFileMappingW(u64 hfile, void* attrs, u32 protect, u32 max_high, u32 max_low, const u16* name);
+u64 TRT_STDCALL trt_OpenFileMappingW(u32 access, int inherit, const u16* name);
+void* TRT_STDCALL trt_MapViewOfFileEx(u64 h, u32 access, u32 off_high, u32 off_low, u64 bytes, void* base_addr);
+int TRT_STDCALL trt_FlushViewOfFile(void* view, u64 bytes);
+int TRT_STDCALL trt_UnmapViewOfFile(void* view);
+void* TRT_STDCALL trt_GetProcessHeap(void);
+void* TRT_STDCALL trt_HeapCreate(u32 flags, u64 init, u64 max);
+void* TRT_STDCALL trt_HeapAlloc(void* heap, u32 flags, u64 bytes);
+int TRT_STDCALL trt_HeapFree(void* heap, u32 flags, void* p);
+void* TRT_STDCALL trt_HeapReAlloc(void* heap, u32 flags, void* p, u64 bytes);
+u64 TRT_STDCALL trt_HeapSize(void* heap, u32 flags, void* p);
 
 u32 trt_ntstatus_to_dos_error(u32 status) {
   switch (status) {
     case 0x00000000u: return 0;     // ERROR_SUCCESS
+    case 0x00000080u: return 735;   // ERROR_ABANDONED_WAIT_0
+    case 0x00000101u: return 258;   // STATUS_ALERTED -> WAIT_TIMEOUT
+    case 0x00000102u: return 1460;  // STATUS_TIMEOUT -> ERROR_TIMEOUT
     case 0x00000103u: return 997;   // ERROR_IO_PENDING
+    case 0xC0000001u: return 31;    // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
+    case 0xC0000004u: return 24;    // STATUS_INFO_LENGTH_MISMATCH -> ERROR_BAD_LENGTH
+    case 0xC0000023u: return 122;   // STATUS_BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
+    case 0xC0000046u: return 288;   // STATUS_MUTANT_NOT_OWNED -> ERROR_NOT_OWNER
+    case 0xC0000047u: return 298;   // STATUS_SEMAPHORE_LIMIT_EXCEEDED -> ERROR_TOO_MANY_POSTS
     case 0xC0000002u: return 50;    // ERROR_NOT_SUPPORTED
     case 0xC0000008u: return 6;     // ERROR_INVALID_HANDLE
     case 0xC000000Du: return 87;    // ERROR_INVALID_PARAMETER
@@ -151,8 +212,11 @@ u32 TRT_GUEST_ABI nt_RtlVerifyVersionInfo(void* vi, u32 type_mask, u64 cond_mask
                                                           : 0xC0000059u;  // STATUS_REVISION_MISMATCH
 }
 
+static bool nt_keyed_event_close(void* h);
+
 u32 TRT_GUEST_ABI nt_NtClose(void* h) {
   if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  if (nt_keyed_event_close(h)) return k_status_ok;
   return trt_CloseHandle(h) ? k_status_ok : k_status_invalid_handle;
 }
 
@@ -165,6 +229,7 @@ static bool is_tiramisu_tagged_handle(void* h) {
   if ((hv >> 28) == 2u || (hv >> 28) == 3u) return true;  // sync 0x25b/0x35b
   if ((hv & 0xFF000000u) == 0x77000000u) return true;
   if ((hv & 0xFF000000u) == 0x4D000000u) return true;
+  if ((hv & 0xFF000000u) == 0x4B000000u) return true;  // keyed events
   return false;
 }
 
@@ -317,6 +382,70 @@ u32 TRT_GUEST_ABI nt_NtQueryInformationFile(void* h, void* iosb_ptr,
     const u32 copy_chars = nchars < max_chars ? nchars : max_chars;
     for (u32 i = 0; i < copy_chars; ++i) dst[i] = (u16)(u8)rel[i];
     const u32 written = 4 + copy_chars * 2;
+    const u32 st = (copy_chars < nchars) ? k_status_buffer_overflow : k_status_ok;
+    if (iosb) { iosb->status = st; iosb->info = written; }
+    return st;
+  }
+  if (cls == 4 /* FileBasicInformation */) {
+    if (len < 40) return k_status_invalid_parameter;
+    memset(info, 0, 40);
+    const u64 now_ft = 133700000000000000ULL;
+    u64* ts = (u64*)info;
+    ts[0] = now_ft; ts[1] = now_ft; ts[2] = now_ft; ts[3] = now_ft;
+    *(u32*)((u8*)info + 32) = 0x80u;  // FILE_ATTRIBUTE_NORMAL
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 40; }
+    return k_status_ok;
+  }
+  if (cls == 6 /* FileInternalInformation */) {
+    if (len < 8) return k_status_invalid_parameter;
+    *(u64*)info = (u64)(uintptr_t)h;
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 8; }
+    return k_status_ok;
+  }
+  if (cls == 7 /* FileEaInformation */ || cls == 8 /* FileAccessInformation */ ||
+      cls == 16 /* FileModeInformation */ || cls == 17 /* FileAlignmentInformation */) {
+    if (len < 4) return k_status_invalid_parameter;
+    *(u32*)info = (cls == 8) ? 0x0012019Fu : 0u;
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 4; }
+    return k_status_ok;
+  }
+  if (cls == 34 /* FileNetworkOpenInformation */) {
+    if (len < 56) return k_status_invalid_parameter;
+    u64 u_sz = 0;
+    trt_file_stat_size(h, &u_sz);
+    memset(info, 0, 56);
+    const u64 now_ft = 133700000000000000ULL;
+    u64* q = (u64*)info;
+    q[0] = now_ft; q[1] = now_ft; q[2] = now_ft; q[3] = now_ft;
+    q[4] = u_sz; q[5] = u_sz;
+    *(u32*)((u8*)info + 48) = 0x80u;
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 56; }
+    return k_status_ok;
+  }
+  if (cls == 18 /* FileAllInformation */) {
+    if (len < 100) return k_status_invalid_parameter;
+    memset(info, 0, len < 104 ? len : 104);
+    u64 u_sz = 0;
+    trt_file_stat_size(h, &u_sz);
+    u8* p = (u8*)info;
+    const u64 now_ft = 133700000000000000ULL;
+    ((u64*)p)[0] = now_ft; ((u64*)p)[1] = now_ft; ((u64*)p)[2] = now_ft; ((u64*)p)[3] = now_ft;
+    *(u32*)(p + 32) = 0x80u;
+    *(i64*)(p + 40) = (i64)u_sz;
+    *(i64*)(p + 48) = (i64)u_sz;
+    *(u32*)(p + 56) = 1u;
+    *(u64*)(p + 64) = (u64)(uintptr_t)h;
+    *(u32*)(p + 76) = 0x0012019Fu;
+    *(i64*)(p + 80) = os ? (i64)ftell(os) : 0;
+    const char* vp = trt_file_vpath(h);
+    const char* rel = (vp && vp[0] && vp[1] == ':') ? vp + 2 : (vp ? vp : "\\");
+    const u32 nchars = (u32)strlen(rel);
+    *(u32*)(p + 96) = nchars * 2u;
+    u16* dst = (u16*)(p + 100);
+    const u32 max_chars = (len - 100) / 2u;
+    const u32 copy_chars = nchars < max_chars ? nchars : max_chars;
+    for (u32 i = 0; i < copy_chars; ++i) dst[i] = (u16)(u8)rel[i];
+    const u32 written = 100 + copy_chars * 2u;
     const u32 st = (copy_chars < nchars) ? k_status_buffer_overflow : k_status_ok;
     if (iosb) { iosb->status = st; iosb->info = written; }
     return st;
@@ -1126,11 +1255,53 @@ u32 TRT_GUEST_ABI nt_NtQuerySystemInformation(u32 cls, void* buf, u32 len,
     memcpy(buf, &spi, sizeof(spi));
     return 0u;
   }
-  if (cls == 2 /*SystemPerformanceInformation*/ || cls == 3 /*SystemTimeOfDayInformation*/) {
-    const u32 min_sz = (cls == 2) ? 48u : 48u;
+  if (cls == 2 /*SystemPerformanceInformation*/) {
+    const u32 min_sz = 48u;
     if (ret_len) *ret_len = len ? len : min_sz;
     if (!buf || len < min_sz) return 0xC0000004u;
     memset(buf, 0, len);
+    return 0u;
+  }
+  if (cls == 3 /*SystemTimeOfDayInformation*/) {
+    const u32 need = 48u;
+    if (ret_len) *ret_len = need;
+    if (!buf || len < need) return 0xC0000004u;
+    memset(buf, 0, need);
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const u64 cur_ft = 116444736000000000ULL + (u64)(now_ns > 0 ? now_ns / 100 : 0);
+    u64* q = (u64*)buf;
+    q[0] = cur_ft - 600000000ULL;
+    q[1] = cur_ft;
+    q[2] = 0ULL;
+    return 0u;
+  }
+  if (cls == 8 /*SystemProcessorPerformanceInformation*/) {
+    const u32 entry_sz = 48u;
+    const u32 need = entry_sz * cpus;
+    if (ret_len) *ret_len = need;
+    if (!buf || len < entry_sz) return 0xC0000004u;
+    const u32 count = (len / entry_sz) < cpus ? (len / entry_sz) : cpus;
+    memset(buf, 0, count * entry_sz);
+    if (ret_len) *ret_len = count * entry_sz;
+    return 0u;
+  }
+  if (cls == 55 /*SystemNumaHighestNodeNumber*/) {
+    if (ret_len) *ret_len = 4u;
+    if (!buf || len < 4u) return 0xC0000004u;
+    *(u32*)buf = 0u;
+    return 0u;
+  }
+  if (cls == 107 /*SystemLogicalProcessorInformationEx*/) {
+    const u32 need = 48u;
+    if (ret_len) *ret_len = need;
+    if (!buf || len < need) return 0xC0000004u;
+    memset(buf, 0, need);
+    u32* u = (u32*)buf;
+    u[0] = 0u;
+    u[1] = need;
+    *(u16*)((u8*)buf + 30) = 1u;
+    *(u64*)((u8*)buf + 32) = (cpus >= 64) ? ~0ULL : ((1ULL << cpus) - 1ULL);
     return 0u;
   }
   if (cls == 73 /*SystemLogicalProcessorInformation*/) {
@@ -1223,6 +1394,37 @@ u32 TRT_GUEST_ABI nt_NtQueryInformationProcess(void* proc, u32 cls, void* buf,
     us->buffer = wstr;
     return 0u;
   }
+  if (cls == 4 /*ProcessTimes*/) {
+    if (ret_len) *ret_len = 32u;
+    if (!buf || len < 32u) return 0xC0000004u;
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const u64 cur_ft = 116444736000000000ULL + (u64)(now_ns > 0 ? now_ns / 100 : 0);
+    u64* q = (u64*)buf;
+    q[0] = cur_ft - 10000000ULL;
+    q[1] = 0ULL;
+    q[2] = 10000ULL;
+    q[3] = 10000ULL;
+    return 0u;
+  }
+  if (cls == 20 /*ProcessHandleCount*/) {
+    if (ret_len) *ret_len = 4u;
+    if (!buf || len < 4u) return 0xC0000004u;
+    *(u32*)buf = 32u;
+    return 0u;
+  }
+  if (cls == 24 /*ProcessSessionInformation*/) {
+    if (ret_len) *ret_len = 4u;
+    if (!buf || len < 4u) return 0xC0000004u;
+    *(u32*)buf = 1u;
+    return 0u;
+  }
+  if (cls == 36 /*ProcessCookie*/) {
+    if (ret_len) *ret_len = 4u;
+    if (!buf || len < 4u) return 0xC0000004u;
+    *(u32*)buf = 0x54525431u;
+    return 0u;
+  }
   char line[128];
   snprintf(line, sizeof(line),
            "ntdll: NtQueryInformationProcess(class=%u) -> STATUS_NOT_IMPLEMENTED", cls);
@@ -1253,21 +1455,38 @@ extern "C" int TRT_STDCALL trt_WaitOnAddress(volatile void*, void*, u32, u32);
 extern "C" void TRT_STDCALL trt_WakeByAddressSingle(volatile void*);
 extern "C" void TRT_STDCALL trt_WakeByAddressAll(volatile void*);
 
-static int TRT_STDCALL nt_RtlWaitOnAddress(volatile void* addr, void* cmp,
+static u64 nt_now_filetime() {
+  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  return 116444736000000000ULL + (u64)(now_ns > 0 ? now_ns / 100 : 0);
+}
+
+static u32 nt_timeout_to_ms(const i64* timeout) {
+  if (!timeout) return 0xFFFFFFFFu;
+  const i64 v = *timeout;
+  if (v == 0) return 0u;
+  if (v < 0) {
+    const u64 units = (u64)(-v);
+    const u64 ms = (units + 9999ULL) / 10000ULL;
+    return ms >= 0xFFFFFFFFULL ? 0xFFFFFFFEu : (u32)ms;
+  }
+  const u64 now_ft = nt_now_filetime();
+  if ((u64)v <= now_ft) return 0u;
+  const u64 delta = (u64)v - now_ft;
+  const u64 ms = (delta + 9999ULL) / 10000ULL;
+  return ms >= 0xFFFFFFFFULL ? 0xFFFFFFFEu : (u32)ms;
+}
+
+static u32 TRT_STDCALL nt_RtlWaitOnAddress(volatile void* addr, void* cmp,
                                            u64 size,
                                            const long long* timeout) {
-  u32 ms = 0xFFFFFFFFu;
-  if (timeout) {
-    long long t = *timeout;  // relative, 100 ns units, negative
-    if (t < 0) {
-      t = -t;
-      ms = (u32)(t / 10000);
-      if (ms == 0 && t != 0) ms = 1;
-    } else {
-      ms = 0;
-    }
+  if (!addr || !cmp || (size != 1 && size != 2 && size != 4 && size != 8)) {
+    return k_status_invalid_parameter;
   }
-  return trt_WaitOnAddress(addr, cmp, (u32)size, ms);
+  const u32 ms = nt_timeout_to_ms((const i64*)timeout);
+  const int ok = trt_WaitOnAddress(addr, cmp, (u32)size, ms);
+  if (ok) return k_status_ok;
+  return (trt_GetLastError() == 1460u) ? k_status_timeout : k_status_invalid_parameter;
 }
 
 static void TRT_STDCALL nt_RtlWakeAddressSingle(void* addr) {
@@ -1357,6 +1576,1093 @@ static u32 TRT_GUEST_ABI nt_NtQueryDirectoryFileEx(
                                 io_status, file_info, length, info_class,
                                 (query_flags & 2u) != 0, file_name,
                                 (query_flags & 1u) != 0);
+}
+
+// ============================================================================
+// Wine POSIX-to-MSIX ntdll completion batch (sync, keyed events, SRW/CondVar/
+// CS/RunOnce, timing/QPC, sections, thread/file info, RTL strings/paths/GUID/
+// CRC32/PRNG/heap/version)
+// ============================================================================
+
+static const u16* nt_extract_oa_name(const void* obj_attr, u16* buf, u32 cap) {
+  if (!obj_attr || !buf || cap < 2) return nullptr;
+  const auto* oa = (const nt_object_attr*)obj_attr;
+  const nt_unicode_str* us = oa->object_name;
+  if (!us || !us->buffer || us->length < 2) return nullptr;
+  u32 chars = us->length / 2u;
+  if (chars >= cap) chars = cap - 1u;
+  for (u32 i = 0; i < chars; ++i) buf[i] = us->buffer[i];
+  buf[chars] = 0;
+  return buf;
+}
+
+static u32 TRT_GUEST_ABI nt_NtOpenEvent(void** event_handle, u32 desired_access,
+                                        void* obj_attr) {
+  if (!event_handle) return k_status_invalid_parameter;
+  *event_handle = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  if (!name) return k_status_object_name_invalid;
+  const u64 h = trt_OpenEventW(desired_access, 0, name);
+  if (!h) return k_status_object_name_not_found;
+  *event_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtResetEvent(void* h, i32* previous_state) {
+  if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  const u64 uh = (u64)(uintptr_t)h;
+  i32 prev = 0;
+  if (trt_WaitForSingleObjectEx(uh, 0, 0) == 0) prev = 1;
+  if (!trt_ResetEvent(uh)) return k_status_invalid_handle;
+  if (previous_state) *previous_state = prev;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtClearEvent(void* h) {
+  if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  return trt_ResetEvent((u64)(uintptr_t)h) ? k_status_ok : k_status_invalid_handle;
+}
+
+static u32 TRT_GUEST_ABI nt_NtPulseEvent(void* h, i32* previous_state) {
+  if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  const u64 uh = (u64)(uintptr_t)h;
+  i32 prev = 0;
+  if (trt_WaitForSingleObjectEx(uh, 0, 0) == 0) prev = 1;
+  if (!trt_PulseEvent(uh)) return k_status_invalid_handle;
+  if (previous_state) *previous_state = prev;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtQueryEvent(void* h, u32 cls, void* info, u32 len,
+                                         u32* ret_len) {
+  if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  if (cls != 0 /*EventBasicInformation*/) return k_status_invalid_parameter;
+  if (ret_len) *ret_len = 8u;
+  if (!info || len < 8u) return 0xC0000004u;
+  const u32 r = trt_WaitForSingleObjectEx((u64)(uintptr_t)h, 0, 0);
+  if (r != 0u && r != 0x102u) return k_status_invalid_handle;
+  u32* out = (u32*)info;
+  out[0] = 0u;
+  out[1] = (r == 0u) ? 1u : 0u;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtCreateMutant(void** mutant_handle, u32 desired_access,
+                                           void* obj_attr, u8 initial_owner) {
+  (void)desired_access;
+  if (!mutant_handle) return k_status_invalid_parameter;
+  *mutant_handle = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  const u64 h = trt_CreateMutexW(nullptr, initial_owner != 0, name);
+  if (!h) return dos_to_ntstatus(trt_GetLastError());
+  *mutant_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtOpenMutant(void** mutant_handle, u32 desired_access,
+                                         void* obj_attr) {
+  if (!mutant_handle) return k_status_invalid_parameter;
+  *mutant_handle = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  if (!name) return k_status_object_name_invalid;
+  const u64 h = trt_OpenMutexW(desired_access, 0, name);
+  if (!h) return k_status_object_name_not_found;
+  *mutant_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtReleaseMutant(void* h, i32* previous_count) {
+  if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  if (!trt_ReleaseMutex((u64)(uintptr_t)h)) {
+    const u32 err = trt_GetLastError();
+    return (err == 288u) ? 0xC0000046u : k_status_invalid_handle;
+  }
+  if (previous_count) *previous_count = 0;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtCreateSemaphore(void** sem_handle, u32 desired_access,
+                                              void* obj_attr, i32 initial_count,
+                                              i32 maximum_count) {
+  (void)desired_access;
+  if (!sem_handle) return k_status_invalid_parameter;
+  *sem_handle = nullptr;
+  if (maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count) {
+    return k_status_invalid_parameter;
+  }
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  const u64 h = trt_CreateSemaphoreW(nullptr, (u32)initial_count,
+                                     (u32)maximum_count, name);
+  if (!h) return dos_to_ntstatus(trt_GetLastError());
+  *sem_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtOpenSemaphore(void** sem_handle, u32 desired_access,
+                                            void* obj_attr) {
+  if (!sem_handle) return k_status_invalid_parameter;
+  *sem_handle = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  if (!name) return k_status_object_name_invalid;
+  const u64 h = trt_OpenSemaphoreW(desired_access, 0, name);
+  if (!h) return k_status_object_name_not_found;
+  *sem_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtReleaseSemaphore(void* h, i32 release_count,
+                                               i32* previous_count) {
+  if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
+  if (release_count <= 0) return k_status_invalid_parameter;
+  u32 prev = 0;
+  if (!trt_ReleaseSemaphore((u64)(uintptr_t)h, (u32)release_count, &prev)) {
+    const u32 err = trt_GetLastError();
+    return (err == 298u) ? 0xC0000047u : k_status_invalid_handle;
+  }
+  if (previous_count) *previous_count = (i32)prev;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtWaitForMultipleObjects(u32 count,
+                                                     void* const* handles,
+                                                     u32 wait_type,
+                                                     u8 alertable,
+                                                     const i64* timeout) {
+  if (!count || count > 64u || !handles || wait_type > 1u) {
+    return k_status_invalid_parameter;
+  }
+  u64 h64[64];
+  for (u32 i = 0; i < count; ++i) {
+    if (!handles[i] || handles[i] == (void*)(uintptr_t)-1) {
+      return k_status_invalid_handle;
+    }
+    h64[i] = (u64)(uintptr_t)handles[i];
+  }
+  const u32 ms = nt_timeout_to_ms(timeout);
+  const int wait_all = (wait_type == 0u) ? 1 : 0;
+  const u32 r = trt_WaitForMultipleObjectsEx(count, h64, wait_all, ms, alertable != 0);
+  if (r == 0xFFFFFFFFu) return k_status_invalid_handle;
+  if (r == 0x102u) return k_status_timeout;
+  return r;
+}
+
+// ---- Keyed Events ----
+
+struct keyed_waiter {
+  bool done = false;
+  std::condition_variable cv;
+};
+
+struct keyed_event_obj {
+  std::mutex mu;
+  std::unordered_map<uintptr_t, std::deque<keyed_waiter*>> waiters;
+  std::unordered_map<uintptr_t, std::deque<keyed_waiter*>> releasers;
+  std::string name;
+};
+
+static std::mutex g_ke_table_mu;
+static u32 g_ke_next_id = 1;
+static std::unordered_map<u64, std::shared_ptr<keyed_event_obj>> g_ke_handles;
+static std::unordered_map<std::string, std::weak_ptr<keyed_event_obj>> g_ke_named;
+static std::shared_ptr<keyed_event_obj> g_ke_default;
+
+static std::shared_ptr<keyed_event_obj> ke_lookup(void* h) {
+  std::lock_guard<std::mutex> lk(g_ke_table_mu);
+  if (!h) {
+    if (!g_ke_default) g_ke_default = std::make_shared<keyed_event_obj>();
+    return g_ke_default;
+  }
+  auto it = g_ke_handles.find((u64)(uintptr_t)h);
+  return (it != g_ke_handles.end()) ? it->second : nullptr;
+}
+
+static bool nt_keyed_event_close(void* h) {
+  const uintptr_t hv = (uintptr_t)h;
+  if ((hv & 0xFF000000u) != 0x4B000000u) return false;
+  std::lock_guard<std::mutex> lk(g_ke_table_mu);
+  return g_ke_handles.erase((u64)hv) > 0;
+}
+
+static std::string u16_to_ascii_lower(const u16* s) {
+  std::string out;
+  if (!s) return out;
+  while (*s) {
+    u16 c = *s++;
+    if (c >= 'A' && c <= 'Z') c += 32;
+    out.push_back((char)(c & 0x7Fu));
+  }
+  return out;
+}
+
+static u32 TRT_GUEST_ABI nt_NtCreateKeyedEvent(void** handle_out, u32 access,
+                                               void* obj_attr, u32 flags) {
+  (void)access; (void)flags;
+  if (!handle_out) return k_status_invalid_parameter;
+  *handle_out = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  std::string key = u16_to_ascii_lower(name);
+
+  std::lock_guard<std::mutex> lk(g_ke_table_mu);
+  std::shared_ptr<keyed_event_obj> obj;
+  if (!key.empty()) {
+    auto it = g_ke_named.find(key);
+    if (it != g_ke_named.end()) obj = it->second.lock();
+  }
+  if (!obj) {
+    obj = std::make_shared<keyed_event_obj>();
+    obj->name = key;
+    if (!key.empty()) g_ke_named[key] = obj;
+  }
+  const u64 h = 0x4B000000ULL | (u64)(g_ke_next_id++ & 0x00FFFFFFu);
+  g_ke_handles[h] = std::move(obj);
+  *handle_out = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtOpenKeyedEvent(void** handle_out, u32 access,
+                                             void* obj_attr) {
+  (void)access;
+  if (!handle_out) return k_status_invalid_parameter;
+  *handle_out = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  if (!name) return k_status_object_name_invalid;
+  std::string key = u16_to_ascii_lower(name);
+
+  std::lock_guard<std::mutex> lk(g_ke_table_mu);
+  auto it = g_ke_named.find(key);
+  if (it == g_ke_named.end()) return k_status_object_name_not_found;
+  auto obj = it->second.lock();
+  if (!obj) return k_status_object_name_not_found;
+  const u64 h = 0x4B000000ULL | (u64)(g_ke_next_id++ & 0x00FFFFFFu);
+  g_ke_handles[h] = std::move(obj);
+  *handle_out = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 ke_rendezvous(const std::shared_ptr<keyed_event_obj>& obj,
+                         uintptr_t key, bool is_release, const i64* timeout) {
+  if (key & 1u) return 0xC00000EFu;
+  const u32 ms = nt_timeout_to_ms(timeout);
+  std::unique_lock<std::mutex> lk(obj->mu);
+  auto& peer_q = is_release ? obj->waiters[key] : obj->releasers[key];
+  if (!peer_q.empty()) {
+    keyed_waiter* peer = peer_q.front();
+    peer_q.pop_front();
+    peer->done = true;
+    peer->cv.notify_one();
+    return k_status_ok;
+  }
+  if (ms == 0u) return k_status_timeout;
+  keyed_waiter self;
+  auto& my_q = is_release ? obj->releasers[key] : obj->waiters[key];
+  my_q.push_back(&self);
+  if (ms == 0xFFFFFFFFu) {
+    self.cv.wait(lk, [&] { return self.done; });
+  } else {
+    self.cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return self.done; });
+  }
+  if (self.done) return k_status_ok;
+  for (auto it = my_q.begin(); it != my_q.end(); ++it) {
+    if (*it == &self) { my_q.erase(it); break; }
+  }
+  return k_status_timeout;
+}
+
+static u32 TRT_GUEST_ABI nt_NtWaitForKeyedEvent(void* h, const void* key,
+                                                u8 alertable, const i64* timeout) {
+  (void)alertable;
+  auto obj = ke_lookup(h);
+  if (!obj) return k_status_invalid_handle;
+  return ke_rendezvous(obj, (uintptr_t)key, false, timeout);
+}
+
+static u32 TRT_GUEST_ABI nt_NtReleaseKeyedEvent(void* h, const void* key,
+                                                u8 alertable, const i64* timeout) {
+  (void)alertable;
+  auto obj = ke_lookup(h);
+  if (!obj) return k_status_invalid_handle;
+  return ke_rendezvous(obj, (uintptr_t)key, true, timeout);
+}
+
+// ---- RTL SRWLock, ConditionVariable, CriticalSection, RunOnce ----
+
+static void TRT_GUEST_ABI nt_RtlInitializeSRWLock(void* srw) {
+  trt_InitializeSRWLock(srw);
+}
+static void TRT_GUEST_ABI nt_RtlAcquireSRWLockExclusive(void* srw) {
+  trt_AcquireSRWLockExclusive(srw);
+}
+static void TRT_GUEST_ABI nt_RtlAcquireSRWLockShared(void* srw) {
+  trt_AcquireSRWLockShared(srw);
+}
+static void TRT_GUEST_ABI nt_RtlReleaseSRWLockExclusive(void* srw) {
+  trt_ReleaseSRWLockExclusive(srw);
+}
+static void TRT_GUEST_ABI nt_RtlReleaseSRWLockShared(void* srw) {
+  trt_ReleaseSRWLockShared(srw);
+}
+static u8 TRT_GUEST_ABI nt_RtlTryAcquireSRWLockExclusive(void* srw) {
+  return trt_TryAcquireSRWLockExclusive(srw) ? 1u : 0u;
+}
+static u8 TRT_GUEST_ABI nt_RtlTryAcquireSRWLockShared(void* srw) {
+  return trt_TryAcquireSRWLockShared(srw) ? 1u : 0u;
+}
+
+static void TRT_GUEST_ABI nt_RtlInitializeConditionVariable(void* cv) {
+  trt_InitializeConditionVariable(cv);
+}
+static u32 TRT_GUEST_ABI nt_RtlSleepConditionVariableSRW(void* cv, void* srw,
+                                                         const i64* timeout,
+                                                         u32 flags) {
+  if (!cv || !srw) return k_status_invalid_parameter;
+  const u32 ms = nt_timeout_to_ms(timeout);
+  if (trt_SleepConditionVariableSRW(cv, srw, ms, flags)) return k_status_ok;
+  return (trt_GetLastError() == 1460u) ? k_status_timeout : k_status_invalid_parameter;
+}
+static u32 TRT_GUEST_ABI nt_RtlSleepConditionVariableCS(void* cv, void* cs,
+                                                        const i64* timeout) {
+  if (!cv || !cs) return k_status_invalid_parameter;
+  const u32 ms = nt_timeout_to_ms(timeout);
+  if (trt_SleepConditionVariableCS(cv, cs, ms)) return k_status_ok;
+  return (trt_GetLastError() == 1460u) ? k_status_timeout : k_status_invalid_parameter;
+}
+static void TRT_GUEST_ABI nt_RtlWakeConditionVariable(void* cv) {
+  trt_WakeConditionVariable(cv);
+}
+static void TRT_GUEST_ABI nt_RtlWakeAllConditionVariable(void* cv) {
+  trt_WakeAllConditionVariable(cv);
+}
+
+static u32 TRT_GUEST_ABI nt_RtlInitializeCriticalSection(void* cs) {
+  if (!cs) return k_status_invalid_parameter;
+  return trt_InitializeCriticalSection(cs) ? k_status_ok : 0xC0000017u;
+}
+static u32 TRT_GUEST_ABI nt_RtlInitializeCriticalSectionAndSpinCount(void* cs, u32 spin) {
+  if (!cs) return k_status_invalid_parameter;
+  return trt_InitializeCriticalSectionAndSpinCount2(cs, spin) ? k_status_ok : 0xC0000017u;
+}
+static u32 TRT_GUEST_ABI nt_RtlInitializeCriticalSectionEx(void* cs, u32 spin, u32 flags) {
+  (void)flags;
+  if (!cs) return k_status_invalid_parameter;
+  return trt_InitializeCriticalSectionAndSpinCount2(cs, spin) ? k_status_ok : 0xC0000017u;
+}
+static u32 TRT_GUEST_ABI nt_RtlEnterCriticalSection(void* cs) {
+  if (!cs) return k_status_invalid_parameter;
+  trt_EnterCriticalSection(cs);
+  return k_status_ok;
+}
+static u8 TRT_GUEST_ABI nt_RtlTryEnterCriticalSection(void* cs) {
+  if (!cs) return 0u;
+  return trt_TryEnterCriticalSection(cs) ? 1u : 0u;
+}
+static u32 TRT_GUEST_ABI nt_RtlLeaveCriticalSection(void* cs) {
+  if (!cs) return k_status_invalid_parameter;
+  trt_LeaveCriticalSection(cs);
+  return k_status_ok;
+}
+static u32 TRT_GUEST_ABI nt_RtlDeleteCriticalSection(void* cs) {
+  if (!cs) return k_status_invalid_parameter;
+  trt_DeleteCriticalSection(cs);
+  return k_status_ok;
+}
+
+static void TRT_GUEST_ABI nt_RtlRunOnceInitialize(void* run_once) {
+  if (!run_once) return;
+  auto* cell = reinterpret_cast<std::atomic<uintptr_t>*>(run_once);
+  cell->store(0, std::memory_order_release);
+}
+
+static u32 TRT_GUEST_ABI nt_RtlRunOnceBeginInitialize(void* run_once, u32 flags,
+                                                      void** context) {
+  if (!run_once) return k_status_invalid_parameter;
+  if ((flags & 1u) && (flags & 2u)) return k_status_invalid_parameter;
+  auto* cell = reinterpret_cast<std::atomic<uintptr_t>*>(run_once);
+  for (;;) {
+    uintptr_t val = cell->load(std::memory_order_acquire);
+    const uintptr_t state = val & 3u;
+    if (state == 2u) {
+      if (context) *context = (void*)(val & ~(uintptr_t)3u);
+      return k_status_ok;
+    }
+    if (flags & 1u) {
+      return 0xC0000001u;
+    }
+    if (state == 0u) {
+      const uintptr_t target = (flags & 2u) ? 3u : 1u;
+      if (cell->compare_exchange_strong(val, target, std::memory_order_acq_rel)) {
+        return 0x00000103u;
+      }
+      continue;
+    }
+    if (state == 3u) {
+      if (flags & 2u) return 0x00000103u;
+      return k_status_invalid_parameter;
+    }
+    uintptr_t cmp = val;
+    trt_WaitOnAddress(run_once, &cmp, (u32)sizeof(uintptr_t), 0xFFFFFFFFu);
+  }
+}
+
+static u32 TRT_GUEST_ABI nt_RtlRunOnceComplete(void* run_once, u32 flags, void* context) {
+  if (!run_once) return k_status_invalid_parameter;
+  if (((uintptr_t)context & 3u) != 0u) return k_status_invalid_parameter;
+  auto* cell = reinterpret_cast<std::atomic<uintptr_t>*>(run_once);
+  if (flags & 4u) {
+    cell->store(0u, std::memory_order_release);
+    trt_WakeByAddressAll(run_once);
+    return k_status_ok;
+  }
+  const uintptr_t done = ((uintptr_t)context) | 2u;
+  if (flags & 2u) {
+    uintptr_t cur = cell->load(std::memory_order_acquire);
+    while ((cur & 3u) != 2u) {
+      if (cell->compare_exchange_strong(cur, done, std::memory_order_acq_rel)) {
+        trt_WakeByAddressAll(run_once);
+        return k_status_ok;
+      }
+    }
+    return 0xC0000001u;
+  }
+  cell->store(done, std::memory_order_release);
+  trt_WakeByAddressAll(run_once);
+  return k_status_ok;
+}
+
+typedef u32 (TRT_GUEST_ABI *nt_run_once_init_fn)(void* run_once, void* param, void** ctx);
+
+static u32 TRT_GUEST_ABI nt_RtlRunOnceExecuteOnce(void* run_once, void* init_fn,
+                                                  void* param, void** context) {
+  if (!run_once || !init_fn) return k_status_invalid_parameter;
+  void* local_ctx = nullptr;
+  u32 st = nt_RtlRunOnceBeginInitialize(run_once, 0u, &local_ctx);
+  if (st == k_status_ok) {
+    if (context) *context = local_ctx;
+    return k_status_ok;
+  }
+  if (st != 0x00000103u) return st;
+  auto fn = (nt_run_once_init_fn)init_fn;
+  const u32 ok = fn(run_once, param, &local_ctx);
+  if (ok) {
+    st = nt_RtlRunOnceComplete(run_once, 0u, local_ctx);
+    if (st == k_status_ok && context) *context = local_ctx;
+    return st;
+  }
+  nt_RtlRunOnceComplete(run_once, 4u, nullptr);
+  return 0xC0000001u;
+}
+
+// ---- Timing / Delay / Yield / Performance Counter ----
+
+static u32 TRT_GUEST_ABI nt_NtDelayExecution(u8 alertable, const i64* interval) {
+  if (!interval) return k_status_invalid_parameter;
+  const u32 ms = nt_timeout_to_ms(interval);
+  const u32 r = trt_SleepEx(ms, alertable != 0);
+  return (r == 0xC0u) ? 0x000000C0u : k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtYieldExecution(void) {
+  return trt_SwitchToThread() ? k_status_ok : 0x40000024u;
+}
+
+static u32 TRT_GUEST_ABI nt_NtQueryPerformanceCounter(i64* counter, i64* frequency) {
+  if (!counter) return k_status_invalid_parameter;
+  trt_QueryPerformanceCounter(counter);
+  if (frequency) trt_QueryPerformanceFrequency(frequency);
+  return k_status_ok;
+}
+
+static u8 TRT_GUEST_ABI nt_RtlQueryPerformanceCounter(i64* counter) {
+  if (!counter) return 0u;
+  return trt_QueryPerformanceCounter(counter) ? 1u : 0u;
+}
+
+static u8 TRT_GUEST_ABI nt_RtlQueryPerformanceFrequency(i64* frequency) {
+  if (!frequency) return 0u;
+  return trt_QueryPerformanceFrequency(frequency) ? 1u : 0u;
+}
+
+static u32 TRT_GUEST_ABI nt_NtQuerySystemTime(i64* sys_time) {
+  if (!sys_time) return k_status_invalid_parameter;
+  *sys_time = (i64)nt_now_filetime();
+  return k_status_ok;
+}
+
+static i64 TRT_GUEST_ABI nt_RtlGetSystemTimePrecise(void) {
+  return (i64)nt_now_filetime();
+}
+
+// ---- Sections / Memory Mapping ----
+
+static u32 TRT_GUEST_ABI nt_NtCreateSection(void** section_handle, u32 desired_access,
+                                            void* obj_attr, const i64* max_size,
+                                            u32 page_prot, u32 alloc_attrs,
+                                            void* file_handle) {
+  (void)desired_access; (void)alloc_attrs;
+  if (!section_handle) return k_status_invalid_parameter;
+  *section_handle = nullptr;
+  const u64 sz = (max_size && *max_size > 0) ? (u64)(*max_size) : 0ULL;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  const u64 hf = file_handle ? (u64)(uintptr_t)file_handle : ~0ULL;
+  const u64 h = trt_CreateFileMappingW(hf, nullptr, page_prot ? page_prot : 0x04u,
+                                       (u32)(sz >> 32), (u32)sz, name);
+  if (!h) return dos_to_ntstatus(trt_GetLastError());
+  *section_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtOpenSection(void** section_handle, u32 desired_access,
+                                          void* obj_attr) {
+  if (!section_handle) return k_status_invalid_parameter;
+  *section_handle = nullptr;
+  u16 wname[256];
+  const u16* name = nt_extract_oa_name(obj_attr, wname, 256);
+  if (!name) return k_status_object_name_invalid;
+  const u64 h = trt_OpenFileMappingW(desired_access, 0, name);
+  if (!h) return k_status_object_name_not_found;
+  *section_handle = (void*)(uintptr_t)h;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtMapViewOfSection(void* section_handle,
+                                               void* process_handle,
+                                               void** base_address,
+                                               u64 zero_bits, u64 commit_size,
+                                               i64* section_offset,
+                                               u64* view_size,
+                                               u32 inherit_disposition,
+                                               u32 alloc_type,
+                                               u32 win32_protect) {
+  (void)process_handle; (void)zero_bits; (void)commit_size;
+  (void)inherit_disposition; (void)alloc_type;
+  if (!section_handle || !base_address || !view_size) return k_status_invalid_parameter;
+  const u64 off = section_offset ? (u64)(*section_offset) : 0ULL;
+  u32 access = 0x0004u;
+  const u32 p = win32_protect & 0xFFu;
+  if (p == 0x04u || p == 0x08u || p == 0x40u || p == 0x80u) access |= 0x0002u;
+  if (p == 0x10u || p == 0x20u || p == 0x40u || p == 0x80u) access |= 0x0020u;
+  void* view = trt_MapViewOfFileEx((u64)(uintptr_t)section_handle, access,
+                                   (u32)(off >> 32), (u32)off,
+                                   *view_size, *base_address);
+  if (!view) return dos_to_ntstatus(trt_GetLastError());
+  *base_address = view;
+  if (*view_size == 0) *view_size = 0x1000ULL;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_NtUnmapViewOfSection(void* process_handle,
+                                                 void* base_address) {
+  (void)process_handle;
+  if (!base_address) return k_status_invalid_parameter;
+  return trt_UnmapViewOfFile(base_address) ? k_status_ok : 0xC0000019u;
+}
+
+static u32 TRT_GUEST_ABI nt_NtFlushVirtualMemory(void* process_handle,
+                                                 void** base_address,
+                                                 u64* region_size,
+                                                 void* io_status) {
+  (void)process_handle;
+  auto* iosb = (io_status_block*)io_status;
+  if (!base_address || !*base_address) {
+    if (iosb) { iosb->status = k_status_invalid_parameter; iosb->info = 0; }
+    return k_status_invalid_parameter;
+  }
+  const u64 sz = region_size ? *region_size : 0ULL;
+  trt_FlushViewOfFile(*base_address, sz);
+  if (iosb) { iosb->status = k_status_ok; iosb->info = sz; }
+  return k_status_ok;
+}
+
+// ---- Thread / File Info & Flush ----
+
+static u32 TRT_GUEST_ABI nt_NtQueryInformationThread(void* thread, u32 cls,
+                                                     void* buf, u32 len,
+                                                     u32* ret_len) {
+  (void)thread;
+  if (cls == 0 /*ThreadBasicInformation*/) {
+    const u32 need = 48u;
+    if (ret_len) *ret_len = need;
+    if (!buf || len < need) return 0xC0000004u;
+    memset(buf, 0, need);
+    u32* u = (u32*)buf;
+    u[0] = 259u;
+    ((u64*)buf)[2] = (u64)trt_GetCurrentProcessId();
+    ((u64*)buf)[3] = (u64)trt_GetCurrentThreadId();
+    ((u64*)buf)[4] = 0xFFULL;
+    return k_status_ok;
+  }
+  if (cls == 1 /*ThreadTimes*/) {
+    if (ret_len) *ret_len = 32u;
+    if (!buf || len < 32u) return 0xC0000004u;
+    const u64 cur_ft = nt_now_filetime();
+    u64* q = (u64*)buf;
+    q[0] = cur_ft - 1000000ULL;
+    q[1] = 0ULL;
+    q[2] = 1000ULL;
+    q[3] = 1000ULL;
+    return k_status_ok;
+  }
+  if (cls == 9 /*ThreadQuerySetWin32StartAddress*/) {
+    if (ret_len) *ret_len = 8u;
+    if (!buf || len < 8u) return 0xC0000004u;
+    *(u64*)buf = 0ULL;
+    return k_status_ok;
+  }
+  if (cls == 16 /*ThreadIsIoPending*/) {
+    if (ret_len) *ret_len = 4u;
+    if (!buf || len < 4u) return 0xC0000004u;
+    *(u32*)buf = 0u;
+    return k_status_ok;
+  }
+  if (cls == 17 /*ThreadHideFromDebugger*/) {
+    if (ret_len) *ret_len = 1u;
+    if (!buf || len < 1u) return 0xC0000004u;
+    *(u8*)buf = 0u;
+    return k_status_ok;
+  }
+  return k_status_not_implemented;
+}
+
+static u32 TRT_GUEST_ABI nt_NtSetInformationFile(void* h, void* iosb_ptr,
+                                                 void* info, u32 len, u32 cls) {
+  auto* iosb = (io_status_block*)iosb_ptr;
+  FILE* os = trt_file_os(h);
+  if (!os) {
+    if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+    return k_status_invalid_handle;
+  }
+  if (!info) {
+    if (iosb) { iosb->status = k_status_invalid_parameter; iosb->info = 0; }
+    return k_status_invalid_parameter;
+  }
+  if (cls == 14 /*FilePositionInformation*/) {
+    if (len < 8u) return k_status_invalid_parameter;
+    const i64 pos = *(const i64*)info;
+    if (pos < 0 || fseek(os, (long)pos, SEEK_SET) != 0) {
+      if (iosb) { iosb->status = k_status_invalid_parameter; iosb->info = 0; }
+      return k_status_invalid_parameter;
+    }
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 0; }
+    return k_status_ok;
+  }
+  if (cls == 20 /*FileEndOfFileInformation*/) {
+    if (len < 8u) return k_status_invalid_parameter;
+    const i64 eof = *(const i64*)info;
+    if (eof < 0) return k_status_invalid_parameter;
+    fflush(os);
+#if !defined(_WIN32)
+    if (ftruncate(fileno(os), (off_t)eof) != 0) {
+      if (iosb) { iosb->status = k_status_invalid_parameter; iosb->info = 0; }
+      return k_status_invalid_parameter;
+    }
+#endif
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 0; }
+    return k_status_ok;
+  }
+  if (cls == 4 /*FileBasicInformation*/ || cls == 13 /*FileDispositionInformation*/) {
+    if (iosb) { iosb->status = k_status_ok; iosb->info = 0; }
+    return k_status_ok;
+  }
+  if (iosb) { iosb->status = k_status_not_implemented; iosb->info = 0; }
+  return k_status_not_implemented;
+}
+
+static u32 TRT_GUEST_ABI nt_NtFlushBuffersFile(void* h, void* iosb_ptr) {
+  auto* iosb = (io_status_block*)iosb_ptr;
+  FILE* os = trt_file_os(h);
+  if (!os) {
+    if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+    return k_status_invalid_handle;
+  }
+  fflush(os);
+  if (iosb) { iosb->status = k_status_ok; iosb->info = 0; }
+  return k_status_ok;
+}
+
+// ---- RTL Unicode String & Path Utilities ----
+
+static u32 TRT_GUEST_ABI nt_RtlInitUnicodeStringEx(nt_unicode_str* dst, const u16* src) {
+  if (!dst) return k_status_invalid_parameter;
+  if (!src) {
+    dst->length = 0;
+    dst->max_length = 0;
+    dst->buffer = nullptr;
+    return k_status_ok;
+  }
+  size_t n = 0;
+  while (src[n]) {
+    ++n;
+    if (n > 0x7FFEu) return 0xC0000106u;
+  }
+  dst->length = (u16)(n * 2u);
+  dst->max_length = (u16)((n + 1u) * 2u);
+  dst->buffer = (u16*)src;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlAppendUnicodeToString(nt_unicode_str* dst, const u16* src) {
+  if (!dst) return k_status_invalid_parameter;
+  if (!src) return k_status_ok;
+  size_t n = 0;
+  while (src[n] && n < 0x8000u) ++n;
+  const u32 add_bytes = (u32)(n * 2u);
+  if ((u32)dst->length + add_bytes > (u32)dst->max_length) {
+    return 0xC0000023u;
+  }
+  if (add_bytes && !dst->buffer) return k_status_invalid_parameter;
+  if (add_bytes) {
+    memcpy((u8*)dst->buffer + dst->length, src, add_bytes);
+    dst->length = (u16)(dst->length + add_bytes);
+  }
+  if ((u32)dst->length + 2u <= (u32)dst->max_length && dst->buffer) {
+    dst->buffer[dst->length / 2u] = 0;
+  }
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlAppendUnicodeStringToString(nt_unicode_str* dst,
+                                                           const nt_unicode_str* src) {
+  if (!dst) return k_status_invalid_parameter;
+  if (!src || src->length == 0) return k_status_ok;
+  if (!src->buffer || !dst->buffer) return k_status_invalid_parameter;
+  if ((u32)dst->length + (u32)src->length > (u32)dst->max_length) {
+    return 0xC0000023u;
+  }
+  memcpy((u8*)dst->buffer + dst->length, src->buffer, src->length);
+  dst->length = (u16)(dst->length + src->length);
+  if ((u32)dst->length + 2u <= (u32)dst->max_length) {
+    dst->buffer[dst->length / 2u] = 0;
+  }
+  return k_status_ok;
+}
+
+static void TRT_GUEST_ABI nt_RtlCopyUnicodeString(nt_unicode_str* dst,
+                                                  const nt_unicode_str* src) {
+  if (!dst) return;
+  if (!src || !src->buffer || src->length == 0) {
+    dst->length = 0;
+    return;
+  }
+  if (!dst->buffer || dst->max_length == 0) {
+    dst->length = 0;
+    return;
+  }
+  u16 copy = src->length < dst->max_length ? src->length : dst->max_length;
+  copy &= (u16)~1u;
+  memcpy(dst->buffer, src->buffer, copy);
+  dst->length = copy;
+  if ((u32)copy + 2u <= (u32)dst->max_length) {
+    dst->buffer[copy / 2u] = 0;
+  }
+}
+
+static u8 TRT_GUEST_ABI nt_RtlCreateUnicodeString(nt_unicode_str* dst, const u16* src) {
+  if (!dst) return 0u;
+  if (!src) {
+    dst->length = 0;
+    dst->max_length = 0;
+    dst->buffer = nullptr;
+    return 1u;
+  }
+  size_t n = 0;
+  while (src[n] && n < 0x7FFEu) ++n;
+  const u32 bytes = (u32)((n + 1u) * 2u);
+  u16* buf = (u16*)malloc(bytes);
+  if (!buf) return 0u;
+  memcpy(buf, src, n * 2u);
+  buf[n] = 0;
+  nt_str_track(buf);
+  dst->buffer = buf;
+  dst->length = (u16)(n * 2u);
+  dst->max_length = (u16)bytes;
+  return 1u;
+}
+
+static u16 TRT_GUEST_ABI nt_RtlUpcaseUnicodeChar(u16 c) {
+  if (c >= 'a' && c <= 'z') return (u16)(c - 32u);
+  if (c >= 0x00E0u && c <= 0x00FEu && c != 0x00F7u) return (u16)(c - 32u);
+  return c;
+}
+
+static u16 TRT_GUEST_ABI nt_RtlDowncaseUnicodeChar(u16 c) {
+  if (c >= 'A' && c <= 'Z') return (u16)(c + 32u);
+  if (c >= 0x00C0u && c <= 0x00DEu && c != 0x00D7u) return (u16)(c + 32u);
+  return c;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlUpcaseUnicodeString(nt_unicode_str* dst,
+                                                   const nt_unicode_str* src,
+                                                   u8 allocate) {
+  if (!dst || !src) return k_status_invalid_parameter;
+  const u32 n = src->length / 2u;
+  if (allocate) {
+    u16* buf = (u16*)malloc((n + 1u) * 2u);
+    if (!buf) return 0xC0000017u;
+    for (u32 i = 0; i < n; ++i) buf[i] = nt_RtlUpcaseUnicodeChar(src->buffer[i]);
+    buf[n] = 0;
+    nt_str_track(buf);
+    dst->buffer = buf;
+    dst->length = (u16)(n * 2u);
+    dst->max_length = (u16)((n + 1u) * 2u);
+    return k_status_ok;
+  }
+  if (!dst->buffer || dst->max_length < src->length) return k_status_buffer_overflow;
+  for (u32 i = 0; i < n; ++i) dst->buffer[i] = nt_RtlUpcaseUnicodeChar(src->buffer[i]);
+  dst->length = src->length;
+  return k_status_ok;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlDowncaseUnicodeString(nt_unicode_str* dst,
+                                                     const nt_unicode_str* src,
+                                                     u8 allocate) {
+  if (!dst || !src) return k_status_invalid_parameter;
+  const u32 n = src->length / 2u;
+  if (allocate) {
+    u16* buf = (u16*)malloc((n + 1u) * 2u);
+    if (!buf) return 0xC0000017u;
+    for (u32 i = 0; i < n; ++i) buf[i] = nt_RtlDowncaseUnicodeChar(src->buffer[i]);
+    buf[n] = 0;
+    nt_str_track(buf);
+    dst->buffer = buf;
+    dst->length = (u16)(n * 2u);
+    dst->max_length = (u16)((n + 1u) * 2u);
+    return k_status_ok;
+  }
+  if (!dst->buffer || dst->max_length < src->length) return k_status_buffer_overflow;
+  for (u32 i = 0; i < n; ++i) dst->buffer[i] = nt_RtlDowncaseUnicodeChar(src->buffer[i]);
+  dst->length = src->length;
+  return k_status_ok;
+}
+
+static bool is_path_sep(u16 c) { return c == '\\' || c == '/'; }
+
+static u32 TRT_GUEST_ABI nt_RtlDetermineDosPathNameType_U(const u16* path) {
+  if (!path || !path[0]) return 5u;
+  if (is_path_sep(path[0])) {
+    if (is_path_sep(path[1])) {
+      if (path[2] == '.' || path[2] == '?') {
+        if (is_path_sep(path[3])) return 6u;
+        if (!path[3]) return 7u;
+      }
+      return 1u;
+    }
+    return 4u;
+  }
+  if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+      path[1] == ':') {
+    return is_path_sep(path[2]) ? 2u : 3u;
+  }
+  return 5u;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlDosPathNameToNtPathName_U_WithStatus(
+    const u16* dos_name, nt_unicode_str* nt_name, u16** part_name, void* relative_name) {
+  if (!dos_name || !dos_name[0] || !nt_name) return k_status_object_name_invalid;
+  if (relative_name) {
+    memset(relative_name, 0, 32);
+  }
+  std::vector<u16> norm;
+  for (const u16* p = dos_name; *p; ++p) {
+    norm.push_back(*p == '/' ? (u16)'\\' : *p);
+  }
+  std::vector<u16> out;
+  auto push_ascii = [&](const char* s) {
+    while (*s) out.push_back((u16)(u8)*s++);
+  };
+  const size_t n = norm.size();
+  if (n >= 4 && norm[0] == '\\' && norm[1] == '\\' &&
+      (norm[2] == '?' || norm[2] == '.') && norm[3] == '\\') {
+    push_ascii("\\??\\");
+    out.insert(out.end(), norm.begin() + 4, norm.end());
+  } else if (n >= 4 && norm[0] == '\\' && norm[1] == '?' && norm[2] == '?' && norm[3] == '\\') {
+    out.insert(out.end(), norm.begin(), norm.end());
+  } else if (n >= 2 && norm[0] == '\\' && norm[1] == '\\') {
+    push_ascii("\\??\\UNC\\");
+    out.insert(out.end(), norm.begin() + 2, norm.end());
+  } else if (n >= 2 && ((norm[0] >= 'A' && norm[0] <= 'Z') ||
+                        (norm[0] >= 'a' && norm[0] <= 'z')) && norm[1] == ':') {
+    push_ascii("\\??\\");
+    out.insert(out.end(), norm.begin(), norm.end());
+  } else if (n >= 1 && norm[0] == '\\') {
+    push_ascii("\\??\\C:");
+    out.insert(out.end(), norm.begin(), norm.end());
+  } else {
+    push_ascii("\\??\\C:\\");
+    out.insert(out.end(), norm.begin(), norm.end());
+  }
+  if (out.size() > 0x7FFEu) return 0xC0000106u;
+  const u32 bytes = (u32)((out.size() + 1u) * 2u);
+  u16* buf = (u16*)malloc(bytes);
+  if (!buf) return 0xC0000017u;
+  memcpy(buf, out.data(), out.size() * 2u);
+  buf[out.size()] = 0;
+  nt_str_track(buf);
+  nt_name->buffer = buf;
+  nt_name->length = (u16)(out.size() * 2u);
+  nt_name->max_length = (u16)bytes;
+  if (part_name) {
+    u16* last_sep = nullptr;
+    for (size_t i = 0; i < out.size(); ++i) {
+      if (buf[i] == '\\') last_sep = &buf[i];
+    }
+    *part_name = (last_sep && last_sep[1] != 0) ? (last_sep + 1) : nullptr;
+  }
+  return k_status_ok;
+}
+
+static u8 TRT_GUEST_ABI nt_RtlDosPathNameToNtPathName_U(
+    const u16* dos_name, nt_unicode_str* nt_name, u16** part_name, void* relative_name) {
+  return nt_RtlDosPathNameToNtPathName_U_WithStatus(dos_name, nt_name, part_name,
+                                                    relative_name) == k_status_ok ? 1u : 0u;
+}
+
+// ---- GUID String Formatting & Parsing ----
+
+struct nt_guid {
+  u32 data1;
+  u16 data2;
+  u16 data3;
+  u8  data4[8];
+};
+
+static u32 TRT_GUEST_ABI nt_RtlStringFromGUID(const void* guid_ptr, nt_unicode_str* str) {
+  if (!guid_ptr || !str) return k_status_invalid_parameter;
+  const auto* g = (const nt_guid*)guid_ptr;
+  char ascii[40];
+  snprintf(ascii, sizeof(ascii),
+           "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+           g->data1, g->data2, g->data3,
+           g->data4[0], g->data4[1], g->data4[2], g->data4[3],
+           g->data4[4], g->data4[5], g->data4[6], g->data4[7]);
+  u16* buf = (u16*)malloc(39u * 2u);
+  if (!buf) return 0xC0000017u;
+  for (int i = 0; i < 38; ++i) buf[i] = (u16)(u8)ascii[i];
+  buf[38] = 0;
+  nt_str_track(buf);
+  str->buffer = buf;
+  str->length = 38u * 2u;
+  str->max_length = 39u * 2u;
+  return k_status_ok;
+}
+
+static int hex_val(u16 c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+static bool parse_hex(const u16* s, int digits, u32* out) {
+  u32 v = 0;
+  for (int i = 0; i < digits; ++i) {
+    int d = hex_val(s[i]);
+    if (d < 0) return false;
+    v = (v << 4) | (u32)d;
+  }
+  *out = v;
+  return true;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlGUIDFromString(const nt_unicode_str* str, void* guid_ptr) {
+  if (!str || !str->buffer || !guid_ptr || str->length != 38u * 2u) {
+    return k_status_invalid_parameter;
+  }
+  const u16* s = str->buffer;
+  if (s[0] != '{' || s[9] != '-' || s[14] != '-' || s[19] != '-' ||
+      s[24] != '-' || s[37] != '}') {
+    return k_status_invalid_parameter;
+  }
+  u32 d1 = 0, d2 = 0, d3 = 0;
+  if (!parse_hex(s + 1, 8, &d1) || !parse_hex(s + 10, 4, &d2) ||
+      !parse_hex(s + 15, 4, &d3)) {
+    return k_status_invalid_parameter;
+  }
+  nt_guid g{};
+  g.data1 = d1;
+  g.data2 = (u16)d2;
+  g.data3 = (u16)d3;
+  const int offs[8] = {20, 22, 25, 27, 29, 31, 33, 35};
+  for (int i = 0; i < 8; ++i) {
+    u32 b = 0;
+    if (!parse_hex(s + offs[i], 2, &b)) return k_status_invalid_parameter;
+    g.data4[i] = (u8)b;
+  }
+  memcpy(guid_ptr, &g, sizeof(g));
+  return k_status_ok;
+}
+
+// ---- CRC32, PRNG, Version, Heap, Wine compat ----
+
+static u32 TRT_GUEST_ABI nt_RtlComputeCrc32(u32 initial, const u8* data, u32 length) {
+  if (!data || !length) return initial;
+  u32 crc = ~initial;
+  for (u32 i = 0; i < length; ++i) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (u32)(-(i32)(crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlRandom(u32* seed) {
+  if (!seed) return 0u;
+  const u64 next = ((u64)(*seed) * 0x7FFFFFEDULL + 0x7FFFFFC3ULL) % 0x7FFFFFFFULL;
+  *seed = (u32)next;
+  return (u32)next;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlRandomEx(u32* seed) {
+  return nt_RtlRandom(seed);
+}
+
+static void TRT_GUEST_ABI nt_RtlGetNtVersionNumbers(u32* major, u32* minor, u32* build) {
+  if (major) *major = 10u;
+  if (minor) *minor = 0u;
+  if (build) *build = 0xF0000000u | 19045u;
+}
+
+static u32 TRT_GUEST_ABI nt_RtlNtStatusToDosErrorNoTeb(u32 status) {
+  return trt_ntstatus_to_dos_error(status);
+}
+
+static void* TRT_GUEST_ABI nt_RtlAllocateHeap(void* heap, u32 flags, u64 size) {
+  return trt_HeapAlloc(heap ? heap : trt_GetProcessHeap(), flags, size);
+}
+static u8 TRT_GUEST_ABI nt_RtlFreeHeap(void* heap, u32 flags, void* ptr) {
+  return trt_HeapFree(heap ? heap : trt_GetProcessHeap(), flags, ptr) ? 1u : 0u;
+}
+static void* TRT_GUEST_ABI nt_RtlReAllocateHeap(void* heap, u32 flags, void* ptr, u64 size) {
+  return trt_HeapReAlloc(heap ? heap : trt_GetProcessHeap(), flags, ptr, size);
+}
+static u64 TRT_GUEST_ABI nt_RtlSizeHeap(void* heap, u32 flags, void* ptr) {
+  return trt_HeapSize(heap ? heap : trt_GetProcessHeap(), flags, ptr);
+}
+static void* TRT_GUEST_ABI nt_RtlCreateHeap(u32 flags, void* base, u64 reserve,
+                                            u64 commit, void* lock, void* params) {
+  (void)base; (void)lock; (void)params;
+  return trt_HeapCreate(flags, commit, reserve);
+}
+static void* TRT_GUEST_ABI nt_RtlDestroyHeap(void* heap) {
+  (void)heap;
+  return nullptr;
+}
+
+static const char* TRT_GUEST_ABI nt_wine_get_build_id(void) {
+  return "tiramisu-wine-9.0";
+}
+
+static void TRT_GUEST_ABI nt_wine_get_host_version(const char** sysname,
+                                                   const char** release) {
+  if (sysname) *sysname = "Windows";
+  if (release) *release = "10.0.19045";
 }
 
 } // namespace
@@ -1476,6 +2782,139 @@ int trt_bridge_register_ntdll(void) {
       {"EventSetInformation", (void*)&nt_EtwEventSetInformation},
       {"EventEnabled", (void*)&nt_EtwEventEnabled},
       {"EventActivityIdControl", (void*)&nt_EtwEventActivityIdControl},
+      // Missing Zw* aliases for existing Nt* exports
+      {"ZwClose", (void*)&nt_NtClose},
+      {"ZwCreateEvent", (void*)&nt_NtCreateEvent},
+      {"ZwSetEvent", (void*)&nt_NtSetEvent},
+      {"ZwWaitForSingleObject", (void*)&nt_NtWaitForSingleObject},
+      {"ZwSignalAndWaitForSingleObject", (void*)&nt_NtSignalAndWaitForSingleObject},
+      {"ZwCreateFile", (void*)&nt_NtCreateFile},
+      {"ZwReadFile", (void*)&nt_NtReadFile},
+      {"ZwWriteFile", (void*)&nt_NtWriteFile},
+      {"ZwQueryInformationFile", (void*)&nt_NtQueryInformationFile},
+      {"ZwQuerySystemInformation", (void*)&nt_NtQuerySystemInformation},
+      {"ZwQueryInformationProcess", (void*)&nt_NtQueryInformationProcess},
+      {"ZwQueryVirtualMemory", (void*)&nt_NtQueryVirtualMemory},
+      {"ZwAllocateVirtualMemory", (void*)&nt_NtAllocateVirtualMemory},
+      {"ZwAllocateVirtualMemoryEx", (void*)&nt_NtAllocateVirtualMemoryEx},
+      {"ZwFreeVirtualMemory", (void*)&nt_NtFreeVirtualMemory},
+      {"ZwProtectVirtualMemory", (void*)&nt_NtProtectVirtualMemory},
+      // Events, Mutants, Semaphores, Multi-object wait
+      {"NtOpenEvent", (void*)&nt_NtOpenEvent},
+      {"ZwOpenEvent", (void*)&nt_NtOpenEvent},
+      {"NtResetEvent", (void*)&nt_NtResetEvent},
+      {"ZwResetEvent", (void*)&nt_NtResetEvent},
+      {"NtClearEvent", (void*)&nt_NtClearEvent},
+      {"ZwClearEvent", (void*)&nt_NtClearEvent},
+      {"NtPulseEvent", (void*)&nt_NtPulseEvent},
+      {"ZwPulseEvent", (void*)&nt_NtPulseEvent},
+      {"NtQueryEvent", (void*)&nt_NtQueryEvent},
+      {"ZwQueryEvent", (void*)&nt_NtQueryEvent},
+      {"NtCreateMutant", (void*)&nt_NtCreateMutant},
+      {"ZwCreateMutant", (void*)&nt_NtCreateMutant},
+      {"NtOpenMutant", (void*)&nt_NtOpenMutant},
+      {"ZwOpenMutant", (void*)&nt_NtOpenMutant},
+      {"NtReleaseMutant", (void*)&nt_NtReleaseMutant},
+      {"ZwReleaseMutant", (void*)&nt_NtReleaseMutant},
+      {"NtCreateSemaphore", (void*)&nt_NtCreateSemaphore},
+      {"ZwCreateSemaphore", (void*)&nt_NtCreateSemaphore},
+      {"NtOpenSemaphore", (void*)&nt_NtOpenSemaphore},
+      {"ZwOpenSemaphore", (void*)&nt_NtOpenSemaphore},
+      {"NtReleaseSemaphore", (void*)&nt_NtReleaseSemaphore},
+      {"ZwReleaseSemaphore", (void*)&nt_NtReleaseSemaphore},
+      {"NtWaitForMultipleObjects", (void*)&nt_NtWaitForMultipleObjects},
+      {"ZwWaitForMultipleObjects", (void*)&nt_NtWaitForMultipleObjects},
+      // Keyed Events
+      {"NtCreateKeyedEvent", (void*)&nt_NtCreateKeyedEvent},
+      {"ZwCreateKeyedEvent", (void*)&nt_NtCreateKeyedEvent},
+      {"NtOpenKeyedEvent", (void*)&nt_NtOpenKeyedEvent},
+      {"ZwOpenKeyedEvent", (void*)&nt_NtOpenKeyedEvent},
+      {"NtWaitForKeyedEvent", (void*)&nt_NtWaitForKeyedEvent},
+      {"ZwWaitForKeyedEvent", (void*)&nt_NtWaitForKeyedEvent},
+      {"NtReleaseKeyedEvent", (void*)&nt_NtReleaseKeyedEvent},
+      {"ZwReleaseKeyedEvent", (void*)&nt_NtReleaseKeyedEvent},
+      // RTL SRWLock, ConditionVariable, CriticalSection, RunOnce
+      {"RtlInitializeSRWLock", (void*)&nt_RtlInitializeSRWLock},
+      {"RtlAcquireSRWLockExclusive", (void*)&nt_RtlAcquireSRWLockExclusive},
+      {"RtlAcquireSRWLockShared", (void*)&nt_RtlAcquireSRWLockShared},
+      {"RtlReleaseSRWLockExclusive", (void*)&nt_RtlReleaseSRWLockExclusive},
+      {"RtlReleaseSRWLockShared", (void*)&nt_RtlReleaseSRWLockShared},
+      {"RtlTryAcquireSRWLockExclusive", (void*)&nt_RtlTryAcquireSRWLockExclusive},
+      {"RtlTryAcquireSRWLockShared", (void*)&nt_RtlTryAcquireSRWLockShared},
+      {"RtlInitializeConditionVariable", (void*)&nt_RtlInitializeConditionVariable},
+      {"RtlSleepConditionVariableSRW", (void*)&nt_RtlSleepConditionVariableSRW},
+      {"RtlSleepConditionVariableCS", (void*)&nt_RtlSleepConditionVariableCS},
+      {"RtlWakeConditionVariable", (void*)&nt_RtlWakeConditionVariable},
+      {"RtlWakeAllConditionVariable", (void*)&nt_RtlWakeAllConditionVariable},
+      {"RtlInitializeCriticalSection", (void*)&nt_RtlInitializeCriticalSection},
+      {"RtlInitializeCriticalSectionAndSpinCount", (void*)&nt_RtlInitializeCriticalSectionAndSpinCount},
+      {"RtlInitializeCriticalSectionEx", (void*)&nt_RtlInitializeCriticalSectionEx},
+      {"RtlEnterCriticalSection", (void*)&nt_RtlEnterCriticalSection},
+      {"RtlTryEnterCriticalSection", (void*)&nt_RtlTryEnterCriticalSection},
+      {"RtlLeaveCriticalSection", (void*)&nt_RtlLeaveCriticalSection},
+      {"RtlDeleteCriticalSection", (void*)&nt_RtlDeleteCriticalSection},
+      {"RtlRunOnceInitialize", (void*)&nt_RtlRunOnceInitialize},
+      {"RtlRunOnceBeginInitialize", (void*)&nt_RtlRunOnceBeginInitialize},
+      {"RtlRunOnceComplete", (void*)&nt_RtlRunOnceComplete},
+      {"RtlRunOnceExecuteOnce", (void*)&nt_RtlRunOnceExecuteOnce},
+      // Timing, Delay, Yield, QPC
+      {"NtDelayExecution", (void*)&nt_NtDelayExecution},
+      {"ZwDelayExecution", (void*)&nt_NtDelayExecution},
+      {"NtYieldExecution", (void*)&nt_NtYieldExecution},
+      {"ZwYieldExecution", (void*)&nt_NtYieldExecution},
+      {"NtQueryPerformanceCounter", (void*)&nt_NtQueryPerformanceCounter},
+      {"ZwQueryPerformanceCounter", (void*)&nt_NtQueryPerformanceCounter},
+      {"RtlQueryPerformanceCounter", (void*)&nt_RtlQueryPerformanceCounter},
+      {"RtlQueryPerformanceFrequency", (void*)&nt_RtlQueryPerformanceFrequency},
+      {"NtQuerySystemTime", (void*)&nt_NtQuerySystemTime},
+      {"ZwQuerySystemTime", (void*)&nt_NtQuerySystemTime},
+      {"RtlGetSystemTimePrecise", (void*)&nt_RtlGetSystemTimePrecise},
+      // Sections / Virtual Memory Mapping
+      {"NtCreateSection", (void*)&nt_NtCreateSection},
+      {"ZwCreateSection", (void*)&nt_NtCreateSection},
+      {"NtOpenSection", (void*)&nt_NtOpenSection},
+      {"ZwOpenSection", (void*)&nt_NtOpenSection},
+      {"NtMapViewOfSection", (void*)&nt_NtMapViewOfSection},
+      {"ZwMapViewOfSection", (void*)&nt_NtMapViewOfSection},
+      {"NtUnmapViewOfSection", (void*)&nt_NtUnmapViewOfSection},
+      {"ZwUnmapViewOfSection", (void*)&nt_NtUnmapViewOfSection},
+      {"NtFlushVirtualMemory", (void*)&nt_NtFlushVirtualMemory},
+      {"ZwFlushVirtualMemory", (void*)&nt_NtFlushVirtualMemory},
+      // Thread & File Info / Flush
+      {"NtQueryInformationThread", (void*)&nt_NtQueryInformationThread},
+      {"ZwQueryInformationThread", (void*)&nt_NtQueryInformationThread},
+      {"NtSetInformationFile", (void*)&nt_NtSetInformationFile},
+      {"ZwSetInformationFile", (void*)&nt_NtSetInformationFile},
+      {"NtFlushBuffersFile", (void*)&nt_NtFlushBuffersFile},
+      {"ZwFlushBuffersFile", (void*)&nt_NtFlushBuffersFile},
+      // RTL Strings, Paths, GUID, CRC32, PRNG, Heap, Version, Wine compat
+      {"RtlInitUnicodeStringEx", (void*)&nt_RtlInitUnicodeStringEx},
+      {"RtlAppendUnicodeToString", (void*)&nt_RtlAppendUnicodeToString},
+      {"RtlAppendUnicodeStringToString", (void*)&nt_RtlAppendUnicodeStringToString},
+      {"RtlCopyUnicodeString", (void*)&nt_RtlCopyUnicodeString},
+      {"RtlCreateUnicodeString", (void*)&nt_RtlCreateUnicodeString},
+      {"RtlUpcaseUnicodeChar", (void*)&nt_RtlUpcaseUnicodeChar},
+      {"RtlDowncaseUnicodeChar", (void*)&nt_RtlDowncaseUnicodeChar},
+      {"RtlUpcaseUnicodeString", (void*)&nt_RtlUpcaseUnicodeString},
+      {"RtlDowncaseUnicodeString", (void*)&nt_RtlDowncaseUnicodeString},
+      {"RtlDetermineDosPathNameType_U", (void*)&nt_RtlDetermineDosPathNameType_U},
+      {"RtlDosPathNameToNtPathName_U", (void*)&nt_RtlDosPathNameToNtPathName_U},
+      {"RtlDosPathNameToNtPathName_U_WithStatus", (void*)&nt_RtlDosPathNameToNtPathName_U_WithStatus},
+      {"RtlStringFromGUID", (void*)&nt_RtlStringFromGUID},
+      {"RtlGUIDFromString", (void*)&nt_RtlGUIDFromString},
+      {"RtlComputeCrc32", (void*)&nt_RtlComputeCrc32},
+      {"RtlRandom", (void*)&nt_RtlRandom},
+      {"RtlRandomEx", (void*)&nt_RtlRandomEx},
+      {"RtlGetNtVersionNumbers", (void*)&nt_RtlGetNtVersionNumbers},
+      {"RtlNtStatusToDosErrorNoTeb", (void*)&nt_RtlNtStatusToDosErrorNoTeb},
+      {"RtlAllocateHeap", (void*)&nt_RtlAllocateHeap},
+      {"RtlFreeHeap", (void*)&nt_RtlFreeHeap},
+      {"RtlReAllocateHeap", (void*)&nt_RtlReAllocateHeap},
+      {"RtlSizeHeap", (void*)&nt_RtlSizeHeap},
+      {"RtlCreateHeap", (void*)&nt_RtlCreateHeap},
+      {"RtlDestroyHeap", (void*)&nt_RtlDestroyHeap},
+      {"wine_get_build_id", (void*)&nt_wine_get_build_id},
+      {"wine_get_host_version", (void*)&nt_wine_get_host_version},
   };
   trt_module_register("ntdll.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
