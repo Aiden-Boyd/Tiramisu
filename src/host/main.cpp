@@ -2849,37 +2849,37 @@ void sync_settings_rows() {
   g_set_rows[i].value[63] = 0;
   ++i;
   // 1 mouse speed
-  wcscpy(g_set_rows[i].label, L"Pad-as-mouse speed (1-100)");
+  wcscpy(g_set_rows[i].label, L"Controller cursor speed");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.mouse_speed);
   ++i;
   // 2 wheel speed
-  wcscpy(g_set_rows[i].label, L"Pad wheel speed (1-100)");
+  wcscpy(g_set_rows[i].label, L"Controller scroll speed");
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.wheel_speed);
   ++i;
   // 3 vibration
-  wcscpy(g_set_rows[i].label, L"Pad vibration (guest rumble)");
+  wcscpy(g_set_rows[i].label, L"Controller vibration");
   set_bool(g_set_rows[i], s.pad_vibration);
   ++i;
   // 4 OS personality
-  wcscpy(g_set_rows[i].label, L"OS reported to games (major.minor.build)");
+  wcscpy(g_set_rows[i].label, L"Reported Windows version");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = false;
   swprintf(g_set_rows[i].value, 64, L"%d.%d.%d", s.os_major, s.os_minor,
            s.os_build);
   ++i;
   // 5 Win11 personality
-  wcscpy(g_set_rows[i].label, L"Win11 personality (build 22000+)");
+  wcscpy(g_set_rows[i].label, L"Windows 11 personality");
   set_bool(g_set_rows[i], s.win11_personality);
   ++i;
   // 6 write watch
-  wcscpy(g_set_rows[i].label, L"Write-watch GC (GetWriteWatch)");
+  wcscpy(g_set_rows[i].label, L"Write-watch GC support");
   set_bool(g_set_rows[i], s.write_watch);
   ++i;
   // 7 steam auth
-  wcscpy(g_set_rows[i].label, L"Steam QR link (own account)");
+  wcscpy(g_set_rows[i].label, L"Steam account linking");
   set_bool(g_set_rows[i], s.steam_auth);
   ++i;
   // 8 show QR
@@ -2903,22 +2903,22 @@ void sync_settings_rows() {
   set_bool(g_set_rows[i], s.vsync);
   ++i;
   // 13 frame rate cap
-  wcscpy(g_set_rows[i].label, L"Frame rate cap (0=off)");
+  wcscpy(g_set_rows[i].label, L"Frame rate cap");
   set_cap(g_set_rows[i], s.frame_rate_cap);
   ++i;
   // 14 memory budget
-  wcscpy(g_set_rows[i].label, L"Memory budget MB (guest heap)");
+  wcscpy(g_set_rows[i].label, L"Guest memory budget (MB)");
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.memory_budget_mb);
   ++i;
   // 15 input deadzone
-  wcscpy(g_set_rows[i].label, L"Controller deadzone % (0-50)");
+  wcscpy(g_set_rows[i].label, L"Controller stick deadzone (%)");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.input_deadzone);
   ++i;
   // 16 audio buffer
-  wcscpy(g_set_rows[i].label, L"Audio buffer ms (10-50)");
+  wcscpy(g_set_rows[i].label, L"Audio buffer latency (ms)");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.audio_buffer_ms);
@@ -2928,7 +2928,7 @@ void sync_settings_rows() {
   set_bool(g_set_rows[i], s.shader_cache);
   ++i;
   // 18 resolution scale
-  wcscpy(g_set_rows[i].label, L"Resolution scale % (50-200)");
+  wcscpy(g_set_rows[i].label, L"Resolution scale (%)");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.resolution_scale);
@@ -2961,7 +2961,7 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].value, k_bg_style_choices[std::clamp(s.bg_style, 0, 7)]);
   ++i;
   // 24 Background brightness
-  wcscpy(g_set_rows[i].label, L"Background brightness (50-100)");
+  wcscpy(g_set_rows[i].label, L"Background brightness (%)");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.bg_brightness);
@@ -3013,7 +3013,7 @@ void sync_settings_rows() {
   }
   ++i;
   // 32 TFX RCAS sharpness
-  wcscpy(g_set_rows[i].label, L"TFX RCAS sharpness (0-100)");
+  wcscpy(g_set_rows[i].label, L"TFX RCAS sharpness (%)");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.tfx_sharpness);
@@ -3030,7 +3030,7 @@ void sync_settings_rows() {
   }
   ++i;
   // 34 Live stream (issue #16, video only)
-  wcscpy(g_set_rows[i].label, L"Live stream (LAN video)");
+  wcscpy(g_set_rows[i].label, L"LAN live video stream");
   set_bool(g_set_rows[i], s.record_enabled);
   ++i;
   // 35 Stream resolution
@@ -3050,7 +3050,7 @@ void sync_settings_rows() {
   }
   ++i;
   // 36 Stream bitrate, shown in Mbps (settings store bps)
-  wcscpy(g_set_rows[i].label, L"Stream bitrate Mbps (1-50)");
+  wcscpy(g_set_rows[i].label, L"Stream bitrate (Mbps)");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d",
@@ -5354,9 +5354,10 @@ struct tiramisu_host
               if (bnd.Width > 0 && bnd.Height > 0) {
                 const float rx = pos.X - bnd.X;
                 const float ry = pos.Y - bnd.Y;
+                const float move_thresh = g_controller_active.load() ? 12.0f : (pad_ok ? 4.0f : 0.5f);
                 if (!relative_active && !core_pointer_recent && last_cw_x > -9000.0f &&
-                    (fabsf(rx - last_cw_x) > (pad_ok ? 3.0f : 0.5f) ||
-                     fabsf(ry - last_cw_y) > (pad_ok ? 3.0f : 0.5f))) {
+                    (fabsf(rx - last_cw_x) > move_thresh ||
+                     fabsf(ry - last_cw_y) > move_thresh)) {
                   int dw = 1920, dh = 1080;
                   trt_display_size(&dw, &dh);
                   const int cx = std::clamp((int)(rx * dw / bnd.Width), 0, dw - 1);
@@ -5559,7 +5560,11 @@ struct tiramisu_host
         if (step_tab && !g_guest_running.load() && !g_setup_active &&
             !longan::ui_telemetry_modal_visible() &&
             !longan::ui_feedback_visible() &&
-            !longan::ui_update_modal_visible()) {
+            !longan::ui_update_modal_visible() &&
+            !longan::ui_crash_log_visible() &&
+            !longan::ui_launch_loader_visible() &&
+            !((g_screen == longan::UI_SHELF || g_screen == longan::UI_LIBRARY) &&
+              longan::ui_launch_failure_visible())) {
           on_screen_enter(static_cast<longan::ui_screen>(
               (g_screen + longan::UI_TAB_COUNT + step_tab) % longan::UI_TAB_COUNT));
         }
@@ -5695,10 +5700,8 @@ struct tiramisu_host
         }
 
         const bool km_lock = g_kbd_mouse_mode;
-        const bool ls_up = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLY > 15000;
-        const bool ls_dn = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLY < -15000;
-        const bool ls_lt = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLX < -15000;
-        const bool ls_rt = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLX > 15000;
+        const int16_t nav_lx = (pad_ok && !g_mouse_mode) ? xs.Gamepad.sThumbLX : 0;
+        const int16_t nav_ly = (pad_ok && !g_mouse_mode) ? xs.Gamepad.sThumbLY : 0;
         const bool search_typing = !g_guest_running.load() && longan::ui_steam_search_typing();
         const bool feedback_typing = !g_guest_running.load() && longan::ui_feedback_typing();
         const bool text_typing = search_typing || feedback_typing;
@@ -5711,14 +5714,10 @@ struct tiramisu_host
             for (int i=0; i<count; ++i) longan::ui_steam_search_append(chars[i]);
           }
         }
-        const bool want_up = (b & XINPUT_GAMEPAD_DPAD_UP) || ls_up ||
-                             (!km_lock && (launcher_key(0x26 /*VK_UP*/) || (!text_typing && launcher_key('W'))));
-        const bool want_dn = (b & XINPUT_GAMEPAD_DPAD_DOWN) || ls_dn ||
-                             (!km_lock && (launcher_key(0x28 /*VK_DOWN*/) || (!text_typing && launcher_key('S'))));
-        const bool want_lt = (b & XINPUT_GAMEPAD_DPAD_LEFT) || ls_lt ||
-                             (!km_lock && (launcher_key(0x25 /*VK_LEFT*/) || (!text_typing && launcher_key('A'))));
-        const bool want_rt = (b & XINPUT_GAMEPAD_DPAD_RIGHT) || ls_rt ||
-                             (!km_lock && (launcher_key(0x27 /*VK_RIGHT*/) || (!text_typing && launcher_key('D'))));
+        const bool kb_up = !km_lock && (launcher_key(0x26 /*VK_UP*/) || (!text_typing && launcher_key('W')));
+        const bool kb_dn = !km_lock && (launcher_key(0x28 /*VK_DOWN*/) || (!text_typing && launcher_key('S')));
+        const bool kb_lt = !km_lock && (launcher_key(0x25 /*VK_LEFT*/) || (!text_typing && launcher_key('A')));
+        const bool kb_rt = !km_lock && (launcher_key(0x27 /*VK_RIGHT*/) || (!text_typing && launcher_key('D')));
         const bool want_go = (b & XINPUT_GAMEPAD_A) ||
                              (!km_lock && !text_typing && (launcher_key(0x0D /*VK_RETURN*/) ||
                                            launcher_key(0x20 /*VK_SPACE*/)));
@@ -5846,18 +5845,23 @@ struct tiramisu_host
         } else if (!want_vkbd) {
           vkbd_btn = false;
         }
-        // Console-standard directional auto-repeat (340ms initial, 95ms repeat)
-        static ULONGLONG rep_up = 0, rep_dn = 0, rep_lt = 0, rep_rt = 0;
-        auto nav_pulse = [&](bool held, bool& latched, ULONGLONG& next_ms) -> bool {
-          if (!held) { latched = false; next_ms = 0; return false; }
-          if (!latched) { latched = true; next_ms = now_input_ms + 340ull; return true; }
-          if (now_input_ms >= next_ms) { next_ms = now_input_ms + 95ull; return true; }
-          return false;
-        };
-        const bool step_up = nav_pulse(want_up, d_up, rep_up);
-        const bool step_dn = nav_pulse(want_dn, d_dn, rep_dn);
-        const bool step_lt = nav_pulse(want_lt, d_lt, rep_lt);
-        const bool step_rt = nav_pulse(want_rt, d_rt, rep_rt);
+        // Responsive console-standard directional repeater (D-pad priority,
+        // stick deadzone + hysteresis + dominant-axis lock, 360ms/100ms repeat)
+        static longan::gamepad_nav_repeater nav_repeater;
+        const auto nav_steps = nav_repeater.poll(
+            now_input_ms,
+            (b & XINPUT_GAMEPAD_DPAD_UP) != 0,
+            (b & XINPUT_GAMEPAD_DPAD_DOWN) != 0,
+            (b & XINPUT_GAMEPAD_DPAD_LEFT) != 0,
+            (b & XINPUT_GAMEPAD_DPAD_RIGHT) != 0,
+            nav_lx, nav_ly,
+            longan::trt_settings_input_deadzone(),
+            kb_up, kb_dn, kb_lt, kb_rt);
+        const bool step_up = nav_steps.up;
+        const bool step_dn = nav_steps.down;
+        const bool step_lt = nav_steps.left;
+        const bool step_rt = nav_steps.right;
+        (void)d_up; (void)d_dn; (void)d_lt; (void)d_rt;
 
         if (want_go && !a_btn && !g_guest_running.load() && !longan::ui_feedback_visible())
           longan::ui_motion_confirm(-1, -1);
@@ -5909,7 +5913,12 @@ struct tiramisu_host
           } else if (!want_go) {
             a_btn = false;
           }
-          b_btn = want_back;
+          if (want_back && !b_btn) {
+            b_btn = true;
+            finish_telemetry_prompt(false);
+          } else if (!want_back) {
+            b_btn = false;
+          }
           x_btn = want_x;
           y_btn = want_st;
         } else if (!g_guest_running.load() && longan::ui_update_modal_visible()) {
@@ -5934,13 +5943,27 @@ struct tiramisu_host
           x_btn = want_x;
           y_btn = want_st;
         } else if (!g_guest_running.load() && longan::ui_launch_loader_visible()) {
-          // The launch loader owns the screen. A stopped loader offers the same
-          // actions as the failure card; a running one swallows input so the
-          // shelf underneath cannot act behind it.
+          // The launch loader owns the screen. When failed, D-pad L/R selects
+          // Dismiss | Retry | View log, A activates the focused button, X opens
+          // the log, and B always dismisses immediately and restores focus.
           if (longan::ui_launch_loader_failed()) {
+            if (step_lt || step_up) longan::ui_launch_failure_nav(-1);
+            if (step_rt || step_dn) longan::ui_launch_failure_nav(1);
+            auto dismiss_failed_loader = [&]() {
+              const int restore = longan::ui_launch_failure_restore_game();
+              longan::ui_launch_failure_dismiss();
+              longan::ui_launch_loader_hide();
+              longan::launch_stage_reset();
+              if (!g_games.empty() && restore >= 0 && restore < (int)g_games.size())
+                g_selected = restore;
+              longan::ui_sfx_back();
+            };
             if (want_go && !a_btn) {
               a_btn = true;
-              retry_failed_launch();
+              const auto act = longan::ui_launch_failure_activate();
+              if (act == longan::launch_failure_action::dismiss) dismiss_failed_loader();
+              else if (act == longan::launch_failure_action::retry) retry_failed_launch();
+              else if (act == longan::launch_failure_action::view_log) open_failure_log();
             } else if (!want_go) {
               a_btn = false;
             }
@@ -5952,9 +5975,7 @@ struct tiramisu_host
             }
             if (want_back && !b_btn) {
               b_btn = true;
-              longan::ui_launch_failure_dismiss();
-              longan::ui_launch_loader_hide();
-              longan::launch_stage_reset();
+              dismiss_failed_loader();
             } else if (!want_back) {
               b_btn = false;
             }
@@ -5964,11 +5985,48 @@ struct tiramisu_host
             x_btn = want_x;
           }
           y_btn = want_st;
+        } else if (!g_guest_running.load() &&
+                   (g_screen == longan::UI_SHELF || g_screen == longan::UI_LIBRARY) &&
+                   longan::ui_launch_failure_visible()) {
+          // Persistent Launch Failed modal traps controller focus cleanly on
+          // both Home and Library so B always dismisses, L/R selects Dismiss |
+          // Retry | View log, A confirms, and X opens the crash log.
+          if (step_lt || step_up) longan::ui_launch_failure_nav(-1);
+          if (step_rt || step_dn) longan::ui_launch_failure_nav(1);
+          auto dismiss_failure_card = [&]() {
+            const int restore = longan::ui_launch_failure_restore_game();
+            longan::ui_launch_failure_dismiss();
+            if (!g_games.empty() && restore >= 0 && restore < (int)g_games.size())
+              g_selected = restore;
+            longan::ui_sfx_back();
+          };
+          if (want_go && !a_btn) {
+            a_btn = true;
+            const auto act = longan::ui_launch_failure_activate();
+            if (act == longan::launch_failure_action::dismiss) dismiss_failure_card();
+            else if (act == longan::launch_failure_action::retry) retry_failed_launch();
+            else if (act == longan::launch_failure_action::view_log) open_failure_log();
+          } else if (!want_go) {
+            a_btn = false;
+          }
+          if (want_x && !x_btn) {
+            x_btn = true;
+            open_failure_log();
+          } else if (!want_x) {
+            x_btn = false;
+          }
+          if (want_back && !b_btn) {
+            b_btn = true;
+            dismiss_failure_card();
+          } else if (!want_back) {
+            b_btn = false;
+          }
+          y_btn = want_st;
         } else if (!g_guest_running.load() && g_screen == longan::UI_SHELF) {
           // Home screen: Left/Right (or Up/Down) moves across Continue Playing cards,
           // A launches (or opens Tools if empty), X cycles exe, Y jumps to Tools/Transfer.
-          if ((step_lt || step_up) && !g_games.empty() && g_selected > 0) --g_selected;
-          if ((step_rt || step_dn) && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
+          if ((step_lt || step_up) && !g_games.empty() && g_selected > 0) { --g_selected; longan::ui_sfx_move(); }
+          if ((step_rt || step_dn) && !g_games.empty() && g_selected + 1 < (int)g_games.size()) { ++g_selected; longan::ui_sfx_move(); }
           if (want_go && !a_btn) {
             a_btn = true;
             if (longan::ui_launch_failure_visible()) {
@@ -6044,11 +6102,13 @@ struct tiramisu_host
             x_btn = want_x;
           } else {
             // Library screen: 4-column grid nav (L/R ±1, U/D ±4), A Play, X Exe, Y Rescan, Del Uninstall, B Home
+            const int prev_lib_sel = g_selected;
             if (step_lt && !g_games.empty() && g_selected > 0) --g_selected;
             if (step_rt && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
             if (step_up && !g_games.empty()) g_selected = std::max(0, g_selected - 4);
             if (step_dn && !g_games.empty())
               g_selected = std::min((int)g_games.size() - 1, g_selected + 4);
+            if (g_selected != prev_lib_sel) longan::ui_sfx_move();
             static bool del_k_was = false;
             const bool want_del = !km_lock && launcher_key(0x2E /*VK_DELETE*/);
             if (want_del && !del_k_was) {
@@ -6150,39 +6210,86 @@ struct tiramisu_host
             a_btn = want_go;
             b_btn = want_back;
           } else {
-            // settings screen nav: up/down select (auto-repeat), LR edit + persist,
-            // A toggle, Y reset defaults, B Home
-            if (step_up || step_dn) {
-              g_set_selected = longan::ui_settings_step(step_up ? -1 : 1);
+            // Two-zone controller-first Settings navigation:
+            // Zone 0 (Sidebar): Categories + Reset Defaults; Right/A enters rows, B -> Home.
+            // Zone 1 (Rows): Scrollable list; Up/Down moves, L/R adjusts choices/ints
+            // (Left on bool/action returns to Sidebar), A toggles/opens, B -> Sidebar.
+            // LT / RT (and X) jump prev / next section from anywhere.
+            static bool lt_sec_was = false, rt_sec_was = false;
+            const bool want_lt_sec = pad_ok && xs.Gamepad.bLeftTrigger > 120;
+            const bool want_rt_sec = pad_ok && xs.Gamepad.bRightTrigger > 120;
+            if (want_lt_sec && !lt_sec_was) {
+              g_set_selected = longan::ui_settings_prev_section();
               longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
             }
-            if (want_x && !x_btn) {
+            if ((want_rt_sec && !rt_sec_was) || (want_x && !x_btn)) {
               g_set_selected = longan::ui_settings_next_section();
               longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
             }
+            lt_sec_was = want_lt_sec;
+            rt_sec_was = want_rt_sec;
             x_btn = want_x;
-            if (step_lt && edit_setting_row(-1))
-              apply_settings_rows();
-            if (step_rt && edit_setting_row(1))
-              apply_settings_rows();
+
+            if (step_up || step_dn) {
+              longan::ui_settings_nav_vertical(step_up ? -1 : 1);
+              g_set_selected = longan::ui_settings_selected_row();
+              longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+            }
+            const bool cur_adj = (g_set_selected >= 0 && g_set_selected < g_set_count &&
+                                  (g_set_rows[g_set_selected].is_choice ||
+                                   g_set_rows[g_set_selected].is_int));
+            if (step_lt || step_rt) {
+              const auto act = longan::ui_settings_nav_horizontal(step_lt ? -1 : 1, cur_adj);
+              g_set_selected = longan::ui_settings_selected_row();
+              if (act == longan::settings_nav_action::adjust_left && edit_setting_row(-1)) {
+                apply_settings_rows();
+                longan::ui_sfx_confirm();
+              } else if (act == longan::settings_nav_action::adjust_right && edit_setting_row(1)) {
+                apply_settings_rows();
+                longan::ui_sfx_confirm();
+              } else {
+                longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+              }
+            }
             if (want_go && !a_btn) {
               a_btn = true;
-              if (g_set_selected == longan::k_feedback_setting_row)
-                longan::ui_feedback_open();
-              else if (edit_setting_row(1))
-                apply_settings_rows();
-            } else if (!want_go)
+              const auto act = longan::ui_settings_nav_activate();
+              g_set_selected = longan::ui_settings_selected_row();
+              if (act == longan::settings_nav_action::reset_defaults) {
+                request_settings_reset();
+              } else if (act == longan::settings_nav_action::activate_row) {
+                if (g_set_selected == longan::k_feedback_setting_row) {
+                  longan::ui_sfx_confirm();
+                  longan::ui_feedback_open();
+                } else if (edit_setting_row(1)) {
+                  apply_settings_rows();
+                  longan::ui_sfx_confirm();
+                }
+              } else {
+                longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+              }
+            } else if (!want_go) {
               a_btn = false;
+            }
             if (want_st && !y_btn) {
               y_btn = true;
               request_settings_reset();
-            } else if (!want_st)
+            } else if (!want_st) {
               y_btn = false;
+            }
             if (want_back && !b_btn) {
               b_btn = true;
-              on_screen_enter(longan::UI_SHELF);
-            } else if (!want_back)
+              const auto act = longan::ui_settings_nav_back();
+              g_set_selected = longan::ui_settings_selected_row();
+              if (act == longan::settings_nav_action::exit_to_home) {
+                longan::ui_sfx_back();
+                on_screen_enter(longan::UI_SHELF);
+              } else {
+                longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+              }
+            } else if (!want_back) {
               b_btn = false;
+            }
           }
         } else if (!g_guest_running.load() && g_screen == longan::UI_STEAM) {
           // Steam's Room: D-pad/arrows navigate focus zones (sidebar/content/overlay),

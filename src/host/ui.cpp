@@ -85,6 +85,9 @@ ID2D1SolidColorBrush* g_br_xbox_a = nullptr;    // #35C759
 ID2D1SolidColorBrush* g_br_xbox_b = nullptr;    // #E5484D
 ID2D1SolidColorBrush* g_br_xbox_x = nullptr;    // #2B8AFF
 ID2D1SolidColorBrush* g_br_xbox_y = nullptr;    // #F5B700
+ID2D1SolidColorBrush* g_br_danger = nullptr;    // #E5484D cached danger accent
+ID2D1SolidColorBrush* g_br_focus_glow = nullptr;// rgba(230,222,219,0.24) cached focus ring glow
+ID2D1SolidColorBrush* g_br_modal_dim = nullptr; // rgba(5,6,10,0.74) cached modal scrim
 
 // Steam's Room hardcoded palette (ignores dashboard color theme)
 ID2D1SolidColorBrush* g_br_stm_panel = nullptr;     // rgba(23,32,46,0.92)
@@ -191,31 +194,14 @@ std::mutex g_overlay_draw_mu;          // serializes Present-hook vs loop draws
 std::wstring g_sysinfo;
 std::vector<ui_setting> g_set_rows;
 int g_set_selected = 0;
-struct settings_section {
-  const wchar_t* title;
-  const wchar_t* description;
-  std::vector<int> rows;
-};
-const settings_section k_settings_sections[] = {
-    {L"Input", L"Default controls, cursor speed and controller response.", {0, 1, 2, 3, 15}},
-    {L"Display",
-     L"Frame pacing, render targets, TFX upscaling and on-screen indicators.",
-     {12, 13, 18, 19, 29, 30, 31, 32, 33, 34, 35, 36, 37, 9, 10}},
-    {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
-    {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
-    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 27}},
-    {L"Compatibility", L"Guest OS, memory budget and engine compatibility.", {4, 5, 6, 14, 17}},
-    {L"Help & Feedback", L"Tell us what you would like to see or report an issue.",
-     {k_feedback_setting_row, 21}},
-};
+settings_nav_state g_set_nav;
+launch_failure_modal_nav g_launch_failure_nav;
 
 int selected_settings_section() {
-  for (int i = 0; i < static_cast<int>(std::size(k_settings_sections)); ++i) {
-    const auto& rows = k_settings_sections[i].rows;
-    if (std::find(rows.begin(), rows.end(), g_set_selected) != rows.end()) return i;
-  }
-  return 0;
+  return g_set_nav.active_section();
 }
+
+bool launch_failure_card_on_screen();
 
 constexpr const wchar_t* k_setting_help[] = {
     L"Auto exposes connected devices. Controller enables a keyboard gamepad when none is "
@@ -1424,22 +1410,60 @@ void draw_top_navigation() {
 }
 
 // Bottom adaptive controller hint strip (ONLY drawn when controller active!)
+// Special badge keys: A/B/X/Y = Xbox face buttons; '<' = D-Pad L/R; 'T' = LT/RT;
+// 'L' = LB/RB; 'V' = View button. Dynamically measured so hints never overlap.
 void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>>& hints) {
   if (!g_controller_active || hints.empty()) return;
   const float bar_h = sy(34.0f);
   const float y = g_h - bar_h - sy(10.0f);
-  float x = sx(44.0f);
-  for (const auto& h : hints) {
-    ID2D1SolidColorBrush* br = g_br_accent;
-    bool dark = true;
-    if (h.first == L'A') { br = g_br_xbox_a; dark = true; }
-    else if (h.first == L'B') { br = g_br_xbox_b; dark = false; }
-    else if (h.first == L'X') { br = g_br_xbox_x; dark = false; }
-    else if (h.first == L'Y') { br = g_br_xbox_y; dark = true; }
-    draw_xbox_btn(x + sc(12.0f), y + bar_h * 0.5f, sc(11.0f), h.first, br, dark);
-    text_out(g_f_small, x + sc(28.0f), y, sx(190.0f), bar_h, h.second, g_br_sub,
-             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    x += sx(210.0f);
+  const float pad_side = sx(16.0f);
+  const float item_gap = sx(22.0f);
+  auto pill_label = [](wchar_t key) -> const wchar_t* {
+    if (key == L'<') return L"◀ ▶";
+    if (key == L'T') return L"LT/RT";
+    if (key == L'L') return L"LB/RB";
+    if (key == L'V') return L"View";
+    return nullptr;
+  };
+  float total_w = pad_side * 2.0f;
+  std::vector<float> badge_ws(hints.size(), 0.0f);
+  std::vector<float> text_ws(hints.size(), 0.0f);
+  for (size_t i = 0; i < hints.size(); ++i) {
+    const wchar_t* pl = pill_label(hints[i].first);
+    badge_ws[i] = pl ? (measure_text_width(g_f_btn, pl) + sx(16.0f)) : sc(22.0f);
+    text_ws[i] = measure_text_width(g_f_small, hints[i].second);
+    total_w += badge_ws[i] + sx(8.0f) + text_ws[i];
+    if (i + 1 < hints.size()) total_w += item_gap;
+  }
+  const float max_w = g_w - sx(88.0f);
+  const float bar_w = std::min(total_w, max_w);
+  const float start_x = sx(44.0f);
+  fill_rrect(start_x, y, bar_w, bar_h, bar_h * 0.5f, g_br_glass);
+  stroke_rrect(start_x, y, bar_w, bar_h, bar_h * 0.5f, g_br_border, sc(1.0f));
+
+  float x = start_x + pad_side;
+  for (size_t i = 0; i < hints.size(); ++i) {
+    if (x + badge_ws[i] > start_x + bar_w - sx(10.0f)) break;
+    const wchar_t key = hints[i].first;
+    const wchar_t* pl = pill_label(key);
+    if (pl) {
+      const float ph = sy(22.0f);
+      draw_bumper_pill(x, y + (bar_h - ph) * 0.5f, badge_ws[i], ph, pl);
+    } else {
+      ID2D1SolidColorBrush* br = g_br_accent;
+      bool dark = true;
+      if (key == L'A') { br = g_br_xbox_a; dark = true; }
+      else if (key == L'B') { br = g_br_xbox_b; dark = false; }
+      else if (key == L'X') { br = g_br_xbox_x; dark = false; }
+      else if (key == L'Y') { br = g_br_xbox_y; dark = true; }
+      draw_xbox_btn(x + sc(11.0f), y + bar_h * 0.5f, sc(10.5f), key, br, dark);
+    }
+    const float tx = x + badge_ws[i] + sx(8.0f);
+    const float avail = std::max(0.0f, (start_x + bar_w - pad_side) - tx);
+    text_out_line(g_f_small, tx, y, std::min(text_ws[i] + sx(6.0f), avail), bar_h,
+                  hints[i].second, g_br_sub,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    x = tx + text_ws[i] + item_gap;
   }
 }
 
@@ -1900,14 +1924,9 @@ void draw_home_screen() {
       if (!card_a.visible) continue;
       motion_transform artTilt(card_tilt(cx, cy, card_w, card_h2, sel || hov));
 
-      if (sel) {
-        ID2D1SolidColorBrush* glow = nullptr;
-        g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.22f), &glow);
-        if (glow) {
-          stroke_rrect(cx - sc(3.0f), cy - sc(3.0f), card_w + sc(6.0f),
-                       card_h2 + sc(6.0f), rad + sc(3.0f), glow, sc(4.5f));
-          glow->Release();
-        }
+      if (sel && g_br_focus_glow) {
+        stroke_rrect(cx - sc(3.0f), cy - sc(3.0f), card_w + sc(6.0f),
+                     card_h2 + sc(6.0f), rad + sc(3.0f), g_br_focus_glow, sc(4.5f));
       }
 
       draw_surface(cx, cy, card_w, card_h2, 20.0f, sel);
@@ -1932,9 +1951,12 @@ void draw_home_screen() {
     }
   }
 
-  draw_controller_footer({{L'A', L"Launch Game"},
-                          {L'X', L"Switch Exe"},
-                          {L'Y', L"Transfer / QR"}});
+  if (!launch_failure_card_on_screen()) {
+    draw_controller_footer({{L'A', L"Launch Game"},
+                            {L'X', L"Switch Exe"},
+                            {L'Y', L"Transfer / QR"},
+                            {L'L', L"Switch Tab"}});
+  }
 }
 
 // ============================================================================
@@ -2361,11 +2383,13 @@ void draw_library_screen() {
   }
 
   g_ctx->PopAxisAlignedClip();
-  draw_controller_footer({{L'A', L"Play Selected"},
-                          {L'X', L"Switch Exe"},
-                          {L'Y', L"Rescan Library"},
-                          {L'M', L"Mod Profile"},
-                          {L'B', L"Back to Home"}});
+  if (!launch_failure_card_on_screen()) {
+    draw_controller_footer({{L'A', L"Play"},
+                            {L'X', L"Switch Exe"},
+                            {L'Y', L"Rescan"},
+                            {L'V', L"Mods"},
+                            {L'B', L"Home"}});
+  }
 }
 
 // ============================================================================
@@ -3465,6 +3489,13 @@ void draw_tools_screen() {
 // ============================================================================
 #include "dashboard_motion_panel.inl"
 
+int settings_visible_rows_for_height(float panel_h) {
+  // Header (88) + pinned help bar (72) + padding (18) = 178 design-px reserved.
+  const float avail = std::max(sy(58.0f), panel_h - sy(178.0f));
+  const float row_h = sy(56.0f);
+  return std::max(1, static_cast<int>(avail / row_h));
+}
+
 void draw_settings_screen() {
   if (motion::session.editing) {
     draw_motion_panel();
@@ -3480,86 +3511,164 @@ void draw_settings_screen() {
   const float right_x = pad_x + left_w + gap;
   const float right_w = full_w - left_w - gap;
 
-  // Left Summary Rail
-  draw_surface(pad_x, top_y, left_w, full_h, 24.0f);
-  text_out(g_f_h2, pad_x + sx(22.0f), top_y + sy(22.0f), left_w - sx(44.0f),
-           sy(34.0f), L"System Settings", g_br_white);
-  text_out(g_f_small, pad_x + sx(22.0f), top_y + sy(58.0f), left_w - sx(44.0f),
-           sy(42.0f), L"Tiramisu UWP Runtime & Xbox Dev Mode Config", g_br_dim);
+  const int vis_rows = settings_visible_rows_for_height(full_h);
+  g_set_nav.set_visible_rows(vis_rows);
+  const int section = g_set_nav.active_section();
+  const bool sidebar_focused = g_set_nav.in_sidebar();
+  const int sb_idx = g_set_nav.sidebar_index();
 
-  const int section = selected_settings_section();
-  for (int i = 0; i < static_cast<int>(std::size(k_settings_sections)); ++i) {
-    const float x = pad_x + sx(18.0f);
-    const float y = top_y + sy(116.0f + 48.0f * i);
-    const float w = left_w - sx(36.0f);
-    if (i == section) draw_primary_control(x, y, w, sy(40.0f));
-    else fill_rrect(x, y, w, sy(40.0f), sy(20.0f),
-                    ptr_in(x, y, w, sy(40.0f)) ? g_br_glass2 : g_br_pill_bg);
-    text_out_line(g_f_body, x + sx(16.0f), y, w - sx(32.0f), sy(40.0f),
-                  k_settings_sections[i].title, i == section ? g_br_ink : g_br_white,
+  // ---- Left Category Rail (Zone 0) ----
+  draw_surface(pad_x, top_y, left_w, full_h, 24.0f, sidebar_focused);
+  text_out(g_f_h2, pad_x + sx(22.0f), top_y + sy(20.0f), left_w - sx(44.0f),
+           sy(32.0f), L"Settings", g_br_white);
+  text_out_line(g_f_small, pad_x + sx(22.0f), top_y + sy(54.0f), left_w - sx(44.0f),
+                sy(22.0f), sidebar_focused ? L"Select a category" : L"B or ◀ for categories",
+                sidebar_focused ? g_br_accent : g_br_dim);
+
+  for (int i = 0; i < k_settings_section_count; ++i) {
+    const float x = pad_x + sx(16.0f);
+    const float y = top_y + sy(92.0f + 48.0f * i);
+    const float w = left_w - sx(32.0f);
+    const float h = sy(40.0f);
+    const bool is_active_sec = (i == section);
+    const bool is_focused_sb = sidebar_focused && (i == sb_idx);
+    const bool hov = !is_focused_sb && ptr_in(x, y, w, h);
+
+    if (is_focused_sb) {
+      if (g_br_focus_glow) {
+        stroke_rrect(x - sc(2.0f), y - sc(2.0f), w + sc(4.0f), h + sc(4.0f),
+                     sc(14.0f), g_br_focus_glow, sc(3.5f));
+      }
+      draw_primary_control(x, y, w, h);
+      stroke_rrect(x, y, w, h, sc(12.0f), g_br_white, sc(1.8f));
+    } else if (is_active_sec) {
+      fill_rrect(x, y, w, h, sc(12.0f), g_br_glass2);
+      stroke_rrect(x, y, w, h, sc(12.0f), g_br_accent, sc(1.3f));
+      fill_rrect(x + sc(4.0f), y + sy(8.0f), sc(4.0f), h - sy(16.0f), sc(2.0f), g_br_accent);
+    } else {
+      fill_rrect(x, y, w, h, sc(12.0f), hov ? g_br_glass2 : g_br_pill_bg);
+      if (hov) stroke_rrect(x, y, w, h, sc(12.0f), g_br_border_hi, sc(1.0f));
+    }
+
+    text_out_line(g_f_body, x + sx(16.0f), y, w - sx(54.0f), h,
+                  k_settings_section_defs[i].title,
+                  is_focused_sb ? g_br_ink : (is_active_sec ? g_br_white : g_br_sub),
                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    wchar_t cnt_buf[16];
+    swprintf(cnt_buf, 16, L"%d", k_settings_section_defs[i].row_count);
+    text_out_line(g_f_small, x + w - sx(42.0f), y, sx(28.0f), h, cnt_buf,
+                  is_focused_sb ? g_br_ink : g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
 
-  const float rbtn_y = top_y + full_h - sy(144.0f);
-  const bool rhov = ptr_in(pad_x + sx(18.0f), rbtn_y, left_w - sx(36.0f), sy(40.0f));
-  fill_rrect(pad_x + sx(18.0f), rbtn_y, left_w - sx(36.0f), sy(40.0f),
-             sy(20.0f), g_br_glass2);
-  stroke_rrect(pad_x + sx(18.0f), rbtn_y, left_w - sx(36.0f), sy(40.0f),
-               sy(20.0f), rhov ? g_br_white : g_br_border_hi, sc(1.0f));
+  // Focusable Reset Defaults button at bottom of sidebar (index 7)
+  const float rbtn_x = pad_x + sx(16.0f);
+  const float rbtn_y = top_y + full_h - sy(92.0f);
+  const float rbtn_w = left_w - sx(32.0f);
+  const float rbtn_h = sy(40.0f);
+  const bool reset_focused = g_set_nav.on_reset_button();
+  const bool rhov = !reset_focused && ptr_in(rbtn_x, rbtn_y, rbtn_w, rbtn_h);
+  if (reset_focused) {
+    if (g_br_focus_glow) {
+      stroke_rrect(rbtn_x - sc(2.0f), rbtn_y - sc(2.0f), rbtn_w + sc(4.0f),
+                   rbtn_h + sc(4.0f), sc(14.0f), g_br_focus_glow, sc(3.5f));
+    }
+    draw_primary_control(rbtn_x, rbtn_y, rbtn_w, rbtn_h);
+    stroke_rrect(rbtn_x, rbtn_y, rbtn_w, rbtn_h, sc(12.0f), g_br_white, sc(1.8f));
+  } else {
+    fill_rrect(rbtn_x, rbtn_y, rbtn_w, rbtn_h, sc(12.0f), g_br_glass2);
+    stroke_rrect(rbtn_x, rbtn_y, rbtn_w, rbtn_h, sc(12.0f),
+                 rhov ? g_br_white : g_br_border_hi, sc(1.0f));
+  }
   if (g_controller_active) {
-    draw_xbox_btn(pad_x + sx(40.0f), rbtn_y + sy(20.0f), sc(10.0f), L'Y',
+    draw_xbox_btn(rbtn_x + sx(22.0f), rbtn_y + rbtn_h * 0.5f, sc(9.5f), L'Y',
                   g_br_xbox_y, true);
   }
-  text_out(g_f_small, pad_x + sx(g_controller_active ? 54.0f : 18.0f), rbtn_y,
-           left_w - sx(g_controller_active ? 72.0f : 36.0f), sy(40.0f),
-           L"Reset Defaults", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
-           DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  text_out_line(g_f_small, rbtn_x + sx(g_controller_active ? 36.0f : 12.0f), rbtn_y,
+                rbtn_w - sx(g_controller_active ? 48.0f : 24.0f), rbtn_h,
+                L"Reset Defaults", reset_focused ? g_br_ink : g_br_white,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-  text_out(g_f_small, pad_x + sx(22.0f), top_y + full_h - sy(92.0f),
-           left_w - sx(44.0f), sy(72.0f),
-           g_sysinfo.empty() ? L"Xbox Series X|S Dev Mode\nChanges save automatically."
-                             : (g_sysinfo + L"\nChanges save automatically.").c_str(),
-           g_br_dim);
+  text_out_line(g_f_small, pad_x + sx(20.0f), top_y + full_h - sy(40.0f),
+                left_w - sx(40.0f), sy(24.0f),
+                L"Changes save automatically", g_br_dim,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-  // Right Settings Rows Card
-  draw_surface(right_x, top_y, right_w, full_h, 24.0f);
+  // ---- Right Settings Rows Panel (Zone 1) ----
+  draw_surface(right_x, top_y, right_w, full_h, 24.0f, !sidebar_focused);
   if (g_set_rows.empty()) {
     text_out(g_f_body, right_x + sx(26.0f), top_y + sy(26.0f),
              right_w - sx(52.0f), sy(40.0f), L"Loading settings...", g_br_dim);
     return;
   }
 
-  const auto& group = k_settings_sections[section];
+  const auto& group = k_settings_section_defs[section];
   text_out_line(g_f_nav, right_x + sx(24.0f), top_y + sy(18.0f),
-                right_w - sx(48.0f), sy(28.0f), group.title, g_br_white);
-  text_out(g_f_small, right_x + sx(24.0f), top_y + sy(52.0f),
-           right_w - sx(48.0f), sy(28.0f), group.description, g_br_dim);
-  const float row_h = sy(58.0f);
-  int slot = 0;
-  for (int i : group.rows) {
-    if (i >= static_cast<int>(g_set_rows.size())) continue;
-    const float ry = top_y + sy(90.0f) + slot++ * row_h;
+                right_w - sx(160.0f), sy(28.0f), group.title, g_br_white);
+  if (group.row_count > vis_rows) {
+    wchar_t pg[48];
+    const int first_vis = g_set_nav.scroll_offset() + 1;
+    const int last_vis = std::min(group.row_count, g_set_nav.scroll_offset() + vis_rows);
+    swprintf(pg, 48, L"%d–%d of %d", first_vis, last_vis, group.row_count);
+    text_out_line(g_f_small, right_x + right_w - sx(152.0f), top_y + sy(20.0f),
+                  sx(128.0f), sy(24.0f), pg, g_br_accent,
+                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+  text_out_line(g_f_small, right_x + sx(24.0f), top_y + sy(50.0f),
+                right_w - sx(48.0f), sy(24.0f), group.description, g_br_dim);
+
+  // Scrollable clipped viewport for rows
+  const float list_top = top_y + sy(86.0f);
+  const float help_h = sy(64.0f);
+  const float help_y = top_y + full_h - help_h - sy(14.0f);
+  const float list_h = std::max(sy(56.0f), help_y - list_top - sy(10.0f));
+  const float row_h = sy(56.0f);
+  const bool has_scroll = group.row_count > vis_rows;
+  const float sb_reserve = has_scroll ? sx(16.0f) : 0.0f;
+
+  g_ctx->PushAxisAlignedClip(
+      D2D1::RectF(right_x + sx(12.0f), list_top - sy(4.0f),
+                  right_x + right_w - sx(12.0f), list_top + list_h + sy(4.0f)),
+      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+  const int scroll_off = g_set_nav.scroll_offset();
+  const int end_slot = std::min(group.row_count, scroll_off + vis_rows);
+  for (int slot = scroll_off; slot < end_slot; ++slot) {
+    const int i = group.rows[slot];
+    if (i < 0 || i >= static_cast<int>(g_set_rows.size())) continue;
+    const float ry = list_top + (slot - scroll_off) * row_h;
     const float rx = right_x + sx(20.0f);
-    const float rw = right_w - sx(40.0f);
-    const bool sel = (i == g_set_selected);
-    const bool hov = !sel && ptr_in(rx, ry, rw, row_h - sy(6.0f));
+    const float rw = right_w - sx(40.0f) - sb_reserve;
+    const float rh = row_h - sy(6.0f);
+    const bool sel = (!sidebar_focused && i == g_set_selected);
+    const bool remembered = (sidebar_focused && i == g_set_selected);
+    const bool hov = !sel && ptr_in(rx, ry, rw, rh);
 
     if (sel) {
-      fill_rrect(rx, ry, rw, row_h - sy(6.0f), sc(14.0f), g_br_glass2);
-      stroke_rrect(rx, ry, rw, row_h - sy(6.0f), sc(14.0f), g_br_white, sc(1.8f));
+      if (g_br_focus_glow) {
+        stroke_rrect(rx - sc(2.0f), ry - sc(2.0f), rw + sc(4.0f), rh + sc(4.0f),
+                     sc(14.0f), g_br_focus_glow, sc(3.5f));
+      }
+      fill_rrect(rx, ry, rw, rh, sc(12.0f), g_br_glass2);
+      stroke_rrect(rx, ry, rw, rh, sc(12.0f), g_br_white, sc(1.9f));
+      fill_rrect(rx + sc(4.0f), ry + sy(9.0f), sc(4.0f), rh - sy(18.0f), sc(2.0f), g_br_accent);
+    } else if (remembered) {
+      fill_rrect(rx, ry, rw, rh, sc(12.0f), g_br_pill_bg);
+      stroke_rrect(rx, ry, rw, rh, sc(12.0f), g_br_border, sc(1.0f));
     } else if (hov) {
-      fill_rrect(rx, ry, rw, row_h - sy(6.0f), sc(14.0f), g_br_pill_bg);
-      stroke_rrect(rx, ry, rw, row_h - sy(6.0f), sc(14.0f), g_br_border_hi, sc(1.0f));
+      fill_rrect(rx, ry, rw, rh, sc(12.0f), g_br_pill_bg);
+      stroke_rrect(rx, ry, rw, rh, sc(12.0f), g_br_border_hi, sc(1.0f));
     }
 
-    text_out_line(g_f_body, rx + sx(18.0f), ry, rw - sx(232.0f), row_h - sy(6.0f),
+    text_out_line(g_f_body, rx + sx(18.0f), ry, rw - sx(236.0f), rh,
                   g_set_rows[i].label, sel ? g_br_white : g_br_sub,
                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    const float val_w = sx(188.0f);
+    const float val_w = sx(192.0f);
     const float val_h = sy(32.0f);
-    const float vx = rx + rw - val_w - sx(16.0f);
-    const float vy = ry + (row_h - sy(6.0f) - val_h) * 0.5f;
+    const float vx = rx + rw - val_w - sx(14.0f);
+    const float vy = ry + (rh - val_h) * 0.5f;
     std::wstring disp_val = g_set_rows[i].value;
     if (g_set_rows[i].is_bool) {
       const bool on = (wcscmp(g_set_rows[i].value, L"1") == 0 ||
@@ -3567,8 +3676,11 @@ void draw_settings_screen() {
       disp_val = on ? L"ON" : L"OFF";
     }
     const bool is_on = (disp_val == L"ON");
+    const bool is_action = (!g_set_rows[i].is_bool && !g_set_rows[i].is_choice && !g_set_rows[i].is_int);
     if (sel && (g_set_rows[i].is_int || g_set_rows[i].is_choice)) {
       disp_val = L"◀  " + disp_val + L"  ▶";
+    } else if (is_action) {
+      disp_val = disp_val + L"  ›";
     }
     if (is_on || sel) {
       draw_primary_control(vx, vy, val_w, val_h);
@@ -3577,23 +3689,58 @@ void draw_settings_screen() {
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else {
       fill_rrect(vx, vy, val_w, val_h, val_h * 0.5f, g_br_pill_bg);
+      stroke_rrect(vx, vy, val_w, val_h, val_h * 0.5f, g_br_border, sc(0.9f));
       text_out_line(g_f_small, vx + sx(8.0f), vy, val_w - sx(16.0f), val_h,
                     disp_val.c_str(), g_br_sub,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
   }
+  g_ctx->PopAxisAlignedClip();
 
-  if (g_set_selected >= 0 &&
-      g_set_selected < static_cast<int>(std::size(k_setting_help))) {
-    const float help_y = top_y + sy(104.0f) + slot * row_h;
-    text_out(g_f_small, right_x + sx(24.0f), help_y,
-             right_w - sx(48.0f), sy(64.0f), k_setting_help[g_set_selected], g_br_accent);
+  // Slim scrollbar indicator when section scrolls
+  if (has_scroll) {
+    const float sb_x = right_x + right_w - sx(16.0f);
+    const float sb_w = sx(5.0f);
+    fill_rrect(sb_x, list_top, sb_w, list_h, sb_w * 0.5f, g_br_pill_bg);
+    const float frac = static_cast<float>(vis_rows) / static_cast<float>(group.row_count);
+    const float thumb_h = std::max(sy(28.0f), list_h * frac);
+    const float max_off = static_cast<float>(std::max(1, group.row_count - vis_rows));
+    const float thumb_y = list_top + (list_h - thumb_h) * (static_cast<float>(scroll_off) / max_off);
+    fill_rrect(sb_x, thumb_y, sb_w, thumb_h, sb_w * 0.5f, g_br_accent);
   }
 
-  draw_controller_footer({{L'A', g_set_selected == k_feedback_setting_row ? L"Open" : L"Change setting"},
-                          {L'X', L"Next section"},
-                          {L'Y', L"Reset defaults"}, {L'B', L"Back"}});
+  // Pinned bottom help bar (never collides with rows or goes off-screen)
+  const float hx = right_x + sx(20.0f);
+  const float hw = right_w - sx(40.0f);
+  fill_rrect(hx, help_y, hw, help_h, sc(12.0f), g_br_pill_bg);
+  stroke_rrect(hx, help_y, hw, help_h, sc(12.0f), g_br_border, sc(0.9f));
+  const wchar_t* help_txt = group.description;
+  if (reset_focused) {
+    help_txt = L"Press A to restore all Tiramisu settings to their recommended Xbox defaults.";
+  } else if (!sidebar_focused && g_set_selected >= 0 &&
+             g_set_selected < static_cast<int>(std::size(k_setting_help))) {
+    help_txt = k_setting_help[g_set_selected];
+  }
+  text_out(g_f_small, hx + sx(16.0f), help_y + sy(6.0f), hw - sx(32.0f), help_h - sy(12.0f),
+           help_txt, g_br_accent,
+           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+  if (sidebar_focused) {
+    draw_controller_footer({{L'A', reset_focused ? L"Reset All" : L"Edit Section"},
+                            {L'<', L"Enter Rows"},
+                            {L'Y', L"Reset Defaults"},
+                            {L'B', L"Home"}});
+  } else {
+    const bool is_adj = (g_set_selected >= 0 &&
+                         g_set_selected < static_cast<int>(g_set_rows.size()) &&
+                         (g_set_rows[g_set_selected].is_choice || g_set_rows[g_set_selected].is_int));
+    draw_controller_footer({{L'A', (g_set_selected == k_feedback_setting_row || g_set_selected == 26)
+                                       ? L"Open"
+                                       : L"Toggle / Step"},
+                            {L'<', is_adj ? L"Adjust Value" : L"Categories"},
+                            {L'T', L"Prev / Next Section"},
+                            {L'B', L"Categories"}});
+  }
 }
 
 #include "dashboard_feedback.inl"
@@ -4114,33 +4261,59 @@ void draw_toast_overlay() {
 struct launch_failure_layout {
   float x, y, w, h;
   float close_x, close_y, close_s;
+  float dismiss_x, dismiss_y, dismiss_w, dismiss_h;
   float retry_x, retry_y, retry_w, retry_h;
   float log_x, log_y, log_w, log_h;
 };
 
 launch_failure_layout get_launch_failure_layout() {
   launch_failure_layout l{};
-  l.w = std::min(sx(880.0f), g_w - 2.0f * sx(44.0f));
-  l.h = sy(238.0f);
+  l.w = std::min(sx(900.0f), g_w - 2.0f * sx(44.0f));
+  l.h = sy(246.0f);
   l.x = (g_w - l.w) * 0.5f;
-  // Sit just above the controller hint footer, clear of the shelf rows.
-  l.y = g_h - sy(54.0f) - l.h - sy(16.0f);
+  // Sit cleanly above the controller hint footer.
+  l.y = g_h - sy(54.0f) - l.h - sy(14.0f);
   l.close_s = sc(30.0f);
   l.close_x = l.x + l.w - l.close_s - sc(16.0f);
   l.close_y = l.y + sc(16.0f);
-  l.retry_w = sx(150.0f);
-  l.retry_h = sy(40.0f);
-  l.retry_x = l.x + sx(30.0f);
-  l.retry_y = l.y + l.h - sy(54.0f);
-  l.log_w = sx(160.0f);
-  l.log_h = l.retry_h;
+  const float btn_h = sy(40.0f);
+  const float btn_y = l.y + l.h - sy(54.0f);
+  l.dismiss_w = sx(158.0f);
+  l.dismiss_h = btn_h;
+  l.dismiss_x = l.x + sx(30.0f);
+  l.dismiss_y = btn_y;
+  l.retry_w = sx(146.0f);
+  l.retry_h = btn_h;
+  l.retry_x = l.dismiss_x + l.dismiss_w + sx(14.0f);
+  l.retry_y = btn_y;
+  l.log_w = sx(158.0f);
+  l.log_h = btn_h;
   l.log_x = l.retry_x + l.retry_w + sx(14.0f);
-  l.log_y = l.retry_y;
+  l.log_y = btn_y;
   return l;
 }
 
 bool launch_failure_card_on_screen() {
   return g_launch_card.visible && (g_screen == UI_SHELF || g_screen == UI_LIBRARY);
+}
+
+void draw_modal_action_button(float x, float y, float w, float h,
+                              const wchar_t* label, bool focused, bool hovered) {
+  if (focused) {
+    if (g_br_focus_glow) {
+      stroke_rrect(x - sc(2.5f), y - sc(2.5f), w + sc(5.0f), h + sc(5.0f),
+                   sc(10.0f), g_br_focus_glow, sc(4.0f));
+    }
+    draw_primary_control(x, y, w, h);
+    stroke_rrect(x, y, w, h, sc(8.0f), g_br_white, sc(2.0f));
+    text_out(g_f_nav, x, y, w, h, label, g_br_ink,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  } else {
+    fill_rrect(x, y, w, h, sc(8.0f), hovered ? g_br_glass2 : g_br_pill_bg);
+    stroke_rrect(x, y, w, h, sc(8.0f), hovered ? g_br_white : g_br_border_hi, sc(1.2f));
+    text_out(g_f_nav, x, y, w, h, label, g_br_white,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
 }
 
 void draw_launch_failure_card() {
@@ -4158,48 +4331,59 @@ void draw_launch_failure_card() {
   const std::wstring code_line = utf8_to_wstring(launch_failure_code_line(f));
   const std::wstring support = utf8_to_wstring(g_launch_card.support_why);
 
-  winrt::com_ptr<ID2D1SolidColorBrush> danger;
-  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f),
-                               danger.put());
+  // Subtle backdrop scrim so the Launch Failed card clearly reads as the active modal.
+  if (g_br_modal_dim) {
+    g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), g_br_modal_dim);
+  }
 
   fill_rrect(l.x + sc(4.0f), l.y + sc(10.0f), l.w, l.h, sc(18.0f), g_br_shadow);
-  draw_surface(l.x, l.y, l.w, l.h, 18.0f, false);
-  if (danger)
+  draw_surface(l.x, l.y, l.w, l.h, 18.0f, true);
+  if (g_br_danger) {
     fill_rrect(l.x + sc(2.0f), l.y + sc(16.0f), sc(5.0f), l.h - sc(32.0f),
-               sc(2.5f), danger.get());
+               sc(2.5f), g_br_danger);
+  }
 
   const float tx = l.x + sx(30.0f);
   const float tw = l.w - sx(30.0f) - sx(62.0f);
   text_out_line(g_f_small, tx, l.y + sy(14.0f), tw, sy(20.0f),
-                L"LAUNCH FAILED", danger ? danger.get() : g_br_sub);
+                L"LAUNCH FAILED", g_br_danger ? g_br_danger : g_br_sub);
   text_out_line(g_f_h2, tx, l.y + sy(34.0f), tw, sy(34.0f),
                 game.empty() ? L"This game" : game.c_str(), g_br_white,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-  text_out(g_f_body, tx, l.y + sy(76.0f), tw, sy(28.0f), what.c_str(), g_br_white,
-           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  text_out_line(g_f_small, tx, l.y + sy(108.0f), tw, sy(24.0f), advice.c_str(),
+  text_out_line(g_f_body, tx, l.y + sy(74.0f), tw, sy(28.0f), what.c_str(), g_br_white,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  text_out_line(g_f_small, tx, l.y + sy(106.0f), tw, sy(22.0f), advice.c_str(),
                 g_br_sub);
-  text_out_line(g_f_mono, tx, l.y + sy(134.0f), tw, sy(22.0f), code_line.c_str(),
+  text_out_line(g_f_mono, tx, l.y + sy(132.0f), tw, sy(20.0f), code_line.c_str(),
                 g_br_dim);
-  // Supported / Probably supported / Not supported, from real evidence.
-  // Fits between the code line (ends ~156) and the buttons (y+184).
-  if (!support.empty())
-    text_out_line(g_f_small, tx, l.y + sy(160.0f), tw, sy(22.0f),
+  if (!support.empty()) {
+    text_out_line(g_f_small, tx, l.y + sy(156.0f), tw, sy(22.0f),
                   support.c_str(), g_br_sub);
+  }
 
-  draw_primary_control(l.retry_x, l.retry_y, l.retry_w, l.retry_h);
-  text_out(g_f_nav, l.retry_x, l.retry_y, l.retry_w, l.retry_h, L"Retry", g_br_ink,
-           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  fill_rrect(l.log_x, l.log_y, l.log_w, l.log_h, sc(7.0f), g_br_glass2);
-  stroke_rrect(l.log_x, l.log_y, l.log_w, l.log_h, sc(7.0f), g_br_border_hi, sc(1.1f));
-  text_out(g_f_nav, l.log_x, l.log_y, l.log_w, l.log_h, L"View log", g_br_white,
-           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  const launch_failure_btn foc = g_launch_failure_nav.focused();
+  draw_modal_action_button(l.dismiss_x, l.dismiss_y, l.dismiss_w, l.dismiss_h,
+                           L"Dismiss", foc == launch_failure_btn::dismiss,
+                           ptr_in(l.dismiss_x, l.dismiss_y, l.dismiss_w, l.dismiss_h));
+  draw_modal_action_button(l.retry_x, l.retry_y, l.retry_w, l.retry_h,
+                           L"Retry", foc == launch_failure_btn::retry,
+                           ptr_in(l.retry_x, l.retry_y, l.retry_w, l.retry_h));
+  draw_modal_action_button(l.log_x, l.log_y, l.log_w, l.log_h,
+                           L"View log", foc == launch_failure_btn::view_log,
+                           ptr_in(l.log_x, l.log_y, l.log_w, l.log_h));
 
+  const bool close_hov = ptr_in(l.close_x, l.close_y, l.close_s, l.close_s);
   fill_rrect(l.close_x, l.close_y, l.close_s, l.close_s, l.close_s * 0.5f,
-             g_br_pill_bg);
-  text_out(g_f_small, l.close_x, l.close_y, l.close_s, l.close_s, L"×", g_br_sub,
+             close_hov ? g_br_glass2 : g_br_pill_bg);
+  text_out(g_f_small, l.close_x, l.close_y, l.close_s, l.close_s, L"×",
+           close_hov ? g_br_white : g_br_sub,
            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  draw_controller_footer({{L'<', L"Select Action"},
+                          {L'A', L"Confirm"},
+                          {L'X', L"View Log"},
+                          {L'B', L"Dismiss"}});
 }
 
 // ============================================================================
@@ -4214,7 +4398,7 @@ struct launch_loader_layout {
   float dots_y;
   float detail_y;
   float button_y, button_h;
-  float retry_x, retry_w, log_x, log_w;
+  float dismiss_x, dismiss_w, retry_x, retry_w, log_x, log_w;
   float close_x, close_y, close_s;
   float hint_y;
 };
@@ -4236,9 +4420,11 @@ launch_loader_layout get_launch_loader_layout() {
   l.detail_y = g_h - sy(150.0f);
   l.button_h = sy(42.0f);
   l.button_y = g_h - sy(92.0f);
-  l.retry_w = sx(156.0f);
-  l.retry_x = l.pad_x;
-  l.log_w = sx(168.0f);
+  l.dismiss_w = sx(156.0f);
+  l.dismiss_x = l.pad_x;
+  l.retry_w = sx(150.0f);
+  l.retry_x = l.dismiss_x + l.dismiss_w + sx(14.0f);
+  l.log_w = sx(164.0f);
   l.log_x = l.retry_x + l.retry_w + sx(14.0f);
   l.close_s = sc(32.0f);
   l.close_x = g_w - l.close_s - sx(44.0f);
@@ -4453,35 +4639,24 @@ void draw_launch_loader() {
     text_out_line(g_f_mono, text_x, l.detail_y + sy(46.0f), text_w, sy(20.0f),
                   code_line.c_str(), g_br_dim);
 
-    draw_primary_control(l.retry_x, l.button_y, l.retry_w, l.button_h);
-    text_out(g_f_nav, l.retry_x, l.button_y, l.retry_w, l.button_h, L"Retry", g_br_ink,
-             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    fill_rrect(l.log_x, l.button_y, l.log_w, l.button_h, sc(7.0f), g_br_glass2);
-    stroke_rrect(l.log_x, l.button_y, l.log_w, l.button_h, sc(7.0f), g_br_border_hi, sc(1.1f));
-    text_out(g_f_nav, l.log_x, l.button_y, l.log_w, l.button_h, L"View log", g_br_white,
-             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const launch_failure_btn foc = g_launch_failure_nav.focused();
+    draw_modal_action_button(l.dismiss_x, l.button_y, l.dismiss_w, l.button_h,
+                             L"Dismiss", foc == launch_failure_btn::dismiss,
+                             ptr_in(l.dismiss_x, l.button_y, l.dismiss_w, l.button_h));
+    draw_modal_action_button(l.retry_x, l.button_y, l.retry_w, l.button_h,
+                             L"Retry", foc == launch_failure_btn::retry,
+                             ptr_in(l.retry_x, l.button_y, l.retry_w, l.button_h));
+    draw_modal_action_button(l.log_x, l.button_y, l.log_w, l.button_h,
+                             L"View log", foc == launch_failure_btn::view_log,
+                             ptr_in(l.log_x, l.button_y, l.log_w, l.button_h));
     fill_rrect(l.close_x, l.close_y, l.close_s, l.close_s, l.close_s * 0.5f, g_br_pill_bg);
     text_out(g_f_small, l.close_x, l.close_y, l.close_s, l.close_s, L"×", g_br_sub,
              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    // The same actions the failure card offers, reachable from the pad.
-    if (g_controller_active) {
-      const float br = sc(9.0f);
-      draw_xbox_btn(text_x + br, l.hint_y + br * 0.5f, br, L'A', g_br_xbox_a);
-      text_out_line(g_f_small, text_x + br * 2.6f, l.hint_y, text_w, sy(20.0f), L"Retry",
-                    g_br_sub);
-      const float x2 = text_x + sx(96.0f);
-      draw_xbox_btn(x2 + br, l.hint_y + br * 0.5f, br, L'X', g_br_xbox_x);
-      text_out_line(g_f_small, x2 + br * 2.6f, l.hint_y, text_w, sy(20.0f), L"View log",
-                    g_br_sub);
-      const float x3 = x2 + sx(158.0f);
-      draw_xbox_btn(x3 + br, l.hint_y + br * 0.5f, br, L'B', g_br_xbox_b);
-      text_out_line(g_f_small, x3 + br * 2.6f, l.hint_y, text_w, sy(20.0f), L"Dismiss",
-                    g_br_sub);
-    } else {
-      text_out_line(g_f_small, text_x, l.hint_y, text_w, sy(20.0f),
-                    L"A Retry    ·    X View log    ·    B Dismiss", g_br_dim);
-    }
+    draw_controller_footer({{L'<', L"Select Action"},
+                            {L'A', L"Confirm"},
+                            {L'X', L"View Log"},
+                            {L'B', L"Dismiss"}});
   } else {
     text_out_line(g_f_small, text_x, l.detail_y, text_w, sy(22.0f),
                   L"The game takes the screen as soon as it draws its first frame.",
@@ -4599,9 +4774,11 @@ void ui_launch_failure_show(const std::string& game, const std::string& detail,
   g_launch_card.code = code;
   g_launch_card.host_fault = host_fault;
   g_launch_card.support_why = support_why;
+  g_launch_failure_nav.open(g_selected);
 }
 
 void ui_launch_failure_dismiss() {
+  g_launch_failure_nav.close();
   if (!g_launch_card.visible) return;
   g_launch_card.visible = false;
   g_launch_card.dismissed = true;
@@ -4610,6 +4787,7 @@ void ui_launch_failure_dismiss() {
 void ui_launch_failure_clear() {
   // A new launch replaces the card; this is not a dismissal to persist.
   g_launch_card.visible = false;
+  g_launch_failure_nav.close();
 }
 
 bool ui_launch_failure_visible() { return g_launch_card.visible; }
@@ -4618,6 +4796,28 @@ bool ui_launch_failure_take_dismissed() {
   const bool was = g_launch_card.dismissed;
   g_launch_card.dismissed = false;
   return was;
+}
+
+void ui_launch_failure_nav(int delta) {
+  if (!g_launch_failure_nav.is_open()) g_launch_failure_nav.open(g_selected);
+  if (g_launch_failure_nav.move(delta)) ui_sfx_move();
+}
+
+launch_failure_btn ui_launch_failure_focused() {
+  return g_launch_failure_nav.focused();
+}
+
+launch_failure_action ui_launch_failure_activate() {
+  if (!g_launch_failure_nav.is_open()) g_launch_failure_nav.open(g_selected);
+  return g_launch_failure_nav.activate();
+}
+
+void ui_launch_failure_reset_focus(int restore_game_index) {
+  g_launch_failure_nav.open(restore_game_index >= 0 ? restore_game_index : g_selected);
+}
+
+int ui_launch_failure_restore_game() {
+  return g_launch_failure_nav.restore_game_index();
 }
 
 // ---- full-screen launch loader -------------------------------------------
@@ -4645,7 +4845,8 @@ void ui_launch_loader_hide() { g_loader.visible = false; }
 bool ui_launch_loader_visible() { return g_loader.visible; }
 
 bool ui_launch_loader_failed() {
-  return g_loader.visible && launch_stage_get().state == launch_stage_state::failed;
+  return g_loader.visible &&
+         (launch_stage_get().state == launch_stage_state::failed || g_launch_card.visible);
 }
 
 void ui_crash_log_show(std::wstring title, std::vector<std::wstring> lines) {
@@ -5105,16 +5306,61 @@ void ui_set_cursor_visible(bool visible) { g_cursor_visible = visible; }
 bool ui_can_draw_cursor() { return prepare_vector_cursor(); }
 
 int ui_settings_step(int direction) {
-  const auto& rows = k_settings_sections[selected_settings_section()].rows;
-  const auto current = std::find(rows.begin(), rows.end(), g_set_selected);
-  const int index = current == rows.end() ? 0 : static_cast<int>(current - rows.begin());
-  return rows[std::clamp(index + direction, 0, static_cast<int>(rows.size()) - 1)];
+  g_set_nav.set_zone(settings_focus_zone::rows);
+  if (g_set_nav.step_vertical(direction) == settings_nav_action::moved) ui_sfx_move();
+  g_set_selected = g_set_nav.selected_row_id();
+  return g_set_selected;
 }
 
 int ui_settings_next_section() {
-  const int next = (selected_settings_section() + 1) % static_cast<int>(std::size(k_settings_sections));
-  return k_settings_sections[next].rows.front();
+  g_set_nav.cycle_section(1);
+  g_set_selected = g_set_nav.selected_row_id();
+  ui_sfx_move();
+  return g_set_selected;
 }
+
+int ui_settings_prev_section() {
+  g_set_nav.cycle_section(-1);
+  g_set_selected = g_set_nav.selected_row_id();
+  ui_sfx_move();
+  return g_set_selected;
+}
+
+settings_nav_action ui_settings_nav_vertical(int dir) {
+  const auto act = g_set_nav.step_vertical(dir);
+  g_set_selected = g_set_nav.selected_row_id();
+  if (act == settings_nav_action::moved) ui_sfx_move();
+  return act;
+}
+
+settings_nav_action ui_settings_nav_horizontal(int dir, bool current_row_adjustable) {
+  const auto act = g_set_nav.step_horizontal(dir, current_row_adjustable);
+  g_set_selected = g_set_nav.selected_row_id();
+  if (act == settings_nav_action::moved) ui_sfx_move();
+  return act;
+}
+
+settings_nav_action ui_settings_nav_activate() {
+  const auto act = g_set_nav.activate();
+  g_set_selected = g_set_nav.selected_row_id();
+  if (act == settings_nav_action::moved) ui_sfx_confirm();
+  return act;
+}
+
+settings_nav_action ui_settings_nav_back() {
+  const auto act = g_set_nav.back();
+  g_set_selected = g_set_nav.selected_row_id();
+  if (act == settings_nav_action::moved) ui_sfx_back();
+  return act;
+}
+
+bool ui_settings_in_sidebar() { return g_set_nav.in_sidebar(); }
+
+void ui_settings_focus_sidebar(bool sidebar) {
+  g_set_nav.set_zone(sidebar ? settings_focus_zone::sidebar : settings_focus_zone::rows);
+}
+
+int ui_settings_selected_row() { return g_set_nav.selected_row_id(); }
 
 
 void ui_toast(std::wstring message, float duration_sec) {
@@ -5448,6 +5694,9 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
   create_brush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f), &g_br_xbox_b);
   create_brush(D2D1::ColorF(0.169f, 0.541f, 1.000f, 1.0f), &g_br_xbox_x);
   create_brush(D2D1::ColorF(0.961f, 0.718f, 0.000f, 1.0f), &g_br_xbox_y);
+  create_brush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f), &g_br_danger);
+  create_brush(D2D1::ColorF(0.900f, 0.870f, 0.860f, 0.24f), &g_br_focus_glow);
+  create_brush(D2D1::ColorF(0.024f, 0.027f, 0.043f, 0.74f), &g_br_modal_dim);
 
   // Steam's Room hardcoded palette (never overridden by theme presets)
   create_brush(D2D1::ColorF(0.110f, 0.125f, 0.102f, 1.0f), &g_br_stm_panel);
@@ -5540,6 +5789,7 @@ void ui_shutdown() {
   rel(g_br_border); rel(g_br_border_hi); rel(g_br_pill_bg); rel(g_br_shadow);
   rel(g_br_scrim); rel(g_br_scrim_deep);
   rel(g_br_xbox_a); rel(g_br_xbox_b); rel(g_br_xbox_x); rel(g_br_xbox_y);
+  rel(g_br_danger); rel(g_br_focus_glow); rel(g_br_modal_dim);
   rel(g_br_stm_panel); rel(g_br_stm_panel_hi); rel(g_br_stm_border);
   rel(g_br_stm_blue); rel(g_br_stm_blue_hi); rel(g_br_stm_blue_dim);
   rel(g_br_stm_green_bg); rel(g_br_stm_green_txt); rel(g_br_stm_online);
@@ -5686,10 +5936,9 @@ void ui_set_running_game(bool running, const std::wstring& name) {
 void ui_set_fps(float fps) { g_fps = fps; }
 void ui_set_sysinfo(const std::wstring& info) { g_sysinfo = info; }
 void ui_set_settings(const ui_setting* rows, int count, int selected) {
-  const bool moved = !g_set_rows.empty() && selected != g_set_selected;
   g_set_rows.assign(rows, rows + (count > 0 ? count : 0));
   g_set_selected = selected;
-  if (moved) ui_sfx_move();
+  g_set_nav.sync_to_row_id(selected, false);
 }
 void ui_set_log_tail(const std::vector<std::wstring>& lines) { g_log_tail = lines; }
 
@@ -5769,8 +6018,9 @@ ui_click ui_hit_test(int x, int y) {
   // click is swallowed so a shelf action cannot fire underneath it.
   if (g_loader.visible) {
     const launch_loader_layout ll = get_launch_loader_layout();
-    if (launch_stage_get().state == launch_stage_state::failed) {
-      if (hits(ll.close_x, ll.close_y, ll.close_s, ll.close_s))
+    if (ui_launch_loader_failed()) {
+      if (hits(ll.close_x, ll.close_y, ll.close_s, ll.close_s) ||
+          hits(ll.dismiss_x, ll.button_y, ll.dismiss_w, ll.button_h))
         return {ui_click_type::launch_dismiss, 0};
       if (hits(ll.retry_x, ll.button_y, ll.retry_w, ll.button_h))
         return {ui_click_type::launch_retry, 0};
@@ -5779,18 +6029,18 @@ ui_click ui_hit_test(int x, int y) {
     }
     return {ui_click_type::none, 0};
   }
-  // The failure card floats over the bottom of Home/Library: its buttons win
-  // the click and the rest of the card swallows it so a shelf action cannot
-  // fire from underneath.
+  // The failure card floats over Home/Library: its buttons win the click and
+  // clicking outside dismisses cleanly.
   if (launch_failure_card_on_screen()) {
     const launch_failure_layout l = get_launch_failure_layout();
-    if (hits(l.close_x, l.close_y, l.close_s, l.close_s))
+    if (hits(l.close_x, l.close_y, l.close_s, l.close_s) ||
+        hits(l.dismiss_x, l.dismiss_y, l.dismiss_w, l.dismiss_h))
       return {ui_click_type::launch_dismiss, 0};
     if (hits(l.retry_x, l.retry_y, l.retry_w, l.retry_h))
       return {ui_click_type::launch_retry, 0};
     if (hits(l.log_x, l.log_y, l.log_w, l.log_h))
       return {ui_click_type::launch_view_log, 0};
-    if (hits(l.x, l.y, l.w, l.h)) return {ui_click_type::none, 0};
+    return {ui_click_type::none, 0};
   }
 
   // Top capsule nav bar tabs
@@ -6191,23 +6441,31 @@ ui_click ui_hit_test(int x, int y) {
     const float left_w = full_w * 0.25f;
     const float right_x = pad_x + left_w + gap;
     const float right_w = full_w - left_w - gap;
-    if (hits(pad_x + sx(18.0f), top_y + full_h - sy(144.0f),
-             left_w - sx(36.0f), sy(40.0f))) {
+    const int vis_rows = settings_visible_rows_for_height(full_h);
+    g_set_nav.set_visible_rows(vis_rows);
+    if (hits(pad_x + sx(16.0f), top_y + full_h - sy(92.0f),
+             left_w - sx(32.0f), sy(40.0f))) {
       return {ui_click_type::reset_settings, 0};
     }
-    for (int i = 0; i < static_cast<int>(std::size(k_settings_sections)); ++i) {
-      if (hits(pad_x + sx(18.0f), top_y + sy(116.0f + 48.0f * i),
-               left_w - sx(36.0f), sy(40.0f))) {
-        return {ui_click_type::select_settings_section, k_settings_sections[i].rows.front()};
+    for (int i = 0; i < k_settings_section_count; ++i) {
+      if (hits(pad_x + sx(16.0f), top_y + sy(92.0f + 48.0f * i),
+               left_w - sx(32.0f), sy(40.0f))) {
+        g_set_nav.select_section(i, true);
+        return {ui_click_type::select_settings_section, k_settings_section_defs[i].rows[0]};
       }
     }
-    const float row_h = sy(58.0f);
-    const auto& group = k_settings_sections[selected_settings_section()];
-    int slot = 0;
-    for (int i : group.rows) {
-      if (i >= static_cast<int>(g_set_rows.size())) continue;
-      const float ry = top_y + sy(90.0f) + slot++ * row_h;
-      if (hits(right_x + sx(20.0f), ry, right_w - sx(40.0f), row_h - sy(6.0f))) {
+    const float list_top = top_y + sy(86.0f);
+    const float row_h = sy(56.0f);
+    const auto& group = k_settings_section_defs[g_set_nav.active_section()];
+    const int scroll_off = g_set_nav.scroll_offset();
+    const int end_slot = std::min(group.row_count, scroll_off + vis_rows);
+    const float sb_reserve = (group.row_count > vis_rows) ? sx(16.0f) : 0.0f;
+    for (int slot = scroll_off; slot < end_slot; ++slot) {
+      const int i = group.rows[slot];
+      if (i < 0 || i >= static_cast<int>(g_set_rows.size())) continue;
+      const float ry = list_top + (slot - scroll_off) * row_h;
+      if (hits(right_x + sx(20.0f), ry, right_w - sx(40.0f) - sb_reserve, row_h - sy(6.0f))) {
+        g_set_nav.sync_to_row_id(i, true);
         return {ui_click_type::select_setting, i};
       }
     }

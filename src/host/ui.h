@@ -11,6 +11,7 @@
 #include "vendor/qrcodegen.h"
 #include "overlay_state.h"
 #include "update_check.h"
+#include "ui_controller.h"
 
 namespace longan {
 
@@ -109,6 +110,14 @@ void ui_set_cursor_visible(bool visible);
 bool ui_can_draw_cursor();
 int ui_settings_step(int direction);
 int ui_settings_next_section();
+int ui_settings_prev_section();
+settings_nav_action ui_settings_nav_vertical(int dir);
+settings_nav_action ui_settings_nav_horizontal(int dir, bool current_row_adjustable);
+settings_nav_action ui_settings_nav_activate();
+settings_nav_action ui_settings_nav_back();
+bool ui_settings_in_sidebar();
+void ui_settings_focus_sidebar(bool sidebar);
+int ui_settings_selected_row();
 
 // Sleek top-center glassmorphic toast banner (auto-fades after duration_sec)
 void ui_toast(std::wstring message, float duration_sec = 3.2f);
@@ -125,6 +134,11 @@ void ui_launch_failure_dismiss();
 void ui_launch_failure_clear();  // next launch: hide, do not record a dismissal
 bool ui_launch_failure_visible();
 bool ui_launch_failure_take_dismissed();
+void ui_launch_failure_nav(int delta);
+launch_failure_btn ui_launch_failure_focused();
+launch_failure_action ui_launch_failure_activate();
+void ui_launch_failure_reset_focus(int restore_game_index = -1);
+int ui_launch_failure_restore_game();
 
 // Full-screen launch loader: the game's title and shelf art, the real launch
 // stage in plain words (launch_stage.h), and a stage-based LAUNCHING bar. Shown

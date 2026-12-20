@@ -1091,6 +1091,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_overlay.cpp \
   -o "$out/test_overlay"
+
+clang++ -std=c++20 -O2 -Wall -Werror -no-pie -Isrc/host \
+  tests/test_ui_controller.cpp \
+  -o "$out/test_ui_controller"
+"$out/test_ui_controller"
 "$out/test_overlay"
 
 # --- 34d. Update check: version parse/compare, release-feed extraction,
