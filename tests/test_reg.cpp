@@ -607,9 +607,9 @@ int main(int argc, char** argv) {
   // ---- Lane 7: Wine POSIX-to-MSIX advapi32 / bcrypt / crypt32 / ktmw32 tests ----
   {
     // Register bcrypt, crypt32, ktmw32 (idempotent with advapi32)
-    extern int trt_bridge_register_bcrypt(void);
-    extern int trt_bridge_register_crypt32(void);
-    extern int trt_bridge_register_ktmw32(void);
+    extern "C" int trt_bridge_register_bcrypt(void);
+    extern "C" int trt_bridge_register_crypt32(void);
+    extern "C" int trt_bridge_register_ktmw32(void);
     trt_bridge_register_bcrypt();
     trt_bridge_register_crypt32();
     trt_bridge_register_ktmw32();
