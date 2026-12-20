@@ -724,6 +724,533 @@ int TRT_GUEST_ABI iphlp_Icmp6SendEcho2(void* h, void* event, void* apc,
   return 0;
 }
 
+// ---- MIB change notifications (handle tag 0x4E = 'N') --------------------
+namespace {
+struct mib_notify_rec { u32 tag; };
+mib_notify_rec g_mib_notify[32];
+
+void* mib_notify_alloc(void) {
+  for (u32 i = 0; i < 32; ++i) {
+    if (!g_mib_notify[i].tag) {
+      g_mib_notify[i].tag = 0x4Eu;
+      return (void*)(uintptr_t)(0x4E000000u | i);
+    }
+  }
+  return nullptr;
+}
+bool mib_notify_free(void* h) {
+  const u32 v = (u32)(uintptr_t)h;
+  if ((v >> 24) == 0x4Eu && (v & 0xFFFFFFu) < 32 && g_mib_notify[v & 0xFFFFFFu].tag) {
+    g_mib_notify[v & 0xFFFFFFu].tag = 0;
+    return true;
+  }
+  return false;
+}
+
+// DNS context handles (tag 0x44 = 'D')
+struct dns_ctx_rec { u32 tag; };
+dns_ctx_rec g_dns_ctx[16];
+
+void* dns_ctx_alloc(void) {
+  for (u32 i = 0; i < 16; ++i) {
+    if (!g_dns_ctx[i].tag) {
+      g_dns_ctx[i].tag = 0x44u;
+      return (void*)(uintptr_t)(0x44000000u | i);
+    }
+  }
+  return nullptr;
+}
+void dns_ctx_free(void* h) {
+  const u32 v = (u32)(uintptr_t)h;
+  if ((v >> 24) == 0x44u && (v & 0xFFFFFFu) < 16) g_dns_ctx[v & 0xFFFFFFu].tag = 0;
+}
+
+static char ascii_lower(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static int dns_cmp_ascii(const char* a, const char* b) {
+  if (!a || !b) return 0;
+  size_t la = strlen(a);
+  size_t lb = strlen(b);
+  if (la > 0 && a[la - 1] == '.') --la;
+  if (lb > 0 && b[lb - 1] == '.') --lb;
+  if (la != lb) return 0;
+  for (size_t i = 0; i < la; ++i) {
+    if (ascii_lower(a[i]) != ascii_lower(b[i])) return 0;
+  }
+  return 1;
+}
+
+static int dns_cmp_wide(const u16* a, const u16* b) {
+  if (!a || !b) return 0;
+  size_t la = 0, lb = 0;
+  while (a[la]) ++la;
+  while (b[lb]) ++lb;
+  if (la > 0 && a[la - 1] == (u16)'.') --la;
+  if (lb > 0 && b[lb - 1] == (u16)'.') --lb;
+  if (la != lb) return 0;
+  for (size_t i = 0; i < la; ++i) {
+    u16 ca = a[i];
+    u16 cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (u16)(ca + ('a' - 'A'));
+    if (cb >= 'A' && cb <= 'Z') cb = (u16)(cb + ('a' - 'A'));
+    if (ca != cb) return 0;
+  }
+  return 1;
+}
+
+static u16* dup_wstr(const u16* s) {
+  if (!s) return nullptr;
+  size_t n = 0;
+  while (s[n]) ++n;
+  u16* out = (u16*)malloc((n + 1) * sizeof(u16));
+  if (!out) return nullptr;
+  memcpy(out, s, (n + 1) * sizeof(u16));
+  return out;
+}
+}  // namespace
+
+u32 TRT_GUEST_ABI iphlp_NotifyIpInterfaceChange(u32 family, void* callback,
+                                                void* caller_ctx,
+                                                int initial_notification,
+                                                void** handle) {
+  (void)family; (void)caller_ctx; (void)initial_notification;
+  if (!callback || !handle) return k_err_invalid_parameter;
+  void* h = mib_notify_alloc();
+  if (!h) return 8u;  // ERROR_NOT_ENOUGH_MEMORY
+  *handle = h;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_CancelMibChangeNotify2(void* handle) {
+  if (!handle) return k_err_invalid_parameter;
+  return mib_notify_free(handle) ? 0u : k_err_invalid_parameter;
+}
+
+u32 TRT_GUEST_ABI iphlp_NotifyUnicastIpAddressChange(u32 family, void* callback,
+                                                     void* caller_ctx,
+                                                     int initial_notification,
+                                                     void** handle) {
+  return iphlp_NotifyIpInterfaceChange(family, callback, caller_ctx,
+                                       initial_notification, handle);
+}
+
+u32 TRT_GUEST_ABI iphlp_NotifyRouteChange2(u32 family, void* callback,
+                                           void* caller_ctx,
+                                           int initial_notification,
+                                           void** handle) {
+  return iphlp_NotifyIpInterfaceChange(family, callback, caller_ctx,
+                                       initial_notification, handle);
+}
+
+u32 TRT_GUEST_ABI iphlp_GetNumberOfInterfaces(u32* num_if) {
+  if (!num_if) return k_err_invalid_parameter;
+  *num_if = 1u;  // loopback interface
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetFriendlyIfIndex(u32 if_index) {
+  return if_index;
+}
+
+char* TRT_GUEST_ABI iphlp_if_indextoname(u32 if_index, char* if_name) {
+  if (!if_name || if_index != 1u) return nullptr;
+  memcpy(if_name, "lo", 3);
+  return if_name;
+}
+
+u32 TRT_GUEST_ABI iphlp_ConvertLengthToIpv4Mask(u32 mask_len, u32* mask) {
+  if (!mask) return k_err_invalid_parameter;
+  if (mask_len > 32u) {
+    *mask = 0xFFFFFFFFu;
+    return k_err_invalid_parameter;
+  }
+  if (mask_len == 0u) {
+    *mask = 0u;
+    return 0;
+  }
+  const u32 host_mask = ~0u << (32u - mask_len);
+  *mask = htonl(host_mask);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_ConvertIpv4MaskToLength(u32 mask, u8* mask_len) {
+  if (!mask_len) return k_err_invalid_parameter;
+  const u32 h = ntohl(mask);
+  // Check contiguous leading 1s: (~h + 1) & (~h) == 0.
+  const u32 inv = ~h;
+  if ((inv & (inv + 1u)) != 0u) return k_err_invalid_parameter;
+  u8 bits = 0;
+  for (u32 m = 0x80000000u; m && (h & m); m >>= 1) ++bits;
+  *mask_len = bits;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetBestRoute(u32 dest_addr, u32 src_addr,
+                                     void* best_route) {
+  (void)dest_addr; (void)src_addr;
+  if (!best_route) return k_err_invalid_parameter;
+  u8* r = (u8*)best_route;
+  memset(r, 0, 56);
+  *(u32*)(r + 0) = 0u;            // dwForwardDest = 0.0.0.0
+  *(u32*)(r + 4) = 0u;            // dwForwardMask = 0.0.0.0
+  *(u32*)(r + 8) = 0u;            // dwForwardPolicy
+  *(u32*)(r + 12) = 0x0100007Fu;  // dwForwardNextHop = 127.0.0.1
+  *(u32*)(r + 16) = 1u;           // dwForwardIfIndex = 1
+  *(u32*)(r + 20) = 4u;           // dwForwardType = remote
+  *(u32*)(r + 24) = 3u;           // dwForwardProto = netmgmt
+  *(u32*)(r + 36) = 1u;           // dwForwardMetric1
+  *(u32*)(r + 40) = 0xFFFFFFFFu;
+  *(u32*)(r + 44) = 0xFFFFFFFFu;
+  *(u32*)(r + 48) = 0xFFFFFFFFu;
+  *(u32*)(r + 52) = 0xFFFFFFFFu;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetUnicastIpAddressTable(u32 family, void** table) {
+  if (!table) return k_err_invalid_parameter;
+  if (family != 0 /* AF_UNSPEC */ && family != 2 /* AF_INET */ &&
+      family != 23 /* AF_INET6 */) {
+    return k_err_invalid_parameter;
+  }
+  // MIB_UNICASTIPADDRESS_ROW is 80 bytes (SOCKADDR_INET 28 + pad 4 + LUID 8 +
+  // IfIndex 4 + PrefixOrigin 4 + SuffixOrigin 4 + ValidLifetime 4 +
+  // PreferredLifetime 4 + OnLinkPrefixLength 1 + SkipAsSource 1 + pad 2 +
+  // DadState 4 + ScopeId 4 + CreationTimeStamp 8).
+  constexpr u32 k_row_sz = 80u;
+  const u32 count = (family == 0) ? 2u : 1u;
+  const u32 need = 8u + count * k_row_sz;
+  u8* buf = (u8*)calloc(1, need);
+  if (!buf) return 8u;
+  *(u32*)buf = count;
+  u32 idx = 0;
+  if (family == 0 || family == 2) {
+    u8* row = buf + 8u + idx * k_row_sz;
+    *(u16*)(row + 0) = 2;              // AF_INET
+    *(u32*)(row + 4) = 0x0100007Fu;    // 127.0.0.1
+    *(u64*)(row + 32) = loopback_luid();
+    *(u32*)(row + 40) = 1u;            // InterfaceIndex
+    *(u32*)(row + 44) = 1u;            // IpPrefixOriginManual
+    *(u32*)(row + 48) = 1u;            // IpSuffixOriginManual
+    *(u32*)(row + 52) = 0xFFFFFFFFu;   // ValidLifetime
+    *(u32*)(row + 56) = 0xFFFFFFFFu;   // PreferredLifetime
+    row[60] = 8u;                      // OnLinkPrefixLength (/8)
+    *(u32*)(row + 64) = 4u;            // IpDadStatePreferred
+    ++idx;
+  }
+  if (family == 0 || family == 23) {
+    u8* row = buf + 8u + idx * k_row_sz;
+    *(u16*)(row + 0) = 23;             // AF_INET6
+    row[23] = 1u;                      // ::1 (offset 8 + 15)
+    *(u64*)(row + 32) = loopback_luid();
+    *(u32*)(row + 40) = 1u;
+    *(u32*)(row + 44) = 1u;
+    *(u32*)(row + 48) = 1u;
+    *(u32*)(row + 52) = 0xFFFFFFFFu;
+    *(u32*)(row + 56) = 0xFFFFFFFFu;
+    row[60] = 128u;                    // /128
+    *(u32*)(row + 64) = 4u;            // IpDadStatePreferred
+    ++idx;
+  }
+  *table = buf;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetIpForwardTable2(u32 family, void** table) {
+  if (!table) return k_err_invalid_parameter;
+  if (family != 0 && family != 2 && family != 23) return k_err_invalid_parameter;
+  // MIB_IPFORWARD_ROW2 is 104 bytes.
+  constexpr u32 k_row_sz = 104u;
+  const u32 need = 8u + k_row_sz;
+  u8* buf = (u8*)calloc(1, need);
+  if (!buf) return 8u;
+  *(u32*)buf = 1u;
+  u8* row = buf + 8u;
+  *(u64*)(row + 0) = loopback_luid();
+  *(u32*)(row + 8) = 1u;               // InterfaceIndex
+  const u16 af = (family == 23) ? 23 : 2;
+  *(u16*)(row + 12) = af;              // DestinationPrefix.Prefix.si_family
+  *(u16*)(row + 44) = af;              // NextHop.si_family
+  if (af == 2) *(u32*)(row + 48) = 0x0100007Fu;
+  else row[44 + 8 + 15] = 1u;
+  *(u32*)(row + 76) = 1u;              // Metric
+  *(u32*)(row + 80) = 3u;              // Protocol = MIB_IPPROTO_NETMGMT
+  *(u32*)(row + 84) = 1u;              // Loopback = TRUE
+  *table = buf;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetTcpTable(void* table, u32* size, int order) {
+  (void)order;
+  if (!size) return k_err_invalid_parameter;
+  if (!table || *size < 4u) {
+    *size = 4u;
+    return 122u;  // ERROR_INSUFFICIENT_BUFFER
+  }
+  *(u32*)table = 0u;
+  *size = 4u;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetUdpTable(void* table, u32* size, int order) {
+  (void)order;
+  if (!size) return k_err_invalid_parameter;
+  if (!table || *size < 4u) {
+    *size = 4u;
+    return 122u;  // ERROR_INSUFFICIENT_BUFFER
+  }
+  *(u32*)table = 0u;
+  *size = 4u;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetIpStatisticsEx(void* stats, u32 family) {
+  if (!stats) return k_err_invalid_parameter;
+  if (family != 2 && family != 23) return k_err_invalid_parameter;
+  // MIB_IPSTATS is 92 bytes (23 DWORDs).
+  memset(stats, 0, 92);
+  u32* d = (u32*)stats;
+  d[0] = 2u;   // MIB_IP_NOT_FORWARDING
+  d[1] = 64u;  // dwDefaultTTL
+  d[19] = 1u;  // dwNumIf
+  d[20] = 1u;  // dwNumAddr
+  d[21] = 1u;  // dwNumRoutes
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetIpStatistics(void* stats) {
+  return iphlp_GetIpStatisticsEx(stats, 2 /* AF_INET */);
+}
+
+u32 TRT_GUEST_ABI iphlp_GetTcpStatisticsEx(void* stats, u32 family) {
+  if (!stats) return k_err_invalid_parameter;
+  if (family != 2 && family != 23) return k_err_invalid_parameter;
+  // MIB_TCPSTATS is 60 bytes (15 DWORDs).
+  memset(stats, 0, 60);
+  u32* d = (u32*)stats;
+  d[0] = 4u;           // MIB_TCP_RTO_VANJ
+  d[1] = 300u;         // dwRtoMin
+  d[2] = 120000u;      // dwRtoMax
+  d[3] = 0xFFFFFFFFu;  // dwMaxConn
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetTcpStatistics(void* stats) {
+  return iphlp_GetTcpStatisticsEx(stats, 2 /* AF_INET */);
+}
+
+u32 TRT_GUEST_ABI iphlp_GetUdpStatisticsEx(void* stats, u32 family) {
+  if (!stats) return k_err_invalid_parameter;
+  if (family != 2 && family != 23) return k_err_invalid_parameter;
+  // MIB_UDPSTATS is 20 bytes (5 DWORDs).
+  memset(stats, 0, 20);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetUdpStatistics(void* stats) {
+  return iphlp_GetUdpStatisticsEx(stats, 2 /* AF_INET */);
+}
+
+u32 TRT_GUEST_ABI iphlp_GetIcmpStatisticsEx(void* stats, u32 family) {
+  if (!stats) return k_err_invalid_parameter;
+  if (family != 2 && family != 23) return k_err_invalid_parameter;
+  // MIB_ICMP_EX is 2064 bytes (2 * (2 + 256) DWORDs).
+  memset(stats, 0, 2064);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetIcmpStatistics(void* stats) {
+  if (!stats) return k_err_invalid_parameter;
+  // MIB_ICMP is 104 bytes (2 * 13 DWORDs).
+  memset(stats, 0, 104);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetInterfaceInfo(void* table, u32* size) {
+  if (!size) return k_err_invalid_parameter;
+  // IP_INTERFACE_INFO: LONG NumAdapters (4) + IP_ADAPTER_INDEX_MAP (4 + 256 = 260).
+  constexpr u32 need = 4u + 260u;
+  if (!table || *size < need) {
+    *size = need;
+    return 122u;  // ERROR_INSUFFICIENT_BUFFER
+  }
+  memset(table, 0, need);
+  u8* p = (u8*)table;
+  *(u32*)(p + 0) = 1u;  // NumAdapters
+  *(u32*)(p + 4) = 1u;  // Adapter[0].Index
+  wide_from_ascii("\\DEVICE\\TCPIP_lo", (u16*)(p + 8), 128);
+  *size = need;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_GetPerAdapterInfo(u32 if_index, void* info, u32* size) {
+  if (!size) return k_err_invalid_parameter;
+  if (if_index != 1u) return k_err_no_data;
+  // IP_PER_ADAPTER_INFO (Win64): AutoconfigEnabled(4) + AutoconfigActive(4) +
+  // CurrentDnsServer(8) + DnsServerList(IP_ADDR_STRING = 48) = 64 bytes.
+  constexpr u32 need = 64u;
+  if (!info || *size < need) {
+    *size = need;
+    return 111u;  // ERROR_BUFFER_OVERFLOW
+  }
+  memset(info, 0, need);
+  *size = need;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_SendARP(u32 dest_ip, u32 src_ip, void* mac_addr,
+                                u32* phy_addr_len) {
+  (void)src_ip;
+  if (!mac_addr || !phy_addr_len) return k_err_invalid_parameter;
+  if (*phy_addr_len < 6u) {
+    *phy_addr_len = 6u;
+    return 122u;
+  }
+  if (dest_ip == 0x0100007Fu) {
+    memset(mac_addr, 0, 6);
+    *phy_addr_len = 6u;
+    return 0;
+  }
+  return 67u;  // ERROR_BAD_NET_NAME (no raw ARP on MSIX/console)
+}
+
+u32 TRT_GUEST_ABI iphlp_ConvertInterfaceLuidToGuid(const u64* luid, u8* guid) {
+  if (!luid || !guid) return k_err_invalid_parameter;
+  if (!luid_is_loopback(*luid)) return 2u;  // ERROR_FILE_NOT_FOUND
+  memcpy(guid, k_loopback_guid, 16);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_ConvertInterfaceGuidToLuid(const u8* guid, u64* luid) {
+  if (!guid || !luid) return k_err_invalid_parameter;
+  if (memcmp(guid, k_loopback_guid, 16) != 0) return 2u;
+  *luid = loopback_luid();
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_ConvertInterfaceLuidToAlias(const u64* luid, u16* alias,
+                                                    u32 len) {
+  if (!luid || !alias || len == 0) return k_err_invalid_parameter;
+  if (!luid_is_loopback(*luid)) return 2u;
+  constexpr const char* k_alias = "Loopback";
+  if (len < strlen(k_alias) + 1) return 122u;
+  wide_from_ascii(k_alias, alias, len);
+  return 0;
+}
+
+u32 TRT_GUEST_ABI iphlp_ConvertInterfaceAliasToLuid(const u16* alias,
+                                                    u64* luid) {
+  if (!alias || !luid) return k_err_invalid_parameter;
+  char a8[64];
+  size_t i = 0;
+  for (; alias[i] && i + 1 < sizeof(a8); ++i) a8[i] = (char)(alias[i] & 0x7F);
+  a8[i] = 0;
+  if (strcmp(a8, "Loopback") != 0 && strcmp(a8, "lo") != 0) return 2u;
+  *luid = loopback_luid();
+  return 0;
+}
+
+// ---- additional dnsapi.dll exports ---------------------------------------
+int TRT_GUEST_ABI dns_DnsNameCompare_A(const char* n1, const char* n2) {
+  return dns_cmp_ascii(n1, n2);
+}
+
+int TRT_GUEST_ABI dns_DnsNameCompare_W(const u16* n1, const u16* n2) {
+  return dns_cmp_wide(n1, n2);
+}
+
+int TRT_GUEST_ABI dns_DnsFlushResolverCache(void) { return 1; }
+
+int TRT_GUEST_ABI dns_DnsFlushResolverCacheEntry_A(const char* name) {
+  return (name && name[0]) ? 1 : 0;
+}
+
+int TRT_GUEST_ABI dns_DnsFlushResolverCacheEntry_W(const u16* name) {
+  return (name && name[0]) ? 1 : 0;
+}
+
+int TRT_GUEST_ABI dns_DnsFlushResolverCacheEntry_UTF8(const char* name) {
+  return (name && name[0]) ? 1 : 0;
+}
+
+u32 TRT_GUEST_ABI dns_DnsAcquireContextHandle_A(u32 flags, void* creds,
+                                                void** ctx) {
+  (void)flags; (void)creds;
+  if (!ctx) return k_err_invalid_parameter;
+  void* h = dns_ctx_alloc();
+  if (!h) return 8u;
+  *ctx = h;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI dns_DnsAcquireContextHandle_W(u32 flags, void* creds,
+                                                void** ctx) {
+  return dns_DnsAcquireContextHandle_A(flags, creds, ctx);
+}
+
+void TRT_GUEST_ABI dns_DnsReleaseContextHandle(void* ctx) {
+  if (ctx) dns_ctx_free(ctx);
+}
+
+int TRT_GUEST_ABI dns_DnsRecordCompare(const void* r1, const void* r2) {
+  if (!r1 || !r2) return 0;
+  const dns_record* a = (const dns_record*)r1;
+  const dns_record* b = (const dns_record*)r2;
+  if (a->type != b->type || a->data_len != b->data_len) return 0;
+  if (!dns_cmp_wide(a->name, b->name)) return 0;
+  if (a->type == 1 /* A */) return a->data.ipv4 == b->data.ipv4 ? 1 : 0;
+  if (a->type == 28 /* AAAA */)
+    return memcmp(a->data.ipv6, b->data.ipv6, 16) == 0 ? 1 : 0;
+  if (a->type == 5 /* CNAME */ || a->type == 12 /* PTR */)
+    return dns_cmp_wide(a->data.cname, b->data.cname);
+  return memcmp(&a->data, &b->data,
+                a->data_len < sizeof(a->data) ? a->data_len : sizeof(a->data)) == 0
+             ? 1
+             : 0;
+}
+
+void* TRT_GUEST_ABI dns_DnsRecordCopyEx(const void* rec, u32 char_in,
+                                        u32 char_out) {
+  (void)char_in; (void)char_out;
+  if (!rec) return nullptr;
+  const dns_record* in = (const dns_record*)rec;
+  dns_record* out = (dns_record*)calloc(1, sizeof(dns_record));
+  if (!out) return nullptr;
+  out->next = nullptr;
+  out->name = dup_wstr(in->name);
+  out->type = in->type;
+  out->data_len = in->data_len;
+  out->flags = in->flags;
+  out->ttl = in->ttl;
+  out->reserved = in->reserved;
+  if (in->type == 5 || in->type == 12) {
+    out->data.cname = dup_wstr(in->data.cname);
+  } else {
+    memcpy(&out->data, &in->data, sizeof(out->data));
+  }
+  return out;
+}
+
+void* TRT_GUEST_ABI dns_DnsRecordSetCopyEx(const void* rec, u32 char_in,
+                                           u32 char_out) {
+  const dns_record* cur = (const dns_record*)rec;
+  dns_record* head = nullptr;
+  dns_record* tail = nullptr;
+  while (cur) {
+    dns_record* copy = (dns_record*)dns_DnsRecordCopyEx(cur, char_in, char_out);
+    if (!copy) {
+      dns_DnsRecordListFree(head, 1);
+      return nullptr;
+    }
+    if (!head) head = copy;
+    else tail->next = copy;
+    tail = copy;
+    cur = cur->next;
+  }
+  return head;
+}
+
 int trt_bridge_register_iphlpapi(void) {
   static const trt_named_fn k_fns[] = {
       {"GetAdaptersInfo", (void*)&iphlp_GetAdaptersInfo},
@@ -753,6 +1280,35 @@ int trt_bridge_register_iphlpapi(void) {
       {"GetExtendedUdpTable", (void*)&iphlp_GetExtendedUdpTable},
       {"Icmp6CreateFile", (void*)&iphlp_Icmp6CreateFile},
       {"Icmp6SendEcho2", (void*)&iphlp_Icmp6SendEcho2},
+      {"NotifyIpInterfaceChange", (void*)&iphlp_NotifyIpInterfaceChange},
+      {"CancelMibChangeNotify2", (void*)&iphlp_CancelMibChangeNotify2},
+      {"NotifyUnicastIpAddressChange", (void*)&iphlp_NotifyUnicastIpAddressChange},
+      {"NotifyRouteChange2", (void*)&iphlp_NotifyRouteChange2},
+      {"GetNumberOfInterfaces", (void*)&iphlp_GetNumberOfInterfaces},
+      {"GetFriendlyIfIndex", (void*)&iphlp_GetFriendlyIfIndex},
+      {"if_indextoname", (void*)&iphlp_if_indextoname},
+      {"ConvertLengthToIpv4Mask", (void*)&iphlp_ConvertLengthToIpv4Mask},
+      {"ConvertIpv4MaskToLength", (void*)&iphlp_ConvertIpv4MaskToLength},
+      {"GetBestRoute", (void*)&iphlp_GetBestRoute},
+      {"GetUnicastIpAddressTable", (void*)&iphlp_GetUnicastIpAddressTable},
+      {"GetIpForwardTable2", (void*)&iphlp_GetIpForwardTable2},
+      {"GetTcpTable", (void*)&iphlp_GetTcpTable},
+      {"GetUdpTable", (void*)&iphlp_GetUdpTable},
+      {"GetIpStatistics", (void*)&iphlp_GetIpStatistics},
+      {"GetIpStatisticsEx", (void*)&iphlp_GetIpStatisticsEx},
+      {"GetTcpStatistics", (void*)&iphlp_GetTcpStatistics},
+      {"GetTcpStatisticsEx", (void*)&iphlp_GetTcpStatisticsEx},
+      {"GetUdpStatistics", (void*)&iphlp_GetUdpStatistics},
+      {"GetUdpStatisticsEx", (void*)&iphlp_GetUdpStatisticsEx},
+      {"GetIcmpStatistics", (void*)&iphlp_GetIcmpStatistics},
+      {"GetIcmpStatisticsEx", (void*)&iphlp_GetIcmpStatisticsEx},
+      {"GetInterfaceInfo", (void*)&iphlp_GetInterfaceInfo},
+      {"GetPerAdapterInfo", (void*)&iphlp_GetPerAdapterInfo},
+      {"SendARP", (void*)&iphlp_SendARP},
+      {"ConvertInterfaceLuidToGuid", (void*)&iphlp_ConvertInterfaceLuidToGuid},
+      {"ConvertInterfaceGuidToLuid", (void*)&iphlp_ConvertInterfaceGuidToLuid},
+      {"ConvertInterfaceLuidToAlias", (void*)&iphlp_ConvertInterfaceLuidToAlias},
+      {"ConvertInterfaceAliasToLuid", (void*)&iphlp_ConvertInterfaceAliasToLuid},
   };
   trt_module_register("iphlpapi.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
@@ -765,6 +1321,18 @@ int trt_bridge_register_iphlpapi(void) {
       {"DnsValidateName_A", (void*)&dns_DnsValidateName_A},
       {"DnsValidateName_UTF8", (void*)&dns_DnsValidateName_UTF8},
       {"DnsValidateName_W", (void*)&dns_DnsValidateName_W},
+      {"DnsNameCompare_A", (void*)&dns_DnsNameCompare_A},
+      {"DnsNameCompare_W", (void*)&dns_DnsNameCompare_W},
+      {"DnsFlushResolverCache", (void*)&dns_DnsFlushResolverCache},
+      {"DnsFlushResolverCacheEntry_A", (void*)&dns_DnsFlushResolverCacheEntry_A},
+      {"DnsFlushResolverCacheEntry_W", (void*)&dns_DnsFlushResolverCacheEntry_W},
+      {"DnsFlushResolverCacheEntry_UTF8", (void*)&dns_DnsFlushResolverCacheEntry_UTF8},
+      {"DnsAcquireContextHandle_A", (void*)&dns_DnsAcquireContextHandle_A},
+      {"DnsAcquireContextHandle_W", (void*)&dns_DnsAcquireContextHandle_W},
+      {"DnsReleaseContextHandle", (void*)&dns_DnsReleaseContextHandle},
+      {"DnsRecordCompare", (void*)&dns_DnsRecordCompare},
+      {"DnsRecordCopyEx", (void*)&dns_DnsRecordCopyEx},
+      {"DnsRecordSetCopyEx", (void*)&dns_DnsRecordSetCopyEx},
   };
   trt_module_register("dnsapi.dll", TRT_ROUTE_BUILTIN, k_dns_fns,
                       (int)(sizeof(k_dns_fns) / sizeof(k_dns_fns[0])));

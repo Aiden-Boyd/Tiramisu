@@ -323,6 +323,7 @@ PINNED: dict[str, tuple[str, int, int, str]] = {
     "u_memcmp": ("cdecl", 3, 0, "ICU unicode/ustring.h u_memcmp(const UChar*, const UChar*, int32_t)"),
     "u_memchr": ("cdecl", 3, 0, "ICU unicode/ustring.h u_memchr(const UChar*, UChar, int32_t)"),
     "ImmCreateContext": ("stdcall", 0, 0, "Windows SDK imm.h ImmCreateContext(void)"),
+    "ConvertIpv4MaskToLength": ("stdcall", 2, 0, "Windows SDK netioapi.h NETIOAPI_API ConvertIpv4MaskToLength(ULONG Mask, PUCHAR MaskLength)"),
     "ImmDestroyContext": ("stdcall", 1, 0, "Windows SDK imm.h ImmDestroyContext(HIMC)"),
     "D3DX10CreateFontW": (
         "stdcall", 12, 0, "Microsoft DirectX SDK d3dx10core.h (device, font fields, face name, output)"),

@@ -1486,6 +1486,111 @@ int TRT_GUEST_ABI winhttp_WinHttpWebSocketQueryCloseStatus(void* ws_h,
   return 1;
 }
 
+// ---- Proxy configuration & resolver (MSIX-safe direct mode) --------------
+int TRT_GUEST_ABI winhttp_WinHttpGetDefaultProxyConfiguration(void* info) {
+  if (!info) {
+    http_seterr(k_err_invalid_parameter);
+    return 0;
+  }
+  struct proxy_info {
+    u32 access;
+    u16* proxy;
+    u16* bypass;
+  };
+  struct proxy_info* pi = (struct proxy_info*)info;
+  pi->access = 1u;  // WINHTTP_ACCESS_TYPE_NO_PROXY
+  pi->proxy = nullptr;
+  pi->bypass = nullptr;
+  http_seterr(0);
+  return 1;
+}
+
+int TRT_GUEST_ABI winhttp_WinHttpSetDefaultProxyConfiguration(void* info) {
+  if (!info) {
+    http_seterr(k_err_invalid_parameter);
+    return 0;
+  }
+  http_seterr(0);
+  return 1;
+}
+
+u32 TRT_GUEST_ABI winhttp_WinHttpCreateProxyResolver(void* session,
+                                                     void** resolver) {
+  http_rec* s = http_rec_of(session);
+  if (!s || s->kind != 0 || !resolver) return k_err_invalid_parameter;
+  void* h = http_alloc(4);  // proxy resolver
+  http_rec* r = http_rec_of(h);
+  if (!r) return 8u;  // ERROR_NOT_ENOUGH_MEMORY
+  r->parent = session;
+  *resolver = h;
+  return 0;
+}
+
+u32 TRT_GUEST_ABI winhttp_WinHttpGetProxyForUrlEx(void* resolver,
+                                                  const u16* url,
+                                                  void* options,
+                                                  uintptr_t context) {
+  (void)options; (void)context;
+  http_rec* r = http_rec_of(resolver);
+  if (!r || r->kind != 4 || !url || !url[0]) return k_err_invalid_parameter;
+  // Direct MSIX mode: no WPAD/PAC auto-proxy; return ERROR_WINHTTP_AUTODETECTION_FAILED
+  // or succeed with direct entry via WinHttpGetProxyResult. Returning 0 (ERROR_SUCCESS)
+  // lets synchronous callers immediately call WinHttpGetProxyResult.
+  return 0;
+}
+
+// WINHTTP_PROXY_RESULT_ENTRY (Win64): fUseProxy(4), fBypass(4),
+// ProxyScheme(4), pad(4), pwszProxy(8), ProxyPort(2), pad(6) = 32 bytes.
+// WINHTTP_PROXY_RESULT (Win64): cEntries(4), pad(4), pEntries(8) = 16 bytes.
+u32 TRT_GUEST_ABI winhttp_WinHttpGetProxyResult(void* resolver, void* result) {
+  http_rec* r = http_rec_of(resolver);
+  if (!r || r->kind != 4 || !result) return k_err_invalid_parameter;
+  struct proxy_result_entry {
+    u32 fUseProxy;
+    u32 fBypass;
+    u32 ProxyScheme;
+    u32 _pad0;
+    u16* pwszProxy;
+    u16 ProxyPort;
+    u16 _pad1[3];
+  };
+  struct proxy_result {
+    u32 cEntries;
+    u32 _pad;
+    proxy_result_entry* pEntries;
+  };
+  proxy_result_entry* ent = (proxy_result_entry*)calloc(1, sizeof(*ent));
+  if (!ent) return 8u;
+  ent->fUseProxy = 0;  // direct connection
+  ent->fBypass = 1;
+  proxy_result* pr = (proxy_result*)result;
+  pr->cEntries = 1;
+  pr->pEntries = ent;
+  return 0;
+}
+
+void TRT_GUEST_ABI winhttp_WinHttpFreeProxyResult(void* result) {
+  if (!result) return;
+  struct proxy_result {
+    u32 cEntries;
+    u32 _pad;
+    void* pEntries;
+  };
+  proxy_result* pr = (proxy_result*)result;
+  if (pr->pEntries) {
+    free(pr->pEntries);
+    pr->pEntries = nullptr;
+  }
+  pr->cEntries = 0;
+}
+
+u32 TRT_GUEST_ABI winhttp_WinHttpResetAutoProxy(void* session, u32 flags) {
+  (void)flags;
+  http_rec* s = http_rec_of(session);
+  if (!s || s->kind != 0) return k_err_invalid_handle;
+  return 0;
+}
+
 int trt_bridge_register_winhttp(void) {
   static const trt_named_fn k_fns[] = {
       {"WinHttpOpen", (void*)&winhttp_WinHttpOpen},
@@ -1523,6 +1628,20 @@ int trt_bridge_register_winhttp(void) {
       {"WinHttpWebSocketShutdown", (void*)&winhttp_WinHttpWebSocketShutdown},
       {"WinHttpWebSocketQueryCloseStatus",
        (void*)&winhttp_WinHttpWebSocketQueryCloseStatus},
+      {"WinHttpGetDefaultProxyConfiguration",
+       (void*)&winhttp_WinHttpGetDefaultProxyConfiguration},
+      {"WinHttpSetDefaultProxyConfiguration",
+       (void*)&winhttp_WinHttpSetDefaultProxyConfiguration},
+      {"WinHttpCreateProxyResolver",
+       (void*)&winhttp_WinHttpCreateProxyResolver},
+      {"WinHttpGetProxyForUrlEx",
+       (void*)&winhttp_WinHttpGetProxyForUrlEx},
+      {"WinHttpGetProxyResult",
+       (void*)&winhttp_WinHttpGetProxyResult},
+      {"WinHttpFreeProxyResult",
+       (void*)&winhttp_WinHttpFreeProxyResult},
+      {"WinHttpResetAutoProxy",
+       (void*)&winhttp_WinHttpResetAutoProxy},
   };
   trt_module_register("winhttp.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

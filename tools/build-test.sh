@@ -1641,3 +1641,10 @@ clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_bink_gap.cpp "$out/libtrt.a" -
 "$out/test_bink_gap"
 clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_d3d12_harden.cpp "$out/libtrt.a" -lpthread   -o "$out/test_d3d12_harden"
 "$out/test_d3d12_harden"
+
+# --- 66. Wine networking POSIX-to-MSIX exports (ws2_32, iphlpapi, dnsapi,
+#         winhttp, wininet, wldap32). ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_wine_networking.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_wine_networking"
+"$out/test_wine_networking"

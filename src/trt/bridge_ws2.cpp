@@ -2977,36 +2977,469 @@ int TRT_GUEST_ABI ws2_WSAGetOverlappedResult(u64 s, void* lpOverlapped,
   return 0;  // FALSE
 }
 
-// WSAStringToAddressA: honest parse — dotted-quad IPv4 via inet_pton into the
-// guest sockaddr_in (family 2, port 0, network-order address); anything else
-// (IPv6 text, hostnames) fails WSAEINVAL like real Win32 without the parser.
+// WSADuplicateSocketW: mirrors WSADuplicateSocketA (single-process MSIX).
+i32 TRT_GUEST_ABI ws2_WSADuplicateSocketW(u64 s, u32 dwProcessId,
+                                          void* lpProtocolInfo) {
+  return ws2_WSADuplicateSocketA(s, dwProcessId, lpProtocolInfo);
+}
+
+// WSAStringToAddressA: full IPv4 (a.b.c.d[:port]) and IPv6
+// (addr, [addr]:port, addr%scope) parser into Win32 sockaddr_in / sockaddr_in6.
 i32 TRT_GUEST_ABI ws2_WSAStringToAddressA(const char* AddressString,
                                           i32 AddressFamily,
                                           const void* lpProtocolInfo,
                                           u8* lpAddress, i32* lpAddressLength) {
   (void)lpProtocolInfo;
-  if (!AddressString || !lpAddress || !lpAddressLength ||
-      *lpAddressLength < 16) {
-    set_wsa_err(k_wsa_einval);
-    return k_wsa_einval;
+  constexpr i32 k_wsa_efault_local = 10014;
+  if (!AddressString || !lpAddress || !lpAddressLength) {
+    set_wsa_err(k_wsa_efault_local);
+    return k_socket_error;
   }
-  if (AddressFamily != 2 /* AF_INET */) {
+  if (AddressFamily == 2 /* AF_INET */) {
+    if (*lpAddressLength < 16) {
+      *lpAddressLength = 16;
+      set_wsa_err(k_wsa_efault_local);
+      return k_socket_error;
+    }
+    char host[128];
+    u16 port = 0;
+    const char* colon = strchr(AddressString, ':');
+    if (colon) {
+      size_t hlen = (size_t)(colon - AddressString);
+      if (hlen == 0 || hlen >= sizeof(host)) {
+        set_wsa_err(k_wsa_einval);
+        return k_socket_error;
+      }
+      memcpy(host, AddressString, hlen);
+      host[hlen] = 0;
+      char* endp = nullptr;
+      unsigned long pval = strtoul(colon + 1, &endp, 10);
+      if (!endp || *endp != 0 || pval > 65535ul) {
+        set_wsa_err(k_wsa_einval);
+        return k_socket_error;
+      }
+      port = (u16)pval;
+    } else {
+      snprintf(host, sizeof(host), "%s", AddressString);
+    }
+    unsigned char bin[4];
+    if (::inet_pton(AF_INET, host, bin) != 1) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    memset(lpAddress, 0, 16);
+    u16 fam = 2;
+    u16 nport = htons(port);
+    memcpy(lpAddress, &fam, 2);
+    memcpy(lpAddress + 2, &nport, 2);
+    memcpy(lpAddress + 4, bin, 4);
+    *lpAddressLength = 16;
+    set_wsa_err(0);
+    return 0;
+  }
+  if (AddressFamily == 23 /* AF_INET6 */) {
+    if (*lpAddressLength < 28) {
+      *lpAddressLength = 28;
+      set_wsa_err(k_wsa_efault_local);
+      return k_socket_error;
+    }
+    char host[128];
+    u16 port = 0;
+    u32 scope = 0;
+    if (AddressString[0] == '[') {
+      const char* rb = strchr(AddressString + 1, ']');
+      if (!rb) {
+        set_wsa_err(k_wsa_einval);
+        return k_socket_error;
+      }
+      size_t hlen = (size_t)(rb - (AddressString + 1));
+      if (hlen == 0 || hlen >= sizeof(host)) {
+        set_wsa_err(k_wsa_einval);
+        return k_socket_error;
+      }
+      memcpy(host, AddressString + 1, hlen);
+      host[hlen] = 0;
+      if (rb[1] == ':') {
+        char* endp = nullptr;
+        unsigned long pval = strtoul(rb + 2, &endp, 10);
+        if (!endp || *endp != 0 || pval > 65535ul) {
+          set_wsa_err(k_wsa_einval);
+          return k_socket_error;
+        }
+        port = (u16)pval;
+      } else if (rb[1] != 0) {
+        set_wsa_err(k_wsa_einval);
+        return k_socket_error;
+      }
+    } else {
+      snprintf(host, sizeof(host), "%s", AddressString);
+    }
+    char* pct = strchr(host, '%');
+    if (pct) {
+      *pct = 0;
+      scope = (u32)strtoul(pct + 1, nullptr, 10);
+    }
+    unsigned char bin6[16];
+    if (::inet_pton(AF_INET6, host, bin6) != 1) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    memset(lpAddress, 0, 28);
+    u16 fam = 23;
+    u16 nport = htons(port);
+    memcpy(lpAddress, &fam, 2);
+    memcpy(lpAddress + 2, &nport, 2);
+    memcpy(lpAddress + 8, bin6, 16);
+    memcpy(lpAddress + 24, &scope, 4);
+    *lpAddressLength = 28;
+    set_wsa_err(0);
+    return 0;
+  }
+  set_wsa_err(k_wsa_eafnosupport);
+  return k_socket_error;
+}
+
+i32 TRT_GUEST_ABI ws2_WSAStringToAddressW(const u16* AddressString,
+                                          i32 AddressFamily,
+                                          const void* lpProtocolInfo,
+                                          u8* lpAddress, i32* lpAddressLength) {
+  if (!AddressString) {
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  char narrow[160];
+  size_t i = 0;
+  while (AddressString[i] && i + 1 < sizeof(narrow)) {
+    narrow[i] = (char)(AddressString[i] & 0x7F);
+    ++i;
+  }
+  narrow[i] = 0;
+  return ws2_WSAStringToAddressA(narrow, AddressFamily, lpProtocolInfo,
+                                 lpAddress, lpAddressLength);
+}
+
+i32 TRT_GUEST_ABI ws2_WSAAddressToStringA(const u8* lpsaAddress,
+                                          u32 dwAddressLength,
+                                          const void* lpProtocolInfo,
+                                          char* lpszAddressString,
+                                          u32* lpdwAddressStringLength) {
+  (void)lpProtocolInfo;
+  constexpr i32 k_wsa_efault_local = 10014;
+  if (!lpsaAddress || !lpdwAddressStringLength || dwAddressLength < 2) {
+    set_wsa_err(k_wsa_efault_local);
+    return k_socket_error;
+  }
+  u16 fam = 0;
+  memcpy(&fam, lpsaAddress, 2);
+  char out[128];
+  out[0] = 0;
+  if (fam == 2 /* AF_INET */) {
+    if (dwAddressLength < 16) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    char ip[INET_ADDRSTRLEN];
+    if (!::inet_ntop(AF_INET, lpsaAddress + 4, ip, sizeof(ip))) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    u16 nport = 0;
+    memcpy(&nport, lpsaAddress + 2, 2);
+    u16 port = ntohs(nport);
+    if (port)
+      snprintf(out, sizeof(out), "%s:%u", ip, (unsigned)port);
+    else
+      snprintf(out, sizeof(out), "%s", ip);
+  } else if (fam == 23 /* AF_INET6 */) {
+    if (dwAddressLength < 28) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    char ip6[INET6_ADDRSTRLEN];
+    if (!::inet_ntop(AF_INET6, lpsaAddress + 8, ip6, sizeof(ip6))) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    u16 nport = 0;
+    memcpy(&nport, lpsaAddress + 2, 2);
+    u16 port = ntohs(nport);
+    u32 scope = 0;
+    memcpy(&scope, lpsaAddress + 24, 4);
+    if (port && scope)
+      snprintf(out, sizeof(out), "[%s%%%u]:%u", ip6, (unsigned)scope,
+               (unsigned)port);
+    else if (port)
+      snprintf(out, sizeof(out), "[%s]:%u", ip6, (unsigned)port);
+    else if (scope)
+      snprintf(out, sizeof(out), "%s%%%u", ip6, (unsigned)scope);
+    else
+      snprintf(out, sizeof(out), "%s", ip6);
+  } else {
     set_wsa_err(k_wsa_eafnosupport);
-    return k_wsa_eafnosupport;
+    return k_socket_error;
   }
-  unsigned char bin[4];
-  if (::inet_pton(AF_INET, AddressString, bin) != 1) {
-    set_wsa_err(k_wsa_einval);
-    return k_wsa_einval;
+  u32 need = (u32)strlen(out) + 1;
+  if (!lpszAddressString || *lpdwAddressStringLength < need) {
+    *lpdwAddressStringLength = need;
+    set_wsa_err(k_wsa_efault_local);
+    return k_socket_error;
   }
-  memset(lpAddress, 0, 16);
-  u16 fam = 2;
-  memcpy(lpAddress, &fam, 2);          // sin_family
-  // sin_port stays 0; sin_addr at offset 4, network order
-  memcpy(lpAddress + 4, bin, 4);
-  *lpAddressLength = 16;
+  memcpy(lpszAddressString, out, need);
+  *lpdwAddressStringLength = need;
   set_wsa_err(0);
   return 0;
+}
+
+i32 TRT_GUEST_ABI ws2_WSAAddressToStringW(const u8* lpsaAddress,
+                                          u32 dwAddressLength,
+                                          const void* lpProtocolInfo,
+                                          u16* lpszAddressString,
+                                          u32* lpdwAddressStringLength) {
+  if (!lpdwAddressStringLength) {
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  char narrow[128];
+  u32 nlen = (u32)sizeof(narrow);
+  i32 rc = ws2_WSAAddressToStringA(lpsaAddress, dwAddressLength, lpProtocolInfo,
+                                   narrow, &nlen);
+  if (rc != 0) return rc;
+  if (!lpszAddressString || *lpdwAddressStringLength < nlen) {
+    *lpdwAddressStringLength = nlen;
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  for (u32 i = 0; i < nlen; ++i) lpszAddressString[i] = (u16)(u8)narrow[i];
+  *lpdwAddressStringLength = nlen;
+  set_wsa_err(0);
+  return 0;
+}
+
+i32 TRT_GUEST_ABI ws2_WSASendTo(u64 s, const win64_wsabuf* bufs, u32 count,
+                                u32* sent, u32 flags, const u8* to, i32 tolen,
+                                void* ov, void* comp) {
+  (void)ov; (void)comp;
+  int fd = sock_to_fd(s);
+  if (fd < 0) { set_wsa_err(k_wsa_enotsock); return k_socket_error; }
+  if (!bufs || count == 0 || count > 1024) {
+    set_wsa_err(k_wsa_einval);
+    return k_socket_error;
+  }
+  struct iovec iov[64];
+  const u32 n = count < 64 ? count : 64;
+  for (u32 i = 0; i < n; ++i) {
+    iov[i].iov_base = bufs[i].buf;
+    iov[i].iov_len = bufs[i].len;
+  }
+  struct sockaddr_storage ss;
+  socklen_t sslen = 0;
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  if (to && tolen > 0) {
+    if (!sockaddr_win_to_posix(to, tolen, &ss, &sslen)) {
+      set_wsa_err(k_wsa_einval);
+      return k_socket_error;
+    }
+    msg.msg_name = &ss;
+    msg.msg_namelen = sslen;
+  }
+  msg.msg_iov = iov;
+  msg.msg_iovlen = n;
+  ssize_t r = ::sendmsg(fd, &msg, (int)flags);
+  if (r < 0) { set_wsa_err(errno_to_wsa(errno)); return k_socket_error; }
+  if (sent) *sent = (u32)r;
+  set_wsa_err(0);
+  return 0;
+}
+
+i32 TRT_GUEST_ABI ws2_WSARecvDisconnect(u64 s, void* in_data) {
+  (void)in_data;
+  int fd = sock_to_fd(s);
+  if (fd < 0) { set_wsa_err(k_wsa_enotsock); return k_socket_error; }
+  if (::shutdown(fd, SHUT_RD) != 0) {
+    set_wsa_err(errno_to_wsa(errno));
+    return k_socket_error;
+  }
+  set_wsa_err(0);
+  return 0;
+}
+
+u64 TRT_GUEST_ABI ws2_WSAAccept(u64 s, u8* addr, i32* addrlen,
+                                void* lpfnCondition, uintptr_t dwCallbackData) {
+  (void)lpfnCondition;
+  (void)dwCallbackData;
+  return ws2_accept(s, addr, addrlen);
+}
+
+i32 TRT_GUEST_ABI ws2_GetHostNameW(u16* name, i32 namelen) {
+  if (!name || namelen <= 0) {
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  char buf[256];
+  if (::gethostname(buf, sizeof(buf) - 1) != 0) {
+    set_wsa_err(errno_to_wsa(errno));
+    return k_socket_error;
+  }
+  buf[sizeof(buf) - 1] = 0;
+  size_t len = strlen(buf);
+  if ((i32)(len + 1) > namelen) {
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  for (size_t i = 0; i <= len; ++i) name[i] = (u16)(u8)buf[i];
+  set_wsa_err(0);
+  return 0;
+}
+
+// GetAddrInfoExA / FreeAddrInfoEx: synchronous wrapper over getaddrinfo.
+i32 TRT_GUEST_ABI ws2_GetAddrInfoExA(const char* pName,
+                                     const char* pServiceName,
+                                     u32 dwNameSpace, void* lpNspId,
+                                     const win64_addrinfo_exw* hints,
+                                     win64_addrinfo_exw** ppResult,
+                                     void* timeout, win64_overlapped* lpOverlapped,
+                                     void* lpCompletionRoutine,
+                                     void** lpNameHandle) {
+  (void)dwNameSpace; (void)lpNspId; (void)timeout;
+  (void)lpOverlapped; (void)lpCompletionRoutine;
+  if (lpNameHandle) *lpNameHandle = nullptr;
+  if (!ppResult) { set_wsa_err(k_wsa_einval); return k_wsa_einval; }
+  *ppResult = nullptr;
+  u16 wname[256];
+  u16 wserv[64];
+  const u16* wn = nullptr;
+  const u16* ws = nullptr;
+  if (pName) {
+    size_t i = 0;
+    for (; pName[i] && i + 1 < 256; ++i) wname[i] = (u16)(u8)pName[i];
+    wname[i] = 0;
+    wn = wname;
+  }
+  if (pServiceName) {
+    size_t i = 0;
+    for (; pServiceName[i] && i + 1 < 64; ++i) wserv[i] = (u16)(u8)pServiceName[i];
+    wserv[i] = 0;
+    ws = wserv;
+  }
+  return ws2_GetAddrInfoExW(wn, ws, dwNameSpace, lpNspId, hints, ppResult,
+                            timeout, lpOverlapped, lpCompletionRoutine,
+                            lpNameHandle);
+}
+
+void TRT_GUEST_ABI ws2_FreeAddrInfoEx(win64_addrinfo_exw* ai) {
+  ws2_FreeAddrInfoExW(ai);
+}
+
+// WSAEnumProtocolsA / W: enumerate standard IPv4/IPv6 TCP & UDP providers.
+namespace {
+struct ws2_proto_spec {
+  i32 family;
+  i32 socktype;
+  i32 protocol;
+  i32 min_addr;
+  i32 max_addr;
+  u32 service_flags;
+  u32 msg_size;
+  const char* name;
+};
+constexpr ws2_proto_spec k_ws2_enum_protos[4] = {
+    {2,  1, 6,  16, 16, 0x00020066u, 0u,     "MSAFD Tcpip [TCP/IP]"},
+    {2,  2, 17, 16, 16, 0x00020209u, 65507u, "MSAFD Tcpip [UDP/IP]"},
+    {23, 1, 6,  28, 28, 0x00020066u, 0u,     "MSAFD Tcpip [TCP/IPv6]"},
+    {23, 2, 17, 28, 28, 0x00020209u, 65507u, "MSAFD Tcpip [UDP/IPv6]"},
+};
+bool proto_matches_filter(const i32* filter, i32 proto) {
+  if (!filter) return true;
+  for (int i = 0; filter[i] != 0 && i < 64; ++i) {
+    if (filter[i] == proto) return true;
+  }
+  return false;
+}
+void fill_proto_common(u8* dst, const ws2_proto_spec& sp, u32 catalog_id) {
+  *(u32*)(dst + 0)  = sp.service_flags;  // dwServiceFlags1
+  *(u32*)(dst + 4)  = 0;                 // dwServiceFlags2
+  *(u32*)(dst + 8)  = 0;                 // dwServiceFlags3
+  *(u32*)(dst + 12) = 0;                 // dwServiceFlags4
+  *(u32*)(dst + 16) = 2;                 // dwProviderFlags (PFL_MATCHES_PROTOCOL_ZERO)
+  *(u32*)(dst + 36) = catalog_id;        // dwCatalogEntryId
+  *(i32*)(dst + 40) = 1;                 // ProtocolChain.ChainLen = BASE_PROTOCOL
+  *(i32*)(dst + 72) = 2;                 // iVersion
+  *(i32*)(dst + 76) = sp.family;         // iAddressFamily
+  *(i32*)(dst + 80) = sp.max_addr;       // iMaxSockAddr
+  *(i32*)(dst + 84) = sp.min_addr;       // iMinSockAddr
+  *(i32*)(dst + 88) = sp.socktype;       // iSocketType
+  *(i32*)(dst + 92) = sp.protocol;       // iProtocol
+  *(i32*)(dst + 96) = 0;                 // iProtocolMaxOffset
+  *(i32*)(dst + 100) = 0;                // iNetworkByteOrder (BIGENDIAN)
+  *(i32*)(dst + 104) = 0;                // iSecurityScheme
+  *(u32*)(dst + 108) = sp.msg_size;      // dwMessageSize
+  *(u32*)(dst + 112) = 0;                // dwProviderReserved
+}
+}  // namespace
+
+i32 TRT_GUEST_ABI ws2_WSAEnumProtocolsA(const i32* lpiProtocols,
+                                        void* lpProtocolBuffer,
+                                        u32* lpdwBufferLength) {
+  if (!lpdwBufferLength) {
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  constexpr u32 k_entry_size = 372u;  // sizeof(WSAPROTOCOL_INFOA)
+  u32 count = 0;
+  for (int i = 0; i < 4; ++i)
+    if (proto_matches_filter(lpiProtocols, k_ws2_enum_protos[i].protocol)) ++count;
+  const u32 need = count * k_entry_size;
+  if (!lpProtocolBuffer || *lpdwBufferLength < need) {
+    *lpdwBufferLength = need;
+    set_wsa_err(10055 /* WSAENOBUFS */);
+    return k_socket_error;
+  }
+  memset(lpProtocolBuffer, 0, need);
+  u32 idx = 0;
+  for (int i = 0; i < 4; ++i) {
+    if (!proto_matches_filter(lpiProtocols, k_ws2_enum_protos[i].protocol)) continue;
+    u8* dst = (u8*)lpProtocolBuffer + idx * k_entry_size;
+    fill_proto_common(dst, k_ws2_enum_protos[i], 1001u + (u32)i);
+    snprintf((char*)(dst + 116), 256, "%s", k_ws2_enum_protos[i].name);
+    ++idx;
+  }
+  *lpdwBufferLength = need;
+  set_wsa_err(0);
+  return (i32)count;
+}
+
+i32 TRT_GUEST_ABI ws2_WSAEnumProtocolsW(const i32* lpiProtocols,
+                                        void* lpProtocolBuffer,
+                                        u32* lpdwBufferLength) {
+  if (!lpdwBufferLength) {
+    set_wsa_err(10014 /* WSAEFAULT */);
+    return k_socket_error;
+  }
+  constexpr u32 k_entry_size = 628u;  // sizeof(WSAPROTOCOL_INFOW)
+  u32 count = 0;
+  for (int i = 0; i < 4; ++i)
+    if (proto_matches_filter(lpiProtocols, k_ws2_enum_protos[i].protocol)) ++count;
+  const u32 need = count * k_entry_size;
+  if (!lpProtocolBuffer || *lpdwBufferLength < need) {
+    *lpdwBufferLength = need;
+    set_wsa_err(10055 /* WSAENOBUFS */);
+    return k_socket_error;
+  }
+  memset(lpProtocolBuffer, 0, need);
+  u32 idx = 0;
+  for (int i = 0; i < 4; ++i) {
+    if (!proto_matches_filter(lpiProtocols, k_ws2_enum_protos[i].protocol)) continue;
+    u8* dst = (u8*)lpProtocolBuffer + idx * k_entry_size;
+    fill_proto_common(dst, k_ws2_enum_protos[i], 1001u + (u32)i);
+    u16* wname = (u16*)(dst + 116);
+    const char* s = k_ws2_enum_protos[i].name;
+    for (size_t j = 0; s[j] && j < 255; ++j) wname[j] = (u16)(u8)s[j];
+    ++idx;
+  }
+  *lpdwBufferLength = need;
+  set_wsa_err(0);
+  return (i32)count;
 }
 
 i32 TRT_GUEST_ABI ws2_WSARecvFrom(u64 s, const win64_wsabuf* bufs, u32 count,
@@ -3083,8 +3516,21 @@ const trt_named_fn k_ws2_extra_fns[] = {
     {"getservbyname",            (void*)&ws2_getservbyname},
     {"getservbyport",            (void*)&ws2_getservbyport},
     {"WSADuplicateSocketA",      (void*)&ws2_WSADuplicateSocketA},
+    {"WSADuplicateSocketW",      (void*)&ws2_WSADuplicateSocketW},
     {"WSAGetOverlappedResult",   (void*)&ws2_WSAGetOverlappedResult},
     {"WSAStringToAddressA",      (void*)&ws2_WSAStringToAddressA},
+    {"WSAStringToAddressW",      (void*)&ws2_WSAStringToAddressW},
+    {"WSAAddressToStringA",      (void*)&ws2_WSAAddressToStringA},
+    {"WSAAddressToStringW",      (void*)&ws2_WSAAddressToStringW},
+    {"WSASendTo",                (void*)&ws2_WSASendTo},
+    {"WSARecvDisconnect",        (void*)&ws2_WSARecvDisconnect},
+    {"WSAAccept",                (void*)&ws2_WSAAccept},
+    {"GetHostNameW",             (void*)&ws2_GetHostNameW},
+    {"GetAddrInfoExA",           (void*)&ws2_GetAddrInfoExA},
+    {"FreeAddrInfoEx",           (void*)&ws2_FreeAddrInfoEx},
+    {"FreeAddrInfoExA",          (void*)&ws2_FreeAddrInfoEx},
+    {"WSAEnumProtocolsA",        (void*)&ws2_WSAEnumProtocolsA},
+    {"WSAEnumProtocolsW",        (void*)&ws2_WSAEnumProtocolsW},
 };
 #endif
 

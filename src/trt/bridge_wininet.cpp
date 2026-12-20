@@ -2003,6 +2003,266 @@ int TRT_GUEST_ABI wininet_InternetFindNextFileA(void* /*h*/, void* /*data*/) {
   return 0;
 }
 
+// ---- Additional WinINet W-variants, URL/time/cache/dial helpers ----------
+int TRT_GUEST_ABI wininet_InternetCreateUrlW(void* comp, u32 flags, u16* out,
+                                             u32* out_len) {
+  (void)flags;
+  if (!comp || !out_len) {
+    inet_seterr(k_err_invalid_parameter, "InternetCreateUrlW: bad args");
+    return 0;
+  }
+  struct url_comp_w_local {
+    u32 dwStructSize;
+    u32 _pad0;
+    u16* lpszScheme;
+    u32 dwSchemeLength;
+    u32 nScheme;
+    u16* lpszHostName;
+    u32 dwHostNameLength;
+    u16 nPort;
+    u16 _pad1;
+    u16* lpszUserName;
+    u32 dwUserNameLength;
+    u32 _pad2;
+    u16* lpszPassword;
+    u32 dwPasswordLength;
+    u32 _pad3;
+    u16* lpszUrlPath;
+    u32 dwUrlPathLength;
+    u32 _pad4;
+    u16* lpszExtraInfo;
+    u32 dwExtraInfoLength;
+  };
+  url_comp_w_local* c = (url_comp_w_local*)comp;
+  if (c->dwStructSize < sizeof(*c)) {
+    inet_seterr(k_err_invalid_parameter, "InternetCreateUrlW: bad struct");
+    return 0;
+  }
+  struct trt_url_parts p;
+  memset(&p, 0, sizeof(p));
+  if (c->lpszScheme) w2a(c->lpszScheme, p.scheme, sizeof(p.scheme));
+  if (c->lpszHostName) w2a(c->lpszHostName, p.host, sizeof(p.host));
+  if (c->lpszUserName) w2a(c->lpszUserName, p.user, sizeof(p.user));
+  if (c->lpszPassword) w2a(c->lpszPassword, p.pass, sizeof(p.pass));
+  if (c->lpszUrlPath) w2a(c->lpszUrlPath, p.path, sizeof(p.path));
+  if (c->lpszExtraInfo) {
+    char extra[512];
+    w2a(c->lpszExtraInfo, extra, sizeof(extra));
+    size_t plen = strlen(p.path);
+    snprintf(p.path + plen, sizeof(p.path) - plen, "%s", extra);
+  }
+  p.port = c->nPort;
+  if (p.scheme[0] == 0) snprintf(p.scheme, sizeof(p.scheme), "http");
+  if (p.port == 0) p.port = strcmp(p.scheme, "https") == 0 ? 443 : 80;
+  p.is_https = strcmp(p.scheme, "https") == 0;
+  char tmp[1408];
+  if (trt_url_create(&p, tmp, sizeof(tmp)) != TRT_HTTP_E_OK) {
+    inet_seterr(k_err_invalid_parameter, "InternetCreateUrlW: bad components");
+    return 0;
+  }
+  u32 need = (u32)strlen(tmp) + 1;
+  if (!out || *out_len < need) {
+    *out_len = need;
+    inet_seterr(k_err_insufficient_buffer, "InternetCreateUrlW buffer too small");
+    return 0;
+  }
+  a2w(tmp, out, need);
+  *out_len = need - 1;
+  inet_seterr(0, nullptr);
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_InternetCombineUrlW(const u16* base,
+                                              const u16* relative, u16* out,
+                                              u32* out_len, u32 flags) {
+  if (!base || !relative || !out_len) {
+    inet_seterr(k_err_invalid_parameter, "InternetCombineUrlW: bad args");
+    return 0;
+  }
+  char base_a[1024], rel_a[1024], out_a[1408];
+  w2a(base, base_a, sizeof(base_a));
+  w2a(relative, rel_a, sizeof(rel_a));
+  u32 olen = (u32)sizeof(out_a);
+  if (!wininet_InternetCombineUrlA(base_a, rel_a, out_a, &olen, flags)) {
+    return 0;
+  }
+  u32 need = (u32)strlen(out_a) + 1;
+  if (!out || *out_len < need) {
+    *out_len = need;
+    inet_seterr(k_err_insufficient_buffer, "InternetCombineUrlW buffer too small");
+    return 0;
+  }
+  a2w(out_a, out, need);
+  *out_len = need - 1;
+  inet_seterr(0, nullptr);
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_HttpSendRequestExW(void* req, void* in_v, void* out_v,
+                                             u32 flags, uintptr_t ctx) {
+  (void)out_v; (void)flags; (void)ctx;
+  inet_rec* r = inet_rec_of(req);
+  if (!r || r->kind != 2) {
+    inet_seterr(k_err_invalid_handle, "HttpSendRequestExW: bad handle");
+    return 0;
+  }
+  struct inet_buffers_w {
+    u32 dwStructSize;
+    u32 _pad0;
+    void* Next;
+    const u16* lpszHeader;
+    u32 dwHeadersLength;
+    u32 dwHeadersTotal;
+    void* lpvBuffer;
+    u32 dwBufferLength;
+    u32 dwBufferTotal;
+    u32 dwOffsetLow;
+    u32 dwOffsetHigh;
+  };
+  inet_buffers_w* in = (inet_buffers_w*)in_v;
+  if (in) {
+    if (in->lpszHeader && in->dwHeadersLength > 0) {
+      if (!wininet_HttpAddRequestHeadersW(req, in->lpszHeader,
+                                          in->dwHeadersLength, 0))
+        return 0;
+    }
+    if (in->lpvBuffer && in->dwBufferLength > 0) {
+      if (!body_append(r, in->lpvBuffer, in->dwBufferLength)) {
+        inet_seterr(k_err_cannot_connect, "out of memory for request body");
+        return 0;
+      }
+    }
+  }
+  inet_seterr(0, nullptr);
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_InternetTimeFromSystemTimeW(
+    const struct sys_time* st, u32 fmt, u16* out, u32 out_bytes) {
+  char narrow[64];
+  u32 nlen = (u32)sizeof(narrow);
+  if (!wininet_InternetTimeFromSystemTime(st, fmt, narrow, &nlen)) {
+    return 0;
+  }
+  u32 need_chars = (u32)strlen(narrow) + 1;
+  if (!out || out_bytes < need_chars * 2u) {
+    inet_seterr(k_err_insufficient_buffer,
+                "InternetTimeFromSystemTimeW buffer too small");
+    return 0;
+  }
+  a2w(narrow, out, need_chars);
+  inet_seterr(0, nullptr);
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_InternetTimeToSystemTimeW(const u16* str,
+                                                    struct sys_time* st,
+                                                    u32 reserved) {
+  if (!str || !st) {
+    inet_seterr(k_err_invalid_parameter, "InternetTimeToSystemTimeW: bad args");
+    return 0;
+  }
+  char narrow[128];
+  w2a(str, narrow, sizeof(narrow));
+  return wininet_InternetTimeToSystemTime(narrow, st, reserved);
+}
+
+u32 TRT_GUEST_ABI wininet_InternetSetFilePointer(void* file, i32 dist,
+                                                 void* dist_hi, u32 method,
+                                                 uintptr_t ctx) {
+  (void)dist; (void)dist_hi; (void)method; (void)ctx;
+  inet_rec* r = inet_rec_of(file);
+  if (!r) {
+    inet_seterr(k_err_invalid_handle, "InternetSetFilePointer: bad handle");
+    return 0xFFFFFFFFu;
+  }
+  inet_seterr(0, nullptr);
+  return 0u;
+}
+
+u32 TRT_GUEST_ABI wininet_InternetConfirmZoneCrossingA(void* hwnd,
+                                                       const char* url_prev,
+                                                       const char* url_new,
+                                                       int post) {
+  (void)hwnd; (void)url_prev; (void)url_new; (void)post;
+  return 0u;  // ERROR_SUCCESS
+}
+
+u32 TRT_GUEST_ABI wininet_InternetConfirmZoneCrossingW(void* hwnd,
+                                                       const u16* url_prev,
+                                                       const u16* url_new,
+                                                       int post) {
+  (void)hwnd; (void)url_prev; (void)url_new; (void)post;
+  return 0u;
+}
+
+u32 TRT_GUEST_ABI wininet_InternetErrorDlg(void* hwnd, void* req, u32 err,
+                                           u32 flags, void** data) {
+  (void)hwnd; (void)req; (void)err; (void)flags; (void)data;
+  return 0u;  // ERROR_SUCCESS (no modal UI in MSIX)
+}
+
+int TRT_GUEST_ABI wininet_InternetAutodial(u32 flags, void* hwnd) {
+  (void)flags; (void)hwnd;
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_InternetAutodialHangup(u32 reserved) {
+  (void)reserved;
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_InternetLockRequestFile(void* req, void** lock_h) {
+  inet_rec* r = inet_rec_of(req);
+  if (!r || !lock_h) {
+    inet_seterr(k_err_invalid_handle, "InternetLockRequestFile: bad handle");
+    return 0;
+  }
+  *lock_h = req;
+  inet_seterr(0, nullptr);
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_InternetUnlockRequestFile(void* lock_h) {
+  if (!inet_rec_of(lock_h)) {
+    inet_seterr(k_err_invalid_handle, "InternetUnlockRequestFile: bad handle");
+    return 0;
+  }
+  inet_seterr(0, nullptr);
+  return 1;
+}
+
+int TRT_GUEST_ABI wininet_DeleteUrlCacheEntryA(const char* url) {
+  (void)url;
+  inet_seterr(2u /* ERROR_FILE_NOT_FOUND */, "URL cache empty");
+  return 0;
+}
+
+int TRT_GUEST_ABI wininet_DeleteUrlCacheEntryW(const u16* url) {
+  (void)url;
+  inet_seterr(2u /* ERROR_FILE_NOT_FOUND */, "URL cache empty");
+  return 0;
+}
+
+int TRT_GUEST_ABI wininet_GetUrlCacheEntryInfoA(const char* url, void* info,
+                                                u32* info_len) {
+  (void)url; (void)info; (void)info_len;
+  inet_seterr(2u /* ERROR_FILE_NOT_FOUND */, "URL cache empty");
+  return 0;
+}
+
+int TRT_GUEST_ABI wininet_GetUrlCacheEntryInfoW(const u16* url, void* info,
+                                                u32* info_len) {
+  (void)url; (void)info; (void)info_len;
+  inet_seterr(2u /* ERROR_FILE_NOT_FOUND */, "URL cache empty");
+  return 0;
+}
+
+int TRT_GUEST_ABI wininet_FindCloseUrlCache(void* enum_h) {
+  (void)enum_h;
+  return 1;
+}
+
 int trt_bridge_register_wininet(void) {
   static const trt_named_fn k_fns[] = {
       {"InternetOpenW", (void*)&wininet_InternetOpenW},
@@ -2068,6 +2328,28 @@ int trt_bridge_register_wininet(void) {
       {"FtpPutFileA", (void*)&wininet_FtpPutFileA},
       {"FtpFindFirstFileA", (void*)&wininet_FtpFindFirstFileA},
       {"InternetFindNextFileA", (void*)&wininet_InternetFindNextFileA},
+      {"InternetCreateUrlW", (void*)&wininet_InternetCreateUrlW},
+      {"InternetCombineUrlW", (void*)&wininet_InternetCombineUrlW},
+      {"HttpSendRequestExW", (void*)&wininet_HttpSendRequestExW},
+      {"InternetTimeFromSystemTimeA", (void*)&wininet_InternetTimeFromSystemTime},
+      {"InternetTimeFromSystemTimeW", (void*)&wininet_InternetTimeFromSystemTimeW},
+      {"InternetTimeToSystemTimeA", (void*)&wininet_InternetTimeToSystemTime},
+      {"InternetTimeToSystemTimeW", (void*)&wininet_InternetTimeToSystemTimeW},
+      {"InternetSetFilePointer", (void*)&wininet_InternetSetFilePointer},
+      {"InternetConfirmZoneCrossing", (void*)&wininet_InternetConfirmZoneCrossingA},
+      {"InternetConfirmZoneCrossingA", (void*)&wininet_InternetConfirmZoneCrossingA},
+      {"InternetConfirmZoneCrossingW", (void*)&wininet_InternetConfirmZoneCrossingW},
+      {"InternetErrorDlg", (void*)&wininet_InternetErrorDlg},
+      {"InternetAutodial", (void*)&wininet_InternetAutodial},
+      {"InternetAutodialHangup", (void*)&wininet_InternetAutodialHangup},
+      {"InternetLockRequestFile", (void*)&wininet_InternetLockRequestFile},
+      {"InternetUnlockRequestFile", (void*)&wininet_InternetUnlockRequestFile},
+      {"DeleteUrlCacheEntry", (void*)&wininet_DeleteUrlCacheEntryA},
+      {"DeleteUrlCacheEntryA", (void*)&wininet_DeleteUrlCacheEntryA},
+      {"DeleteUrlCacheEntryW", (void*)&wininet_DeleteUrlCacheEntryW},
+      {"GetUrlCacheEntryInfoA", (void*)&wininet_GetUrlCacheEntryInfoA},
+      {"GetUrlCacheEntryInfoW", (void*)&wininet_GetUrlCacheEntryInfoW},
+      {"FindCloseUrlCache", (void*)&wininet_FindCloseUrlCache},
   };
   trt_module_register("wininet.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
