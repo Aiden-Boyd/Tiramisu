@@ -752,14 +752,32 @@ i16 TRT_STDCALL trt_GetKeyState(int vk) {
   return state;
 }
 
+static thread_local bool t_kbd_override_active = false;
+static thread_local u8 t_kbd_override[TRT_MAX_VK] = {};
+
+int TRT_STDCALL trt_SetKeyboardState(const u8* state) {
+  extern void TRT_STDCALL trt_SetLastError(u32);
+  if (!state) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  memcpy(t_kbd_override, state, TRT_MAX_VK);
+  t_kbd_override_active = true;
+  return 1;
+}
+
 int TRT_STDCALL trt_GetKeyboardState(u8* state) {
   static std::atomic<unsigned> reads{0};
   const unsigned read_no = reads.fetch_add(1, std::memory_order_relaxed);
   if (!state) return 0;
-  memset(state, 0, TRT_MAX_VK);
-  for (int i = 0; i < TRT_MAX_VK; ++i) {
-    const i16 ks = trt_key_sync((u16)i);
-    state[i] = (u8)(((ks < 0) ? 0x80 : 0) | (ks & 0x01));
+  if (t_kbd_override_active) {
+    memcpy(state, t_kbd_override, TRT_MAX_VK);
+  } else {
+    memset(state, 0, TRT_MAX_VK);
+    for (int i = 0; i < TRT_MAX_VK; ++i) {
+      const i16 ks = trt_key_sync((u16)i);
+      state[i] = (u8)(((ks < 0) ? 0x80 : 0) | (ks & 0x01));
+    }
   }
   if (read_no < 16) {
     char line[128];
@@ -837,14 +855,40 @@ void* TRT_STDCALL trt_LoadIconW(void* inst, const u16* name) {
 }
 
 // ---- Raw Input (the layer most PC engines use for mouse) ----
+struct rid_registered_entry { u16 page; u16 usage; u32 flags; u64 hwnd; };
+static_assert(sizeof(rid_registered_entry) == 16, "RAWINPUTDEVICE Win64 layout");
+static std::mutex g_rid_reg_mu;
+static std::vector<rid_registered_entry> g_rid_registered;
+
 int TRT_STDCALL trt_RegisterRawInputDevices(const void* devices, u32 count,
                                             u32 size) {
   if (size != 16) return 0;  // sizeof(RAWINPUTDEVICE) on x64
   const int ok = trt_raw_register(devices, count) ? 1 : 0;
+  if (ok && devices && count > 0) {
+    const auto* d = static_cast<const rid_registered_entry*>(devices);
+    std::lock_guard<std::mutex> lk(g_rid_reg_mu);
+    for (u32 i = 0; i < count; ++i) {
+      const bool remove = (d[i].flags & 0x00000001u) != 0;  // RIDEV_REMOVE
+      bool found = false;
+      for (auto it = g_rid_registered.begin(); it != g_rid_registered.end(); ++it) {
+        if (it->page == d[i].page && it->usage == d[i].usage) {
+          if (remove) {
+            g_rid_registered.erase(it);
+          } else {
+            *it = d[i];
+          }
+          found = true;
+          break;
+        }
+      }
+      if (!found && !remove && g_rid_registered.size() < 64) {
+        g_rid_registered.push_back(d[i]);
+      }
+    }
+  }
   static std::atomic<unsigned> registrations{0};
   if (registrations.fetch_add(1, std::memory_order_relaxed) < 12) {
-    struct rid_log { u16 page; u16 usage; u32 flags; u64 hwnd; };
-    const auto* d = static_cast<const rid_log*>(devices);
+    const auto* d = static_cast<const rid_registered_entry*>(devices);
     for (u32 i = 0; i < count; ++i) {
       char line[192];
       snprintf(line, sizeof(line),
@@ -855,6 +899,33 @@ int TRT_STDCALL trt_RegisterRawInputDevices(const void* devices, u32 count,
     }
   }
   return ok;
+}
+
+u32 TRT_STDCALL trt_GetRegisteredRawInputDevices(void* pRawInputDevices,
+                                                 u32* puiNumDevices,
+                                                 u32 cbSize) {
+  extern void TRT_STDCALL trt_SetLastError(u32);
+  if (!puiNumDevices || cbSize != sizeof(rid_registered_entry)) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return (u32)-1;
+  }
+  std::lock_guard<std::mutex> lk(g_rid_reg_mu);
+  const u32 count = (u32)g_rid_registered.size();
+  if (!pRawInputDevices) {
+    *puiNumDevices = count;
+    return 0;
+  }
+  if (*puiNumDevices < count) {
+    *puiNumDevices = count;
+    trt_SetLastError(122);  // ERROR_INSUFFICIENT_BUFFER
+    return (u32)-1;
+  }
+  if (count > 0) {
+    memcpy(pRawInputDevices, g_rid_registered.data(),
+           count * sizeof(rid_registered_entry));
+  }
+  *puiNumDevices = count;
+  return count;
 }
 
 u32 TRT_STDCALL trt_GetRawInputData(void* hraw, u32 cmd, void* out,
@@ -2013,6 +2084,8 @@ static const trt_named_fn k_user32_fns[] = {
   {"LoadImageA", (void*)&trt_LoadImageA},
   {"SetForegroundWindow", (void*)&trt_SetForegroundWindow},
   {"LookupIconIdFromDirectoryEx", (void*)&trt_LookupIconIdFromDirectoryEx},
+  {"SetKeyboardState", (void*)&trt_SetKeyboardState},
+  {"GetRegisteredRawInputDevices", (void*)&trt_GetRegisteredRawInputDevices},
 };
 
 int trt_bridge_register_user32(void) {

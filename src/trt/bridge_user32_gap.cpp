@@ -769,22 +769,81 @@ i32 TRT_STDCALL trt_ChangeDisplaySettingsExA(const char* devName, void* devMode,
 
 i32 TRT_STDCALL trt_GetDisplayConfigBufferSizes(u32 flags, u32* numPath,
                                                 u32* numMode) {
-  (void)flags;
-  if (numPath) *numPath = 0;
-  if (numMode) *numMode = 0;
-  return 0;  // ERROR_SUCCESS
+  if (!numPath || !numMode) return 87;
+  const u32 scope = flags & 0x0Fu;
+  if (scope != 1u && scope != 2u && scope != 4u) return 87;
+  *numPath = 1;
+  *numMode = 2;
+  return 0;
 }
 i32 TRT_STDCALL trt_QueryDisplayConfig(u32 flags, u32* numPath, void* pathArr,
                                        u32* numMode, void* modeArr,
                                        void* topologyId) {
-  (void)flags; (void)pathArr; (void)modeArr; (void)topologyId;
-  if (numPath) *numPath = 0;
-  if (numMode) *numMode = 0;
+  if (!numPath || !numMode || !pathArr || !modeArr) return 87;
+  const u32 scope = flags & 0x0Fu;
+  if (scope != 1u && scope != 2u && scope != 4u) return 87;
+  if (*numPath < 1 || *numMode < 2) { *numPath = 1; *numMode = 2; return 122; }
+  memset(pathArr, 0, 72);
+  u32* path = (u32*)pathArr;
+  path[0] = 1; path[3] = 0; path[4] = 1;
+  path[5] = 1; path[7] = 1; path[8] = 1;
+  path[9] = 5; path[10] = 1; path[11] = 1;
+  path[12] = 60; path[13] = 1; path[14] = 1;
+  path[15] = 1; path[16] = 1; path[17] = 1;
+  memset(modeArr, 0, 128);
+  u32* m0 = (u32*)modeArr;
+  m0[0] = 1; m0[1] = 0; m0[2] = 1; m0[4] = 1920; m0[5] = 1080; m0[6] = 4;
+  u32* m1 = (u32*)((u8*)modeArr + 64);
+  m1[0] = 2; m1[1] = 1; m1[2] = 1; m1[4] = 148500000u;
+  m1[6] = 67500u; m1[7] = 1u; m1[8] = 60u; m1[9] = 1u;
+  m1[10] = 1920u; m1[11] = 1080u; m1[12] = 2200u; m1[13] = 1125u;
+  m1[14] = 16u; m1[15] = 1u;
+  *numPath = 1; *numMode = 2;
+  if (topologyId) *(u32*)topologyId = 1;
   return 0;
 }
 i32 TRT_STDCALL trt_DisplayConfigGetDeviceInfo(void* requestPacket) {
-  (void)requestPacket;
-  return 50;  // ERROR_NOT_SUPPORTED
+  if (!requestPacket) return 87;
+  struct dc_hdr { i32 type; u32 size; u32 luid_lo; i32 luid_hi; u32 id; };
+  const auto* h = (const dc_hdr*)requestPacket;
+  if (h->size < sizeof(dc_hdr)) return 87;
+  auto write_wstr = [](u16* dst, size_t cap, const char* s) {
+    size_t i = 0;
+    for (; s[i] && i + 1 < cap; ++i) dst[i] = (u16)(u8)s[i];
+    if (cap > 0) dst[i] = 0;
+  };
+  if (h->type == 1) {
+    if (h->size < sizeof(dc_hdr) + 64) return 122;
+    write_wstr((u16*)((u8*)requestPacket + sizeof(dc_hdr)), 32, "\\\\.\\DISPLAY1");
+    return 0;
+  }
+  if (h->type == 2) {
+    if (h->size < sizeof(dc_hdr) + 400) return 122;
+    u8* base = (u8*)requestPacket + sizeof(dc_hdr);
+    memset(base, 0, h->size - sizeof(dc_hdr));
+    *(u32*)(base + 0) = 1; *(u32*)(base + 4) = 5;
+    *(u16*)(base + 8) = 0x5452; *(u16*)(base + 10) = 1;
+    write_wstr((u16*)(base + 16), 64, "Tiramisu Primary Display");
+    write_wstr((u16*)(base + 144), 128, "\\\\?\\DISPLAY#TRT0001#1");
+    return 0;
+  }
+  if (h->type == 3) {
+    if (h->size < sizeof(dc_hdr) + 8) return 122;
+    u32* out = (u32*)((u8*)requestPacket + sizeof(dc_hdr));
+    out[0] = 1920; out[1] = 1080;
+    return 0;
+  }
+  if (h->type == 4) {
+    if (h->size < sizeof(dc_hdr) + 256) return 122;
+    write_wstr((u16*)((u8*)requestPacket + sizeof(dc_hdr)), 128, "\\\\?\\PCI#VEN_1002&DEV_0001");
+    return 0;
+  }
+  return 50;
+}
+i32 TRT_STDCALL trt_SetDisplayConfig(u32 nPath, void* pPath, u32 nMode, void* pMode, u32 flags) {
+  (void)nPath; (void)pPath; (void)nMode; (void)pMode;
+  if (flags == 0) return 87;
+  return 0;
 }
 
 // ---- Raw Input extensions ----
@@ -1041,9 +1100,23 @@ extern "C" int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd);
 int TRT_STDCALL trt_ShowWindowAsync(void* hwnd, int nCmdShow) {
   return trt_ShowWindow(hwnd, nCmdShow);
 }
-int TRT_STDCALL trt_SetLayeredWindowAttributes(void* hwnd, u32 crKey,
-                                               u8 bAlpha, u32 dwFlags) {
-  (void)hwnd; (void)crKey; (void)bAlpha; (void)dwFlags;
+struct layered_attr_rec { u32 key; u8 alpha; u32 flags; };
+static std::mutex g_lwa_mu;
+static std::unordered_map<uintptr_t, layered_attr_rec> g_lwa_map;
+int TRT_STDCALL trt_SetLayeredWindowAttributes(void* hwnd, u32 crKey, u8 bAlpha, u32 dwFlags) {
+  if (!hwnd) { trt_SetLastError(1400); return 0; }
+  std::lock_guard<std::mutex> lk(g_lwa_mu);
+  g_lwa_map[(uintptr_t)hwnd] = {crKey, bAlpha, dwFlags};
+  return 1;
+}
+int TRT_STDCALL trt_GetLayeredWindowAttributes(void* hwnd, u32* pcrKey, u8* pbAlpha, u32* pdwFlags) {
+  if (!hwnd) { trt_SetLastError(1400); return 0; }
+  std::lock_guard<std::mutex> lk(g_lwa_mu);
+  const auto it = g_lwa_map.find((uintptr_t)hwnd);
+  if (it == g_lwa_map.end()) return 0;
+  if (pcrKey) *pcrKey = it->second.key;
+  if (pbAlpha) *pbAlpha = it->second.alpha;
+  if (pdwFlags) *pdwFlags = it->second.flags;
   return 1;
 }
 int TRT_STDCALL trt_UpdateLayeredWindow(void* hwnd, void* hdcDst, void* pptDst,
@@ -1164,53 +1237,136 @@ int TRT_STDCALL trt_GetScrollPos(void* w,int b) {
 void TRT_STDCALL trt_SetLastErrorEx(u32 code,u32) { trt_SetLastError(code); }
 
 // ---- Clipboard ----
-static void* g_clipboard_data = nullptr;
+static std::mutex g_cb_mu;
+static std::vector<std::pair<u32, void*>> g_cb_formats;
+static std::vector<std::pair<u32, std::string>> g_cb_reg_names;
+static u32 g_cb_next_reg_fmt = 0xC000u;
+static u32 g_cb_seq = 1;
+static void* g_cb_owner = nullptr;
+static void* g_cb_open_hwnd = nullptr;
+static bool g_cb_is_open = false;
+
+static u32 cb_register_name_locked(const std::string& name) {
+  if (name.empty()) { trt_SetLastError(87); return 0; }
+  for (const auto& kv : g_cb_reg_names) {
+    if (kv.second.size() == name.size()) {
+      bool eq = true;
+      for (size_t i = 0; i < name.size(); ++i) {
+        char a = kv.second[i], b = name[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) { eq = false; break; }
+      }
+      if (eq) return kv.first;
+    }
+  }
+  if (g_cb_next_reg_fmt > 0xFFFFu) { trt_SetLastError(8); return 0; }
+  const u32 id = g_cb_next_reg_fmt++;
+  g_cb_reg_names.push_back({id, name});
+  return id;
+}
 int TRT_STDCALL trt_OpenClipboard(void* hwndNewOwner) {
-  (void)hwndNewOwner;
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  g_cb_open_hwnd = hwndNewOwner; g_cb_is_open = true;
   return 1;
 }
-int TRT_STDCALL trt_CloseClipboard(void) { return 1; }
+int TRT_STDCALL trt_CloseClipboard(void) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  g_cb_open_hwnd = nullptr; g_cb_is_open = false;
+  return 1;
+}
 int TRT_STDCALL trt_EmptyClipboard(void) {
-  g_clipboard_data = nullptr;
+  { std::lock_guard<std::mutex> lk(g_cb_mu);
+    g_cb_formats.clear(); g_cb_owner = g_cb_open_hwnd; ++g_cb_seq; }
   changed_clipboard();
   return 1;
 }
 void* TRT_STDCALL trt_GetClipboardData(u32 uFormat) {
-  (void)uFormat;
-  return g_clipboard_data;
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  for (const auto& kv : g_cb_formats) if (kv.first == uFormat) return kv.second;
+  return nullptr;
 }
 void* TRT_STDCALL trt_SetClipboardData(u32 uFormat, void* hMem) {
-  (void)uFormat;
-  g_clipboard_data = hMem;
+  { std::lock_guard<std::mutex> lk(g_cb_mu);
+    bool updated = false;
+    for (auto& kv : g_cb_formats) {
+      if (kv.first == uFormat) { kv.second = hMem; updated = true; break; }
+    }
+    if (!updated) g_cb_formats.push_back({uFormat, hMem});
+    ++g_cb_seq; }
   changed_clipboard();
   return hMem;
 }
 int TRT_STDCALL trt_IsClipboardFormatAvailable(u32 format) {
-  (void)format;
-  return g_clipboard_data != nullptr ? 1 : 0;
-}
-u32 TRT_STDCALL trt_RegisterClipboardFormatW(const u16* lpszFormat) {
-  (void)lpszFormat;
-  return 0xC080u;
-}
-u32 TRT_STDCALL trt_RegisterClipboardFormatA(const char* lpszFormat) {
-  (void)lpszFormat;
-  return 0xC080u;
-}
-int TRT_STDCALL trt_CountClipboardFormats(void) { return 0; }
-u32 TRT_STDCALL trt_EnumClipboardFormats(u32 format) {
-  (void)format;
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  for (const auto& kv : g_cb_formats) if (kv.first == format) return 1;
   return 0;
 }
-u32 TRT_STDCALL trt_GetClipboardSequenceNumber(void) { return 1; }
-int TRT_STDCALL trt_AddClipboardFormatListener(void* hwnd) {
-  (void)hwnd;
+u32 TRT_STDCALL trt_RegisterClipboardFormatW(const u16* lpszFormat) {
+  if (!lpszFormat || !lpszFormat[0]) { trt_SetLastError(87); return 0; }
+  std::string s;
+  for (size_t i = 0; i < 256 && lpszFormat[i]; ++i) s.push_back((char)(lpszFormat[i] & 0x7Fu));
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  return cb_register_name_locked(s);
+}
+u32 TRT_STDCALL trt_RegisterClipboardFormatA(const char* lpszFormat) {
+  if (!lpszFormat || !lpszFormat[0]) { trt_SetLastError(87); return 0; }
+  std::string s(lpszFormat, strnlen(lpszFormat, 256));
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  return cb_register_name_locked(s);
+}
+int TRT_STDCALL trt_CountClipboardFormats(void) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  return (int)g_cb_formats.size();
+}
+u32 TRT_STDCALL trt_EnumClipboardFormats(u32 format) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  if (g_cb_formats.empty()) { trt_SetLastError(0); return 0; }
+  if (format == 0) return g_cb_formats[0].first;
+  for (size_t i = 0; i < g_cb_formats.size(); ++i) {
+    if (g_cb_formats[i].first == format) {
+      if (i + 1 < g_cb_formats.size()) return g_cb_formats[i + 1].first;
+      trt_SetLastError(0); return 0;
+    }
+  }
+  trt_SetLastError(0); return 0;
+}
+u32 TRT_STDCALL trt_GetClipboardSequenceNumber(void) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  return g_cb_seq;
+}
+void* TRT_STDCALL trt_GetClipboardOwner(void) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  return g_cb_owner;
+}
+void* TRT_STDCALL trt_GetOpenClipboardWindow(void) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  return g_cb_is_open ? g_cb_open_hwnd : nullptr;
+}
+void* TRT_STDCALL trt_GetClipboardViewer(void) {
+  std::lock_guard<std::mutex> lock(controls_mu);
+  return viewers.empty() ? nullptr : viewers.front();
+}
+int TRT_STDCALL trt_GetPriorityClipboardFormat(const u32* list, int cFormats) {
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  if (g_cb_formats.empty()) return 0;
+  if (!list || cFormats <= 0) return -1;
+  for (int i = 0; i < cFormats; ++i)
+    for (const auto& kv : g_cb_formats)
+      if (kv.first == list[i]) return (int)list[i];
+  return -1;
+}
+int TRT_STDCALL trt_GetUpdatedClipboardFormats(u32* out, u32 cFormats, u32* pcOut) {
+  if (!pcOut) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_cb_mu);
+  const u32 n = (u32)g_cb_formats.size();
+  *pcOut = n;
+  if (n > cFormats) { trt_SetLastError(122); return 0; }
+  if (out) for (u32 i = 0; i < n; ++i) out[i] = g_cb_formats[i].first;
   return 1;
 }
-int TRT_STDCALL trt_RemoveClipboardFormatListener(void* hwnd) {
-  (void)hwnd;
-  return 1;
-}
+int TRT_STDCALL trt_AddClipboardFormatListener(void* hwnd) { (void)hwnd; return 1; }
+int TRT_STDCALL trt_RemoveClipboardFormatListener(void* hwnd) { (void)hwnd; return 1; }
 
 // ---- Keyboard layout & translation ----
 u32 TRT_STDCALL trt_MapVirtualKeyA(u32 code, u32 type) {
@@ -1255,17 +1411,59 @@ i16 TRT_STDCALL trt_VkKeyScanW(u16 ch) {
 i16 TRT_STDCALL trt_VkKeyScanA(char ch) {
   return trt_VkKeyScanW((u16)(u8)ch);
 }
-int TRT_STDCALL trt_GetKeyNameTextW(i32 lParam, u16* lpString, int cchSize) {
-  (void)lParam;
-  if (!lpString || cchSize <= 0) return 0;
-  lpString[0] = 'K';
-  if (cchSize > 1) lpString[1] = 0;
-  return 1;
+static const char* scan_code_key_name(u32 scan, bool ext) {
+  if (ext) {
+    switch (scan) {
+      case 0x1C: return "Num Enter"; case 0x1D: return "Right Ctrl";
+      case 0x35: return "Num /"; case 0x37: return "Prnt Scrn"; case 0x38: return "Right Alt";
+      case 0x47: return "Home"; case 0x48: return "Up"; case 0x49: return "Page Up";
+      case 0x4B: return "Left"; case 0x4D: return "Right"; case 0x4F: return "End";
+      case 0x50: return "Down"; case 0x51: return "Page Down";
+      case 0x52: return "Insert"; case 0x53: return "Delete";
+      default: break;
+    }
+  }
+  switch (scan) {
+    case 0x01: return "Esc"; case 0x02: return "1"; case 0x03: return "2"; case 0x04: return "3";
+    case 0x05: return "4"; case 0x06: return "5"; case 0x07: return "6"; case 0x08: return "7";
+    case 0x09: return "8"; case 0x0A: return "9"; case 0x0B: return "0"; case 0x0C: return "-";
+    case 0x0D: return "="; case 0x0E: return "Backspace"; case 0x0F: return "Tab";
+    case 0x10: return "Q"; case 0x11: return "W"; case 0x12: return "E"; case 0x13: return "R";
+    case 0x14: return "T"; case 0x15: return "Y"; case 0x16: return "U"; case 0x17: return "I";
+    case 0x18: return "O"; case 0x19: return "P"; case 0x1A: return "["; case 0x1B: return "]";
+    case 0x1C: return "Enter"; case 0x1D: return "Ctrl"; case 0x1E: return "A"; case 0x1F: return "S";
+    case 0x20: return "D"; case 0x21: return "F"; case 0x22: return "G"; case 0x23: return "H";
+    case 0x24: return "J"; case 0x25: return "K"; case 0x26: return "L"; case 0x27: return ";";
+    case 0x28: return "'"; case 0x29: return "`"; case 0x2A: return "Shift"; case 0x2B: return "\\";
+    case 0x2C: return "Z"; case 0x2D: return "X"; case 0x2E: return "C"; case 0x2F: return "V";
+    case 0x30: return "B"; case 0x31: return "N"; case 0x32: return "M"; case 0x33: return ",";
+    case 0x34: return "."; case 0x35: return "/"; case 0x36: return "Right Shift";
+    case 0x37: return "Num *"; case 0x38: return "Alt"; case 0x39: return "Space";
+    case 0x3A: return "Caps Lock"; case 0x3B: return "F1"; case 0x3C: return "F2"; case 0x3D: return "F3";
+    case 0x3E: return "F4"; case 0x3F: return "F5"; case 0x40: return "F6"; case 0x41: return "F7";
+    case 0x42: return "F8"; case 0x43: return "F9"; case 0x44: return "F10"; case 0x45: return "Num Lock";
+    case 0x46: return "Scroll Lock"; case 0x47: return "Num 7"; case 0x48: return "Num 8";
+    case 0x49: return "Num 9"; case 0x4A: return "Num -"; case 0x4B: return "Num 4";
+    case 0x4C: return "Num 5"; case 0x4D: return "Num 6"; case 0x4E: return "Num +";
+    case 0x4F: return "Num 1"; case 0x50: return "Num 2"; case 0x51: return "Num 3";
+    case 0x52: return "Num 0"; case 0x53: return "Num Del"; case 0x57: return "F11"; case 0x58: return "F12";
+    default: return "Key";
+  }
 }
 int TRT_STDCALL trt_GetKeyNameTextA(i32 lParam, char* lpString, int cchSize) {
-  (void)lParam;
   if (!lpString || cchSize <= 0) return 0;
-  return snprintf(lpString, (size_t)cchSize, "K");
+  const char* name = scan_code_key_name(((u32)lParam >> 16) & 0xFFu, (((u32)lParam >> 24) & 1u) != 0);
+  const int n = snprintf(lpString, (size_t)cchSize, "%s", name);
+  return n < cchSize ? n : cchSize - 1;
+}
+int TRT_STDCALL trt_GetKeyNameTextW(i32 lParam, u16* lpString, int cchSize) {
+  if (!lpString || cchSize <= 0) return 0;
+  char narrow[32];
+  const int n = trt_GetKeyNameTextA(lParam, narrow, (int)sizeof(narrow));
+  const int copy = n < cchSize - 1 ? n : cchSize - 1;
+  for (int i = 0; i < copy; ++i) lpString[i] = (u16)(u8)narrow[i];
+  lpString[copy] = 0;
+  return copy;
 }
 int TRT_STDCALL trt_GetKeyboardLayoutNameW(u16* pwszKLID) {
   if (!pwszKLID) return 0;
@@ -1637,19 +1835,32 @@ u32 TRT_STDCALL trt_MsgWaitForMultipleObjectsEx(u32 count, const u64* handles,
 }
 
 // ---- Caret & Double-click ----
-u32 TRT_STDCALL trt_GetCaretBlinkTime(void) { return 530; }
-int TRT_STDCALL trt_SetCaretBlinkTime(u32 uMSeconds) { (void)uMSeconds; return 1; }
-u32 TRT_STDCALL trt_GetDoubleClickTime(void) { return 500; }
+static std::mutex g_caret_mu;
+static void* g_caret_hwnd = nullptr;
+static i32 g_caret_x = 0, g_caret_y = 0, g_caret_w = 1, g_caret_h = 16;
+static u32 g_caret_blink_ms = 530;
+static bool g_caret_visible = false;
+static u32 g_dblclick_ms = 500;
+
+u32 TRT_STDCALL trt_GetCaretBlinkTime(void) { std::lock_guard<std::mutex> lk(g_caret_mu); return g_caret_blink_ms; }
+int TRT_STDCALL trt_SetCaretBlinkTime(u32 uMSeconds) { std::lock_guard<std::mutex> lk(g_caret_mu); g_caret_blink_ms = uMSeconds; return 1; }
+u32 TRT_STDCALL trt_GetDoubleClickTime(void) { std::lock_guard<std::mutex> lk(g_caret_mu); return g_dblclick_ms; }
+int TRT_STDCALL trt_SetDoubleClickTime(u32 uInterval) { std::lock_guard<std::mutex> lk(g_caret_mu); g_dblclick_ms = uInterval ? uInterval : 500u; return 1; }
 int TRT_STDCALL trt_CreateCaret(void* hWnd, void* hBitmap, int nWidth, int nHeight) {
-  (void)hWnd; (void)hBitmap; (void)nWidth; (void)nHeight;
+  (void)hBitmap;
+  std::lock_guard<std::mutex> lk(g_caret_mu);
+  g_caret_hwnd = hWnd; g_caret_w = nWidth > 0 ? nWidth : 1; g_caret_h = nHeight > 0 ? nHeight : 16;
+  g_caret_x = 0; g_caret_y = 0; g_caret_visible = false;
   return 1;
 }
-int TRT_STDCALL trt_DestroyCaret(void) { return 1; }
-int TRT_STDCALL trt_ShowCaret(void* hWnd) { (void)hWnd; return 1; }
-int TRT_STDCALL trt_HideCaret(void* hWnd) { (void)hWnd; return 1; }
-int TRT_STDCALL trt_SetCaretPos(int X, int Y) { (void)X; (void)Y; return 1; }
+int TRT_STDCALL trt_DestroyCaret(void) { std::lock_guard<std::mutex> lk(g_caret_mu); g_caret_hwnd = nullptr; g_caret_visible = false; return 1; }
+int TRT_STDCALL trt_ShowCaret(void* hWnd) { std::lock_guard<std::mutex> lk(g_caret_mu); if (!hWnd || hWnd == g_caret_hwnd) g_caret_visible = true; return 1; }
+int TRT_STDCALL trt_HideCaret(void* hWnd) { std::lock_guard<std::mutex> lk(g_caret_mu); if (!hWnd || hWnd == g_caret_hwnd) g_caret_visible = false; return 1; }
+int TRT_STDCALL trt_SetCaretPos(int X, int Y) { std::lock_guard<std::mutex> lk(g_caret_mu); g_caret_x = X; g_caret_y = Y; return 1; }
 int TRT_STDCALL trt_GetCaretPos(void* lpPoint) {
-  if (lpPoint) memset(lpPoint, 0, 8);
+  if (!lpPoint) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_caret_mu);
+  ((i32*)lpPoint)[0] = g_caret_x; ((i32*)lpPoint)[1] = g_caret_y;
   return 1;
 }
 
@@ -2271,18 +2482,21 @@ int TRT_STDCALL trt_MoveWindow(u64 hwnd, int x, int y, int w, int h,
 u32 TRT_STDCALL trt_GetDpiForWindow(void* hwnd) { (void)hwnd; return 96; }
 u32 TRT_STDCALL trt_GetDpiForSystem(void) { return 96; }
 int TRT_STDCALL trt_SetProcessDPIAware(void) { return 1; }
-int TRT_STDCALL trt_SetProcessDpiAwarenessContext(void* value) {
-  (void)value;
-  return 1;
-}
-int TRT_STDCALL trt_AreDpiAwarenessContextsEqual(void* dpiContextA, void* dpiContextB) {
-  return dpiContextA == dpiContextB ? 1 : 0;
-}
-static thread_local intptr_t t_thread_dpi_ctx = -4;  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+static std::atomic<intptr_t> g_process_dpi_ctx{-4};
+static thread_local intptr_t t_thread_dpi_ctx = -4;
+static thread_local i32 t_thread_dpi_hosting = 0;
 
 int TRT_STDCALL trt_IsValidDpiAwarenessContext(void* value) {
   const intptr_t v = (intptr_t)value;
   return (v <= -1 && v >= -5) ? 1 : 0;
+}
+int TRT_STDCALL trt_SetProcessDpiAwarenessContext(void* value) {
+  if (!trt_IsValidDpiAwarenessContext(value)) { trt_SetLastError(87); return 0; }
+  g_process_dpi_ctx.store((intptr_t)value, std::memory_order_relaxed);
+  return 1;
+}
+int TRT_STDCALL trt_AreDpiAwarenessContextsEqual(void* dpiContextA, void* dpiContextB) {
+  return dpiContextA == dpiContextB ? 1 : 0;
 }
 void* TRT_STDCALL trt_SetThreadDpiAwarenessContext(void* value) {
   if (!trt_IsValidDpiAwarenessContext(value)) return nullptr;
@@ -2292,17 +2506,66 @@ void* TRT_STDCALL trt_SetThreadDpiAwarenessContext(void* value) {
 }
 int TRT_STDCALL trt_GetAwarenessFromDpiAwarenessContext(void* value) {
   const intptr_t v = (intptr_t)value;
-  if (v == -2) return 1;            // DPI_AWARENESS_SYSTEM_AWARE
-  if (v == -3 || v == -4) return 2; // DPI_AWARENESS_PER_MONITOR_AWARE
-  return 0;                         // DPI_AWARENESS_UNAWARE
+  if (v == -2) return 1;
+  if (v == -3 || v == -4) return 2;
+  return 0;
 }
-void* TRT_STDCALL trt_GetThreadDpiAwarenessContext(void) {
-  return (void*)t_thread_dpi_ctx;
-}
+void* TRT_STDCALL trt_GetThreadDpiAwarenessContext(void) { return (void*)t_thread_dpi_ctx; }
 void* TRT_STDCALL trt_GetWindowDpiAwarenessContext(void* hwnd) {
   (void)hwnd;
-  return (void*)(intptr_t)-4;
+  return (void*)g_process_dpi_ctx.load(std::memory_order_relaxed);
 }
+u32 TRT_STDCALL trt_GetDpiFromDpiAwarenessContext(void* value) {
+  return trt_IsValidDpiAwarenessContext(value) ? 96u : 0u;
+}
+void* TRT_STDCALL trt_GetDpiAwarenessContextForProcess(void* hProcess) {
+  (void)hProcess;
+  return (void*)g_process_dpi_ctx.load(std::memory_order_relaxed);
+}
+u32 TRT_STDCALL trt_GetSystemDpiForProcess(void* hProcess) { (void)hProcess; return 96; }
+i32 TRT_STDCALL trt_GetThreadDpiHostingBehavior(void) { return t_thread_dpi_hosting; }
+i32 TRT_STDCALL trt_SetThreadDpiHostingBehavior(i32 value) {
+  if (value != 0 && value != 1) { trt_SetLastError(87); return -1; }
+  const i32 prev = t_thread_dpi_hosting;
+  t_thread_dpi_hosting = value;
+  return prev;
+}
+i32 TRT_STDCALL trt_GetWindowDpiHostingBehavior(void* hwnd) { (void)hwnd; return 0; }
+int TRT_STDCALL trt_GetProcessDpiAwarenessInternal(void* hProcess, u32* value) {
+  (void)hProcess;
+  if (!value) { trt_SetLastError(87); return 0; }
+  void* ctx = (void*)g_process_dpi_ctx.load(std::memory_order_relaxed);
+  *value = (u32)trt_GetAwarenessFromDpiAwarenessContext(ctx);
+  return 1;
+}
+int TRT_STDCALL trt_SetProcessDpiAwarenessInternal(u32 awareness) {
+  if (awareness > 2) { trt_SetLastError(87); return 0; }
+  const intptr_t ctx = (awareness == 0) ? -1 : (awareness == 1 ? -2 : -3);
+  g_process_dpi_ctx.store(ctx, std::memory_order_relaxed);
+  return 1;
+}
+int TRT_STDCALL trt_GetDpiForMonitorInternal(void* hMonitor, u32 dpiType, u32* dpiX, u32* dpiY) {
+  (void)hMonitor; (void)dpiType;
+  if (!dpiX || !dpiY) { trt_SetLastError(87); return 0; }
+  *dpiX = 96; *dpiY = 96;
+  return 1;
+}
+int TRT_STDCALL trt_IsChildWindowDpiMessageEnabled(void* hwnd) { (void)hwnd; return 0; }
+int TRT_STDCALL trt_LogicalToPhysicalPoint(void* hwnd, void* lpPoint) {
+  (void)hwnd; if (!lpPoint) { trt_SetLastError(87); return 0; } return 1;
+}
+int TRT_STDCALL trt_PhysicalToLogicalPoint(void* hwnd, void* lpPoint) {
+  (void)hwnd; if (!lpPoint) { trt_SetLastError(87); return 0; } return 1;
+}
+int TRT_STDCALL trt_GetPhysicalCursorPos(void* lpPoint) {
+  extern int TRT_STDCALL trt_GetCursorPos(void*);
+  return trt_GetCursorPos(lpPoint);
+}
+int TRT_STDCALL trt_SetPhysicalCursorPos(int x, int y) {
+  extern int TRT_STDCALL trt_SetCursorPos(int, int);
+  return trt_SetCursorPos(x, y);
+}
+void* TRT_STDCALL trt_WindowFromPhysicalPoint(u64 pt) { return trt_WindowFromPoint(pt); }
 int TRT_STDCALL trt_GetSystemMetricsForDpi(int nIndex, u32 dpi) {
   (void)dpi;
   return trt_GetSystemMetrics(nIndex);
@@ -3532,16 +3795,24 @@ i64 TRT_STDCALL trt_CallNextHookEx(void* hhk, int nCode, u64 wParam, i64 lParam)
   (void)hhk; (void)nCode; (void)wParam; (void)lParam;
   return 0;
 }
+static std::atomic<u32> g_winevent_hook_count{0};
+static std::atomic<uintptr_t> g_next_winevent_hook{0x000A0002ULL};
 void* TRT_STDCALL trt_SetWinEventHook(u32 eventMin, u32 eventMax, void* hmodWinEventProc,
-                                      void* pfnWinEventProc, u32 idProcess, u32 idThread,
-                                      u32 dwFlags) {
+                                      void* pfnWinEventProc, u32 idProcess, u32 idThread, u32 dwFlags) {
   (void)eventMin; (void)eventMax; (void)hmodWinEventProc; (void)pfnWinEventProc;
   (void)idProcess; (void)idThread; (void)dwFlags;
-  return (void*)(uintptr_t)0x000A0002ULL;
+  g_winevent_hook_count.fetch_add(1, std::memory_order_relaxed);
+  return (void*)g_next_winevent_hook.fetch_add(1, std::memory_order_relaxed);
 }
 int TRT_STDCALL trt_UnhookWinEvent(void* hWinEventHook) {
-  (void)hWinEventHook;
+  if (!hWinEventHook) return 0;
+  u32 cur = g_winevent_hook_count.load(std::memory_order_relaxed);
+  while (cur > 0 && !g_winevent_hook_count.compare_exchange_weak(cur, cur - 1)) {}
   return 1;
+}
+int TRT_STDCALL trt_IsWinEventHookInstalled(u32 event) {
+  (void)event;
+  return g_winevent_hook_count.load(std::memory_order_relaxed) > 0 ? 1 : 0;
 }
 void TRT_STDCALL trt_NotifyWinEvent(u32 event, void* hwnd, i32 idObject, i32 idChild) {
   (void)event; (void)hwnd; (void)idObject; (void)idChild;
@@ -3855,11 +4126,20 @@ int TRT_STDCALL trt_GetClipboardFormatNameA(u32 format, char* lpszFormatName,
     trt_SetLastError(87);
     return 0;
   }
-  const char* name = nullptr;
-  switch (format) {
-    case 1: name = "CF_TEXT"; break;
-    case 13: name = "CF_UNICODETEXT"; break;
-    default: name = "CustomClipboardFormat"; break;
+  std::string reg_found;
+  { std::lock_guard<std::mutex> lk(g_cb_mu);
+    for (const auto& kv : g_cb_reg_names) if (kv.first == format) { reg_found = kv.second; break; } }
+  const char* name = reg_found.empty() ? nullptr : reg_found.c_str();
+  if (!name) {
+    switch (format) {
+      case 1: name = "CF_TEXT"; break;
+      case 2: name = "CF_BITMAP"; break;
+      case 7: name = "CF_OEMTEXT"; break;
+      case 8: name = "CF_DIB"; break;
+      case 13: name = "CF_UNICODETEXT"; break;
+      case 15: name = "CF_HDROP"; break;
+      default: name = "CustomClipboardFormat"; break;
+    }
   }
   const int n = snprintf(lpszFormatName, (size_t)cchMaxCount, "%s", name);
   return n < cchMaxCount ? n : cchMaxCount - 1;
@@ -4147,6 +4427,198 @@ int TRT_STDCALL trt_GetCurrentInputMessageSource(void* out_src) {
 i32 TRT_STDCALL trt_DisplayConfigSetDeviceInfo(const void* /*req*/) {
   return 50;  // ERROR_NOT_SUPPORTED (console display topology is fixed)
 }
+
+
+// ============================================================================
+// Wine MSIX completion batch (Lane 4)
+// ============================================================================
+extern "C" {
+extern u64 TRT_STDCALL trt_SetTimer(void* hwnd, u64 id, u32 ms, void* callback);
+extern int TRT_STDCALL trt_KillTimer(void* hwnd, u64 id);
+extern void* TRT_STDCALL trt_GetFocus(void);
+extern void* TRT_STDCALL trt_GetCapture(void);
+extern int TRT_STDCALL trt_GetClientRect(void* hwnd, void* lpRect);
+extern i32 TRT_STDCALL trt_GetWindowLongA(void* hwnd, int idx);
+}
+
+static std::atomic<u32> g_autorot_pref{0};
+int TRT_STDCALL trt_GetAutoRotationState(u32* pState) {
+  if (!pState) { trt_SetLastError(87); return 0; }
+  *pState = 0x10u | 0x20u;
+  return 1;
+}
+int TRT_STDCALL trt_GetDisplayAutoRotationPreferences(u32* pOrientation) {
+  if (!pOrientation) { trt_SetLastError(87); return 0; }
+  *pOrientation = g_autorot_pref.load(std::memory_order_relaxed);
+  return 1;
+}
+int TRT_STDCALL trt_SetDisplayAutoRotationPreferences(u32 orientation) {
+  if (orientation > 0x0Fu) { trt_SetLastError(87); return 0; }
+  g_autorot_pref.store(orientation, std::memory_order_relaxed);
+  return 1;
+}
+
+int TRT_STDCALL trt_GetScrollRange(void* hwnd, int nBar, i32* lpMinPos, i32* lpMaxPos) {
+  if (!lpMinPos || !lpMaxPos) { trt_SetLastError(87); return 0; }
+  scroll_info p{28, 1, 0, 0, 0, 0, 0};
+  if (!scroll_change(hwnd, nBar, &p, false, nullptr)) return 0;
+  *lpMinPos = p.lo; *lpMaxPos = p.hi;
+  return 1;
+}
+int TRT_STDCALL trt_EnableScrollBar(void* hwnd, u32 wSBflags, u32 wArrows) {
+  (void)wSBflags; (void)wArrows;
+  i32 r[4]; if (!trt_user32_window_rect(hwnd, r)) { trt_SetLastError(1400); return 0; }
+  return 1;
+}
+int TRT_STDCALL trt_ShowScrollBar(void* hwnd, int wBar, int bShow) {
+  (void)wBar; (void)bShow;
+  i32 r[4]; if (!trt_user32_window_rect(hwnd, r)) { trt_SetLastError(1400); return 0; }
+  return 1;
+}
+int TRT_STDCALL trt_GetScrollBarInfo(void* hwnd, i32 idObject, void* psbi) {
+  if (!psbi || *(const u32*)psbi != 60u) { trt_SetLastError(87); return 0; }
+  i32 r[4]; if (!trt_user32_window_rect(hwnd, r)) { trt_SetLastError(1400); return 0; }
+  (void)idObject;
+  u8* out = (u8*)psbi; memset(out + 4, 0, 56);
+  i32* rc = (i32*)(out + 4);
+  rc[0] = r[2] - 16; rc[1] = r[1]; rc[2] = r[2]; rc[3] = r[3];
+  *(i32*)(out + 20) = 16; *(i32*)(out + 24) = 16; *(i32*)(out + 28) = 48;
+  return 1;
+}
+
+static std::unordered_map<uintptr_t, u32> g_menu_default_item;
+static std::unordered_map<uintptr_t, u32> g_menu_help_id;
+
+int TRT_STDCALL trt_IsMenu(void* hMenu) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  return menus.count((uintptr_t)hMenu) ? 1 : 0;
+}
+int TRT_STDCALL trt_InsertMenuA(void* hMenu, u32 uPosition, u32 uFlags, u64 uIDNewItem, const char* lpNewItem) {
+  return menu_write(hMenu, uPosition, uFlags, uIDNewItem, lpNewItem, true, false);
+}
+int TRT_STDCALL trt_CheckMenuRadioItem(void* hMenu, u32 first, u32 last, u32 check, u32 flags) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  auto* list = lookup_menu(hMenu);
+  if (!list) return 0;
+  const bool by_pos = (flags & 0x400u) != 0;
+  bool found = false;
+  for (size_t i = 0; i < list->size(); ++i) {
+    const u32 key = by_pos ? (u32)i : (u32)(*list)[i].id;
+    if (key >= first && key <= last) {
+      if (key == check) { (*list)[i].flags |= 0x0008u | 0x0200u; found = true; }
+      else { (*list)[i].flags &= ~(0x0008u | 0x0200u); }
+    }
+  }
+  if (!found) { trt_SetLastError(1456); return 0; }
+  return 1;
+}
+int TRT_STDCALL trt_GetMenuStringA(void* hMenu, u32 uIDItem, char* lpString, int cchMax, u32 flags) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  auto* item = menu_find(hMenu, uIDItem, flags);
+  if (!item) return 0;
+  const int len = (int)item->text.size();
+  if (!lpString || cchMax <= 0) return len;
+  const int copy = len < cchMax - 1 ? len : cchMax - 1;
+  for (int i = 0; i < copy; ++i) lpString[i] = (char)(item->text[i] & 0x7Fu);
+  lpString[copy] = 0;
+  return copy;
+}
+int TRT_STDCALL trt_GetMenuInfo(void* hMenu, void* lpmi) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  if (!lookup_menu(hMenu)) return 0;
+  if (!lpmi || *(const u32*)lpmi < 28u) { trt_SetLastError(87); return 0; }
+  const u32 cb = *(const u32*)lpmi;
+  const u32 fMask = ((const u32*)lpmi)[1];
+  memset((u8*)lpmi + 8, 0, cb - 8);
+  if (fMask & 0x00000002u) {
+    auto it = g_menu_help_id.find((uintptr_t)hMenu);
+    if (it != g_menu_help_id.end() && cb >= 24) ((u32*)lpmi)[4] = it->second;
+  }
+  return 1;
+}
+u32 TRT_STDCALL trt_GetMenuDefaultItem(void* hMenu, u32 fByPos, u32 gmdiFlags) {
+  (void)gmdiFlags;
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  auto* list = lookup_menu(hMenu);
+  if (!list) return (u32)-1;
+  auto it = g_menu_default_item.find((uintptr_t)hMenu);
+  if (it == g_menu_default_item.end()) return (u32)-1;
+  if (!fByPos) return it->second;
+  for (size_t i = 0; i < list->size(); ++i) if ((u32)(*list)[i].id == it->second) return (u32)i;
+  return (u32)-1;
+}
+int TRT_STDCALL trt_SetMenuDefaultItem(void* hMenu, u32 uItem, u32 fByPos) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  auto* list = lookup_menu(hMenu);
+  if (!list) return 0;
+  if (uItem == (u32)-1) { g_menu_default_item.erase((uintptr_t)hMenu); return 1; }
+  if (fByPos) {
+    if (uItem >= list->size()) { trt_SetLastError(1456); return 0; }
+    g_menu_default_item[(uintptr_t)hMenu] = (u32)(*list)[uItem].id;
+    return 1;
+  }
+  g_menu_default_item[(uintptr_t)hMenu] = uItem;
+  return 1;
+}
+u32 TRT_STDCALL trt_GetMenuContextHelpId(void* hMenu) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  if (!lookup_menu(hMenu)) return 0;
+  auto it = g_menu_help_id.find((uintptr_t)hMenu);
+  return it != g_menu_help_id.end() ? it->second : 0;
+}
+int TRT_STDCALL trt_SetMenuContextHelpId(void* hMenu, u32 dwContextHelpId) {
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  if (!lookup_menu(hMenu)) return 0;
+  g_menu_help_id[(uintptr_t)hMenu] = dwContextHelpId;
+  return 1;
+}
+i32 TRT_STDCALL trt_GetMenuCheckMarkDimensions(void) { return (15 << 16) | 15; }
+int TRT_STDCALL trt_GetMenuBarInfo(void* hwnd, i32 idObject, i32 idItem, void* pmbi) {
+  (void)idObject; (void)idItem;
+  if (!pmbi || *(const u32*)pmbi < 32u) { trt_SetLastError(87); return 0; }
+  i32 r[4]; if (!trt_user32_window_rect(hwnd, r)) { trt_SetLastError(1400); return 0; }
+  const u32 cb = *(const u32*)pmbi;
+  memset((u8*)pmbi + 4, 0, cb - 4);
+  i32* rc = (i32*)((u8*)pmbi + 4);
+  rc[0] = r[0]; rc[1] = r[1]; rc[2] = r[2]; rc[3] = r[1] + 20;
+  return 1;
+}
+int TRT_STDCALL trt_HiliteMenuItem(void* hwnd, void* hMenu, u32 uIDHiliteItem, u32 uHilite) {
+  (void)hwnd;
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  auto* item = menu_find(hMenu, uIDHiliteItem, uHilite);
+  if (!item) return 0;
+  if (uHilite & 0x0080u) item->flags |= 0x0080u; else item->flags &= ~0x0080u;
+  return 1;
+}
+int TRT_STDCALL trt_EndMenu(void) { return 1; }
+int TRT_STDCALL trt_MenuItemFromPoint(void* hwnd, void* hMenu, u64 pt) { (void)hwnd; (void)hMenu; (void)pt; return -1; }
+int TRT_STDCALL trt_SetMenuItemBitmaps(void* hMenu, u32 uPosition, u32 uFlags, void* h1, void* h2) {
+  (void)h1; (void)h2;
+  std::lock_guard<std::recursive_mutex> lock(menu_mu);
+  return menu_find(hMenu, uPosition, uFlags) ? 1 : 0;
+}
+int TRT_STDCALL trt_ChangeMenuA(void* hMenu, u32 cmd, const char* txt, u32 ins, u32 fl) {
+  if (fl & 0x0100u) return trt_AppendMenuA(hMenu, fl & ~0x0100u, ins, txt);
+  if (fl & 0x0200u) return trt_DeleteMenu(hMenu, cmd, fl & ~0x0200u);
+  if (fl & 0x0080u) return trt_ModifyMenuA(hMenu, cmd, fl & ~0x0080u, ins, txt);
+  return trt_InsertMenuA(hMenu, cmd, fl, ins, txt);
+}
+int TRT_STDCALL trt_ChangeMenuW(void* hMenu, u32 cmd, const u16* txt, u32 ins, u32 fl) {
+  if (fl & 0x0100u) return trt_AppendMenuW(hMenu, fl & ~0x0100u, ins, txt);
+  if (fl & 0x0200u) return trt_DeleteMenu(hMenu, cmd, fl & ~0x0200u);
+  if (fl & 0x0080u) return trt_ModifyMenuW(hMenu, cmd, fl & ~0x0080u, ins, txt);
+  return trt_InsertMenuW(hMenu, cmd, fl, ins, txt);
+}
+void* TRT_STDCALL trt_LoadAcceleratorsA(void* hInst, const char* name) { (void)hInst; (void)name; trt_SetLastError(1814); return nullptr; }
+void* TRT_STDCALL trt_LoadAcceleratorsW(void* hInst, const u16* name) { (void)hInst; (void)name; trt_SetLastError(1814); return nullptr; }
+int TRT_STDCALL trt_TranslateAccelerator(void* hwnd, void* hAcc, void* lpMsg) { return trt_TranslateAcceleratorA(hwnd, hAcc, lpMsg); }
+u64 TRT_STDCALL trt_SetCoalescableTimer(void* hwnd, u64 id, u32 ms, void* cb, u32 tol) { (void)tol; return trt_SetTimer(hwnd, id, ms, cb); }
+u64 TRT_STDCALL trt_SetSystemTimer(void* hwnd, u64 id, u32 ms, void* cb) { return trt_SetTimer(hwnd, id, ms, cb); }
+int TRT_STDCALL trt_KillSystemTimer(void* hwnd, u64 id) { return trt_KillTimer(hwnd, id); }
+void* TRT_STDCALL trt_SetWindowsHookA(int t, void* fn) { return trt_SetWindowsHookExA(t, fn, nullptr, 0); }
+void* TRT_STDCALL trt_SetWindowsHookW(int t, void* fn) { return trt_SetWindowsHookExW(t, fn, nullptr, 0); }
+int TRT_STDCALL trt_UnhookWindowsHook(int nCode, void* fn) { (void)nCode; (void)fn; return 1; }
 
 static const trt_named_fn k_u32_gap_fns[] = {
   {"RegisterClassW", (void*)&trt_RegisterClassW},
@@ -4583,6 +5055,64 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"GetWindowModuleFileNameA", (void*)&trt_GetWindowModuleFileNameA},
   {"GetCurrentInputMessageSource", (void*)&trt_GetCurrentInputMessageSource},
   {"DisplayConfigSetDeviceInfo", (void*)&trt_DisplayConfigSetDeviceInfo},
+  // Wine MSIX completion batch (Lane 4)
+  {"SetDisplayConfig", (void*)&trt_SetDisplayConfig},
+  {"GetClipboardOwner", (void*)&trt_GetClipboardOwner},
+  {"GetOpenClipboardWindow", (void*)&trt_GetOpenClipboardWindow},
+  {"GetClipboardViewer", (void*)&trt_GetClipboardViewer},
+  {"GetPriorityClipboardFormat", (void*)&trt_GetPriorityClipboardFormat},
+  {"GetUpdatedClipboardFormats", (void*)&trt_GetUpdatedClipboardFormats},
+  {"SetDoubleClickTime", (void*)&trt_SetDoubleClickTime},
+  {"GetLayeredWindowAttributes", (void*)&trt_GetLayeredWindowAttributes},
+  {"GetDpiFromDpiAwarenessContext", (void*)&trt_GetDpiFromDpiAwarenessContext},
+  {"GetDpiAwarenessContextForProcess", (void*)&trt_GetDpiAwarenessContextForProcess},
+  {"GetSystemDpiForProcess", (void*)&trt_GetSystemDpiForProcess},
+  {"GetThreadDpiHostingBehavior", (void*)&trt_GetThreadDpiHostingBehavior},
+  {"SetThreadDpiHostingBehavior", (void*)&trt_SetThreadDpiHostingBehavior},
+  {"GetWindowDpiHostingBehavior", (void*)&trt_GetWindowDpiHostingBehavior},
+  {"GetProcessDpiAwarenessInternal", (void*)&trt_GetProcessDpiAwarenessInternal},
+  {"SetProcessDpiAwarenessInternal", (void*)&trt_SetProcessDpiAwarenessInternal},
+  {"GetDpiForMonitorInternal", (void*)&trt_GetDpiForMonitorInternal},
+  {"IsChildWindowDpiMessageEnabled", (void*)&trt_IsChildWindowDpiMessageEnabled},
+  {"LogicalToPhysicalPoint", (void*)&trt_LogicalToPhysicalPoint},
+  {"PhysicalToLogicalPoint", (void*)&trt_PhysicalToLogicalPoint},
+  {"GetPhysicalCursorPos", (void*)&trt_GetPhysicalCursorPos},
+  {"SetPhysicalCursorPos", (void*)&trt_SetPhysicalCursorPos},
+  {"WindowFromPhysicalPoint", (void*)&trt_WindowFromPhysicalPoint},
+  {"IsWinEventHookInstalled", (void*)&trt_IsWinEventHookInstalled},
+  {"GetAutoRotationState", (void*)&trt_GetAutoRotationState},
+  {"GetDisplayAutoRotationPreferences", (void*)&trt_GetDisplayAutoRotationPreferences},
+  {"SetDisplayAutoRotationPreferences", (void*)&trt_SetDisplayAutoRotationPreferences},
+  {"GetScrollRange", (void*)&trt_GetScrollRange},
+  {"EnableScrollBar", (void*)&trt_EnableScrollBar},
+  {"ShowScrollBar", (void*)&trt_ShowScrollBar},
+  {"GetScrollBarInfo", (void*)&trt_GetScrollBarInfo},
+  {"IsMenu", (void*)&trt_IsMenu},
+  {"InsertMenuA", (void*)&trt_InsertMenuA},
+  {"CheckMenuRadioItem", (void*)&trt_CheckMenuRadioItem},
+  {"GetMenuStringA", (void*)&trt_GetMenuStringA},
+  {"GetMenuInfo", (void*)&trt_GetMenuInfo},
+  {"GetMenuDefaultItem", (void*)&trt_GetMenuDefaultItem},
+  {"SetMenuDefaultItem", (void*)&trt_SetMenuDefaultItem},
+  {"GetMenuContextHelpId", (void*)&trt_GetMenuContextHelpId},
+  {"SetMenuContextHelpId", (void*)&trt_SetMenuContextHelpId},
+  {"GetMenuCheckMarkDimensions", (void*)&trt_GetMenuCheckMarkDimensions},
+  {"GetMenuBarInfo", (void*)&trt_GetMenuBarInfo},
+  {"HiliteMenuItem", (void*)&trt_HiliteMenuItem},
+  {"EndMenu", (void*)&trt_EndMenu},
+  {"MenuItemFromPoint", (void*)&trt_MenuItemFromPoint},
+  {"SetMenuItemBitmaps", (void*)&trt_SetMenuItemBitmaps},
+  {"ChangeMenuA", (void*)&trt_ChangeMenuA},
+  {"ChangeMenuW", (void*)&trt_ChangeMenuW},
+  {"LoadAcceleratorsA", (void*)&trt_LoadAcceleratorsA},
+  {"LoadAcceleratorsW", (void*)&trt_LoadAcceleratorsW},
+  {"TranslateAccelerator", (void*)&trt_TranslateAccelerator},
+  {"SetCoalescableTimer", (void*)&trt_SetCoalescableTimer},
+  {"SetSystemTimer", (void*)&trt_SetSystemTimer},
+  {"KillSystemTimer", (void*)&trt_KillSystemTimer},
+  {"SetWindowsHookA", (void*)&trt_SetWindowsHookA},
+  {"SetWindowsHookW", (void*)&trt_SetWindowsHookW},
+  {"UnhookWindowsHook", (void*)&trt_UnhookWindowsHook},
 };
 
 void trt_u32_gap_register(void) {

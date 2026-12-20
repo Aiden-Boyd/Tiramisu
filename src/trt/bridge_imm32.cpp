@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
 
 namespace {
 namespace immlog {
@@ -769,6 +770,74 @@ int TRT_GUEST_ABI imm_ImmSimulateHotKey(void* hwnd, u32 hotkey) {
   return 0;
 }
 
+// ---- Wine MSIX completion: WINNLS, ClientIMC, ImeDpi, CodePage, CTF ----
+static std::unordered_map<uintptr_t, int> g_winnls_ime_enabled;
+static u32 g_ctf_appcompat_flags = 0;
+
+u32 TRT_GUEST_ABI imm_GetKeyboardLayoutCP(u32 langid) {
+  switch (langid & 0x3FFu) {
+    case 0x11: return 932;
+    case 0x12: return 949;
+    case 0x04: return ((langid >> 10) == 0x01 || (langid >> 10) == 0x03) ? 950 : 936;
+    case 0x19: return 1251;
+    case 0x15: case 0x05: case 0x0E: case 0x18: return 1250;
+    case 0x08: return 1253;
+    case 0x1F: return 1254;
+    case 0x0D: return 1255;
+    case 0x01: return 1256;
+    case 0x25: case 0x26: case 0x27: return 1257;
+    case 0x2A: return 1258;
+    case 0x1E: return 874;
+    default:   return 1252;
+  }
+}
+int TRT_GUEST_ABI imm_ImmWINNLSEnableIME(void* hwnd, int enable) {
+  const uintptr_t key = (uintptr_t)hwnd;
+  const int prev = g_winnls_ime_enabled.count(key) ? g_winnls_ime_enabled[key] : 0;
+  g_winnls_ime_enabled[key] = enable ? 1 : 0;
+  return prev;
+}
+int TRT_GUEST_ABI imm_ImmWINNLSGetEnableStatus(void* hwnd) {
+  const auto it = g_winnls_ime_enabled.find((uintptr_t)hwnd);
+  return (it != g_winnls_ime_enabled.end()) ? it->second : 0;
+}
+u32 TRT_GUEST_ABI imm_ImmWINNLSGetIMEHotkey(void* hwnd) { (void)hwnd; return 0; }
+i64 TRT_GUEST_ABI imm_ImmSendIMEMessageExA(void* hwnd, i64 lparam) { (void)hwnd; (void)lparam; return 0; }
+i64 TRT_GUEST_ABI imm_ImmSendIMEMessageExW(void* hwnd, i64 lparam) { (void)hwnd; (void)lparam; return 0; }
+void* TRT_GUEST_ABI imm_ImmLockClientImc(void* himc) { return imm_ImmLockIMC(himc); }
+void TRT_GUEST_ABI imm_ImmUnlockClientImc(void* client_imc) {
+  if (!client_imc) return;
+  for (int i = 0; i < k_max_imc; ++i) {
+    if (g_imcs[i].used && &g_imcs[i].data == client_imc) {
+      if (g_imcs[i].lock_count > 0) --g_imcs[i].lock_count;
+      return;
+    }
+  }
+}
+void* TRT_GUEST_ABI imm_ImmLockImeDpi(void* hkl) { (void)hkl; return nullptr; }
+void TRT_GUEST_ABI imm_ImmUnlockImeDpi(void* ime_dpi) { (void)ime_dpi; }
+int TRT_GUEST_ABI imm_ImmGetImeInfoEx(void* info, u32 type, const void* key) { (void)info; (void)type; (void)key; return 0; }
+int TRT_GUEST_ABI imm_ImmRegisterClient(void* shared_info, void* hinst) { (void)shared_info; (void)hinst; return 1; }
+int TRT_GUEST_ABI imm_ImmSetActiveContextConsoleIME(void* hwnd, int flag) { (void)hwnd; (void)flag; return 1; }
+i64 TRT_GUEST_ABI imm_ImmSystemHandler(void* himc, u64 wparam, i64 lparam) { (void)himc; (void)wparam; (void)lparam; return 0; }
+i64 TRT_GUEST_ABI imm_ImmSendMessageToActiveDefImeWndW(u32 msg, u64 wparam, i64 lparam) { (void)msg; (void)wparam; (void)lparam; return 0; }
+int TRT_GUEST_ABI imm_ImmIMPGetIMEA(void* hwnd, void* ime) { (void)hwnd; (void)ime; return 0; }
+int TRT_GUEST_ABI imm_ImmIMPGetIMEW(void* hwnd, void* ime) { (void)hwnd; (void)ime; return 0; }
+int TRT_GUEST_ABI imm_ImmIMPQueryIMEA(void* ime) { (void)ime; return 0; }
+int TRT_GUEST_ABI imm_ImmIMPQueryIMEW(void* ime) { (void)ime; return 0; }
+int TRT_GUEST_ABI imm_ImmIMPSetIMEA(void* hwnd, void* ime) { (void)hwnd; (void)ime; return 0; }
+int TRT_GUEST_ABI imm_ImmIMPSetIMEW(void* hwnd, void* ime) { (void)hwnd; (void)ime; return 0; }
+i64 TRT_GUEST_ABI imm_wine_ime_wnd_proc(void* hwnd, u32 msg, u64 wparam, i64 lparam, int unicode) { (void)hwnd; (void)msg; (void)wparam; (void)lparam; (void)unicode; return 0; }
+int TRT_GUEST_ABI imm_CtfImmIsTextFrameServiceDisabled(void) { return 1; }
+int TRT_GUEST_ABI imm_CtfImmIsCiceroStartedInThread(void) { return 0; }
+int TRT_GUEST_ABI imm_CtfImmIsGuidMapEnable(void* himc) { (void)himc; return 0; }
+i32 TRT_GUEST_ABI imm_CtfImmGetGuidAtom(void* himc, u8 attr, u32* atom) { (void)himc; (void)attr; if (atom) *atom = 0; return 0; }
+u32 TRT_GUEST_ABI imm_CtfImmGetTMAEFlags(void) { return 0; }
+i32 TRT_GUEST_ABI imm_CtfImmTIMActivate(void* hkl) { (void)hkl; return 0; }
+i32 TRT_GUEST_ABI imm_CtfImmCoUninitialize(void) { return 0; }
+i64 TRT_GUEST_ABI imm_CtfImmNotify(u32 action, u64 wparam, i64 lparam) { (void)action; (void)wparam; (void)lparam; return 0; }
+void TRT_GUEST_ABI imm_CtfImmSetAppCompatFlags(u32 flags) { g_ctf_appcompat_flags = flags; }
+
 // ---- Cicero / Text Services (Wine marks these `stub` in imm32.spec) ----
 int TRT_GUEST_ABI imm_CtfImmHideToolbarWnd() { return 1; }
 int TRT_GUEST_ABI imm_CtfImmIsCiceroEnabled() { return 0; }
@@ -871,6 +940,37 @@ int trt_bridge_register_imm32(void) {
       {"CtfImmHideToolbarWnd", (void*)&imm_CtfImmHideToolbarWnd},
       {"CtfImmIsCiceroEnabled", (void*)&imm_CtfImmIsCiceroEnabled},
       {"CtfImmRestoreToolbarWnd", (void*)&imm_CtfImmRestoreToolbarWnd},
+      {"__wine_ime_wnd_proc", (void*)&imm_wine_ime_wnd_proc},
+      {"GetKeyboardLayoutCP", (void*)&imm_GetKeyboardLayoutCP},
+      {"ImmWINNLSEnableIME", (void*)&imm_ImmWINNLSEnableIME},
+      {"ImmWINNLSGetEnableStatus", (void*)&imm_ImmWINNLSGetEnableStatus},
+      {"ImmWINNLSGetIMEHotkey", (void*)&imm_ImmWINNLSGetIMEHotkey},
+      {"ImmSendIMEMessageExA", (void*)&imm_ImmSendIMEMessageExA},
+      {"ImmSendIMEMessageExW", (void*)&imm_ImmSendIMEMessageExW},
+      {"ImmLockClientImc", (void*)&imm_ImmLockClientImc},
+      {"ImmUnlockClientImc", (void*)&imm_ImmUnlockClientImc},
+      {"ImmLockImeDpi", (void*)&imm_ImmLockImeDpi},
+      {"ImmUnlockImeDpi", (void*)&imm_ImmUnlockImeDpi},
+      {"ImmGetImeInfoEx", (void*)&imm_ImmGetImeInfoEx},
+      {"ImmRegisterClient", (void*)&imm_ImmRegisterClient},
+      {"ImmSetActiveContextConsoleIME", (void*)&imm_ImmSetActiveContextConsoleIME},
+      {"ImmSystemHandler", (void*)&imm_ImmSystemHandler},
+      {"ImmSendMessageToActiveDefImeWndW", (void*)&imm_ImmSendMessageToActiveDefImeWndW},
+      {"ImmIMPGetIMEA", (void*)&imm_ImmIMPGetIMEA},
+      {"ImmIMPGetIMEW", (void*)&imm_ImmIMPGetIMEW},
+      {"ImmIMPQueryIMEA", (void*)&imm_ImmIMPQueryIMEA},
+      {"ImmIMPQueryIMEW", (void*)&imm_ImmIMPQueryIMEW},
+      {"ImmIMPSetIMEA", (void*)&imm_ImmIMPSetIMEA},
+      {"ImmIMPSetIMEW", (void*)&imm_ImmIMPSetIMEW},
+      {"CtfImmIsTextFrameServiceDisabled", (void*)&imm_CtfImmIsTextFrameServiceDisabled},
+      {"CtfImmIsCiceroStartedInThread", (void*)&imm_CtfImmIsCiceroStartedInThread},
+      {"CtfImmIsGuidMapEnable", (void*)&imm_CtfImmIsGuidMapEnable},
+      {"CtfImmGetGuidAtom", (void*)&imm_CtfImmGetGuidAtom},
+      {"CtfImmGetTMAEFlags", (void*)&imm_CtfImmGetTMAEFlags},
+      {"CtfImmTIMActivate", (void*)&imm_CtfImmTIMActivate},
+      {"CtfImmCoUninitialize", (void*)&imm_CtfImmCoUninitialize},
+      {"CtfImmNotify", (void*)&imm_CtfImmNotify},
+      {"CtfImmSetAppCompatFlags", (void*)&imm_CtfImmSetAppCompatFlags},
       // Wine `stub` entries in imm32.spec: exported, unimplemented in Wine.
   };
   trt_module_register("imm32.dll", TRT_ROUTE_BUILTIN, k_fns,

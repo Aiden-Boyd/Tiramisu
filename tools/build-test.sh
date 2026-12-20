@@ -1620,6 +1620,12 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_imm32.cpp "$out/libtrt.a" \
   -o "$out/test_imm32"
 "$out/test_imm32"
+
+# --- Lane 4: Wine user32/imm32 MSIX completion exports ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_wine_lane4_user32_imm32.cpp "$out/libtrt.a" \
+  -o "$out/test_wine_lane4_user32_imm32"
+"$out/test_wine_lane4_user32_imm32"
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_usp10.cpp "$out/libtrt.a" \
   -o "$out/test_usp10"
