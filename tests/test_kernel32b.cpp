@@ -353,6 +353,253 @@ int main(int argc, char** argv) {
           "kernel32 boot registers dstorage + oodle fallbacks");
   }
 
+
+  // ---- Wine POSIX-to-MSIX kernel32/kernelbase export completion tests ----
+  {
+    const char* k_new_exports[] = {
+      "RemoveDirectoryFromAppW", "ReplaceFileFromAppW", "SetFileAttributesFromAppW",
+      "GetFileAttributesFromAppW", "GetTempPath2A", "GetPackagePathByFullName",
+      "GetPackageFullName", "GetPackageFamilyName", "GetApplicationUserModelId",
+      "GetVolumePathNameA", "GetVolumePathNamesForVolumeNameA",
+      "GetVolumeNameForVolumeMountPointW", "GetVolumeNameForVolumeMountPointA",
+      "FindFirstVolumeA", "FindNextVolumeA", "DefineDosDeviceW", "DefineDosDeviceA",
+      "CreateSymbolicLinkA", "CreateHardLinkA", "CopyFileExA",
+      "MoveFileWithProgressW", "MoveFileWithProgressA", "ReplaceFileA",
+      "CreateDirectoryExA", "GetCompressedFileSizeW", "GetCompressedFileSizeA",
+      "GetBinaryTypeA", "CheckNameLegalDOS8Dot3W", "CheckNameLegalDOS8Dot3A",
+      "SetFileShortNameW", "SetFileShortNameA", "NeedCurrentDirectoryForExePathA",
+      "GetDllDirectoryA", "CallNamedPipeW", "CallNamedPipeA",
+      "GetNamedPipeClientSessionId", "GetNamedPipeServerSessionId", "SetStdHandleEx",
+      "GetNumberFormatW", "GetNumberFormatA", "GetNumberFormatEx",
+      "GetCurrencyFormatA", "GetCurrencyFormatEx", "GetStringTypeExW", "GetStringTypeExA",
+      "FoldStringW", "FoldStringA", "GetCalendarInfoW", "GetCalendarInfoA",
+      "GetCalendarInfoEx", "EnumDateFormatsW", "EnumDateFormatsA",
+      "EnumDateFormatsExW", "EnumDateFormatsExA", "EnumDateFormatsExEx",
+      "EnumTimeFormatsW", "EnumTimeFormatsA", "EnumTimeFormatsEx",
+      "GetUserDefaultGeoName", "GetGeoInfoEx", "GetProcessPreferredUILanguages",
+      "SetProcessPreferredUILanguages", "GetThreadPreferredUILanguages",
+      "SetThreadPreferredUILanguages", "GetSystemPreferredUILanguages",
+      "SetEnvironmentStringsW", "GetProductInfo", "QueryIdleProcessorCycleTime",
+      "QueryIdleProcessorCycleTimeEx", "EnumSystemFirmwareTables",
+      "GetSystemFirmwareTable", "GetFirmwareEnvironmentVariableW",
+      "GetFirmwareEnvironmentVariableA", "CreateFileTransactedW", "CreateFileTransactedA",
+      "DeleteFileTransactedW", "DeleteFileTransactedA", "MoveFileTransactedW",
+      "MoveFileTransactedA", "CopyFileTransactedW", "CopyFileTransactedA",
+      "CreateDirectoryTransactedW", "CreateDirectoryTransactedA",
+      "RemoveDirectoryTransactedW", "RemoveDirectoryTransactedA",
+      "GetFileAttributesTransactedW", "GetFileAttributesTransactedA",
+      "SetFileAttributesTransactedW", "SetFileAttributesTransactedA",
+      "GetFullPathNameTransactedW", "GetFullPathNameTransactedA",
+      "GetLongPathNameTransactedW", "GetLongPathNameTransactedA",
+      "GetCompressedFileSizeTransactedW", "GetCompressedFileSizeTransactedA",
+      "CreateHardLinkTransactedW", "CreateHardLinkTransactedA",
+      "CreateSymbolicLinkTransactedW", "CreateSymbolicLinkTransactedA",
+      "FindFirstFileTransactedW", "FindFirstFileTransactedA",
+    };
+    int all_resolved = 1;
+    for (const char* sym : k_new_exports) {
+      if (!trt_resolve_module(nullptr, "kernel32.dll", sym, 0) ||
+          !trt_resolve_module(nullptr, "kernelbase.dll", sym, 0)) {
+        printf("MISSING export: %s\n", sym);
+        all_resolved = 0;
+      }
+    }
+    CHECK(all_resolved == 1,
+          "all 101 new Wine POSIX-to-MSIX exports resolve in kernel32.dll and kernelbase.dll");
+
+    // 1. Upgraded GetFileInformationByHandleEx + GetFinalPathNameByHandleW/A
+    using fn_cf_a = void* (TRT_STDCALL *)(const char*, u32, u32, void*, u32, u32, void*);
+    using fn_wf = int (TRT_STDCALL *)(void*, const void*, u32, u32*, void*);
+    using fn_ch = int (TRT_STDCALL *)(void*);
+    using fn_gfi_ex = int (TRT_STDCALL *)(void*, int, void*, u32);
+    using fn_gfp_w = u32 (TRT_STDCALL *)(void*, u16*, u32, u32);
+    using fn_gfp_a = u32 (TRT_STDCALL *)(void*, char*, u32, u32);
+    auto cf_a = reinterpret_cast<fn_cf_a>(trt_resolve_module(nullptr, "kernel32.dll", "CreateFileA", 0));
+    auto wf_fn = reinterpret_cast<fn_wf>(trt_resolve_module(nullptr, "kernel32.dll", "WriteFile", 0));
+    auto ch_fn = reinterpret_cast<fn_ch>(trt_resolve_module(nullptr, "kernel32.dll", "CloseHandle", 0));
+    auto gfi_ex = reinterpret_cast<fn_gfi_ex>(trt_resolve_module(nullptr, "kernel32.dll", "GetFileInformationByHandleEx", 0));
+    auto gfp_w = reinterpret_cast<fn_gfp_w>(trt_resolve_module(nullptr, "kernel32.dll", "GetFinalPathNameByHandleW", 0));
+    auto gfp_a = reinterpret_cast<fn_gfp_a>(trt_resolve_module(nullptr, "kernel32.dll", "GetFinalPathNameByHandleA", 0));
+
+    void* fh = cf_a("C:\\wine_lane1_probe.txt", 0xC0000000u, 0, nullptr, 2u /*CREATE_ALWAYS*/, 0x80u, nullptr);
+    CHECK(fh && fh != (void*)(uintptr_t)-1, "CreateFileA creates VFS probe file");
+    if (fh && fh != (void*)(uintptr_t)-1) {
+      u32 written = 0;
+      const char payload[] = "hello-msix-vfs";
+      CHECK(wf_fn(fh, payload, (u32)(sizeof(payload) - 1), &written, nullptr) == 1 && written == 14u,
+            "WriteFile writes 14 bytes to VFS probe file");
+
+      // FileStreamInfo (7), FileCompressionInfo (8), FileAttributeTagInfo (9),
+      // FileStandardLinkInfo (11), FileStorageInfo (16), FileAlignmentInfo (17), FileIdInfo (18)
+      u8 sbuf[64] = {};
+      CHECK(gfi_ex(fh, 7, sbuf, sizeof(sbuf)) == 1 && *(u64*)(sbuf + 8) == 14u,
+            "GetFileInformationByHandleEx(FileStreamInfo) reports 14-byte ::$DATA stream");
+      u8 cbuf[16] = {};
+      CHECK(gfi_ex(fh, 8, cbuf, sizeof(cbuf)) == 1 && *(u64*)cbuf == 14u,
+            "GetFileInformationByHandleEx(FileCompressionInfo) reports size");
+      u32 tbuf[2] = {};
+      CHECK(gfi_ex(fh, 9, tbuf, sizeof(tbuf)) == 1 && tbuf[0] == 0x80u && tbuf[1] == 0u,
+            "GetFileInformationByHandleEx(FileAttributeTagInfo) reports normal file");
+      u32 lbuf[3] = {};
+      CHECK(gfi_ex(fh, 11, lbuf, sizeof(lbuf)) == 1 && lbuf[0] == 1u && lbuf[1] == 1u,
+            "GetFileInformationByHandleEx(FileStandardLinkInfo) reports 1 link");
+      u32 stbuf[7] = {};
+      CHECK(gfi_ex(fh, 16, stbuf, sizeof(stbuf)) == 1 && stbuf[0] == 512u && stbuf[1] == 4096u,
+            "GetFileInformationByHandleEx(FileStorageInfo) reports 512/4096 sectors");
+      u32 abuf = 99u;
+      CHECK(gfi_ex(fh, 17, &abuf, sizeof(abuf)) == 1 && abuf == 0u,
+            "GetFileInformationByHandleEx(FileAlignmentInfo) reports byte alignment");
+      u64 idbuf[3] = {};
+      CHECK(gfi_ex(fh, 18, idbuf, sizeof(idbuf)) == 1 && idbuf[0] == 0x54525431ULL && idbuf[1] != 0,
+            "GetFileInformationByHandleEx(FileIdInfo) reports deterministic 128-bit FileId");
+
+      // VOLUME_NAME_GUID (0x1) & GetFinalPathNameByHandleA ERROR_INSUFFICIENT_BUFFER
+      u16 guid_path[256] = {};
+      u32 glen = gfp_w(fh, guid_path, 256u, 0x1u);
+      CHECK(glen > 40u && guid_path[4] == 'V' && guid_path[5] == 'o',
+            "GetFinalPathNameByHandleW(VOLUME_NAME_GUID) returns Volume{...} path");
+      char tiny[4] = {};
+      u32 need = gfp_a(fh, tiny, sizeof(tiny), 0u);
+      CHECK(need > sizeof(tiny) && trt_GetLastError() == 122u,
+            "GetFinalPathNameByHandleA sets ERROR_INSUFFICIENT_BUFFER on tiny buffer");
+
+      ch_fn(fh);
+    }
+
+    // 2. GetCompressedFileSizeA, MoveFileWithProgressA, CopyFileTransactedA, DeleteFileTransactedA
+    using fn_gcfs_a = u32 (TRT_STDCALL *)(const char*, u32*);
+    auto gcfs_a = reinterpret_cast<fn_gcfs_a>(trt_resolve_module(nullptr, "kernel32.dll", "GetCompressedFileSizeA", 0));
+    u32 hi_sz = 99u;
+    CHECK(gcfs_a("C:\\wine_lane1_probe.txt", &hi_sz) == 14u && hi_sz == 0u,
+          "GetCompressedFileSizeA returns real VFS file size");
+
+    using fn_copy_tx = int (TRT_STDCALL *)(const char*, const char*, void*, void*, int*, u32, void*);
+    auto copy_tx = reinterpret_cast<fn_copy_tx>(trt_resolve_module(nullptr, "kernel32.dll", "CopyFileTransactedA", 0));
+    CHECK(copy_tx("C:\\wine_lane1_probe.txt", "C:\\wine_lane1_copy.txt", nullptr, nullptr, nullptr, 0, nullptr) == 1,
+          "CopyFileTransactedA copies VFS file");
+
+    using fn_mv_prog = int (TRT_STDCALL *)(const char*, const char*, void*, void*, u32);
+    auto mv_prog = reinterpret_cast<fn_mv_prog>(trt_resolve_module(nullptr, "kernel32.dll", "MoveFileWithProgressA", 0));
+    CHECK(mv_prog("C:\\wine_lane1_copy.txt", "C:\\wine_lane1_moved.txt", nullptr, nullptr, 0x1u) == 1,
+          "MoveFileWithProgressA moves VFS file");
+
+    using fn_del_tx = int (TRT_STDCALL *)(const char*, void*);
+    auto del_tx = reinterpret_cast<fn_del_tx>(trt_resolve_module(nullptr, "kernel32.dll", "DeleteFileTransactedA", 0));
+    CHECK(del_tx("C:\\wine_lane1_moved.txt", nullptr) == 1 && del_tx("C:\\wine_lane1_probe.txt", nullptr) == 1,
+          "DeleteFileTransactedA cleans up VFS probe files");
+
+    // 3. Volume, Mount Point, DOS Device, 8.3 Legal Name, TempPath2A, AppModel
+    using fn_vol_mp = int (TRT_STDCALL *)(const char*, char*, u32);
+    auto vol_mp = reinterpret_cast<fn_vol_mp>(trt_resolve_module(nullptr, "kernel32.dll", "GetVolumeNameForVolumeMountPointA", 0));
+    char vol_buf[80] = {};
+    CHECK(vol_mp("C:\\", vol_buf, sizeof(vol_buf)) == 1 && strstr(vol_buf, "Volume{54525431") != nullptr,
+          "GetVolumeNameForVolumeMountPointA returns VFS volume GUID");
+
+    using fn_ffv_a = void* (TRT_STDCALL *)(char*, u32);
+    using fn_fnv_a = int (TRT_STDCALL *)(void*, char*, u32);
+    auto ffv_a = reinterpret_cast<fn_ffv_a>(trt_resolve_module(nullptr, "kernel32.dll", "FindFirstVolumeA", 0));
+    auto fnv_a = reinterpret_cast<fn_fnv_a>(trt_resolve_module(nullptr, "kernel32.dll", "FindNextVolumeA", 0));
+    char fvb[80] = {};
+    void* vh = ffv_a(fvb, sizeof(fvb));
+    CHECK(vh != (void*)(uintptr_t)-1 && strstr(fvb, "Volume{54525431") != nullptr &&
+          fnv_a(vh, fvb, sizeof(fvb)) == 0 && trt_GetLastError() == 18u,
+          "FindFirstVolumeA / FindNextVolumeA enumerate single VFS volume");
+
+    using fn_ddd_a = int (TRT_STDCALL *)(u32, const char*, const char*);
+    auto ddd_a = reinterpret_cast<fn_ddd_a>(trt_resolve_module(nullptr, "kernel32.dll", "DefineDosDeviceA", 0));
+    CHECK(ddd_a(0u, "X:", "\\Device\\HarddiskVolume1") == 1 &&
+          ddd_a(0x2u /*DDD_REMOVE_DEFINITION*/, "X:", nullptr) == 1,
+          "DefineDosDeviceA adds and removes virtual DOS device");
+
+    using fn_83_a = int (TRT_STDCALL *)(const char*, char*, u32, int*, int*);
+    auto chk83 = reinterpret_cast<fn_83_a>(trt_resolve_module(nullptr, "kernel32.dll", "CheckNameLegalDOS8Dot3A", 0));
+    int sp = -1, leg = -1;
+    CHECK(chk83("README.TXT", nullptr, 0, &sp, &leg) == 1 && leg == 1 && sp == 0,
+          "CheckNameLegalDOS8Dot3A accepts legal 8.3 name");
+    CHECK(chk83("LONGFILENAME.TEXT", nullptr, 0, &sp, &leg) == 1 && leg == 0,
+          "CheckNameLegalDOS8Dot3A rejects >8.3 name");
+
+    using fn_tp2a = u32 (TRT_STDCALL *)(u32, char*);
+    auto tp2a = reinterpret_cast<fn_tp2a>(trt_resolve_module(nullptr, "kernel32.dll", "GetTempPath2A", 0));
+    char tbuf[128] = {};
+    CHECK(tp2a(sizeof(tbuf), tbuf) > 0 && strstr(tbuf, "C:\\") != nullptr,
+          "GetTempPath2A returns VFS temp path");
+
+    using fn_pkg = u32 (TRT_STDCALL *)(void*, u32*, u16*);
+    auto pkg_full = reinterpret_cast<fn_pkg>(trt_resolve_module(nullptr, "kernel32.dll", "GetPackageFullName", 0));
+    u32 plen = 99u;
+    CHECK(pkg_full((void*)(uintptr_t)-1, &plen, nullptr) == 15700u && plen == 0u,
+          "GetPackageFullName returns APPMODEL_ERROR_NO_PACKAGE for current process");
+
+    // 4. Number & Currency Formatting, FoldString, CalendarInfo, Geo, MUI
+    using fn_nf_a = int (TRT_STDCALL *)(u32, u32, const char*, const void*, char*, int);
+    auto nf_a = reinterpret_cast<fn_nf_a>(trt_resolve_module(nullptr, "kernel32.dll", "GetNumberFormatA", 0));
+    char nbuf[64] = {};
+    CHECK(nf_a(0x0409u, 0, "1234567.8", nullptr, nbuf, sizeof(nbuf)) > 0 &&
+          strcmp(nbuf, "1,234,567.80") == 0,
+          "GetNumberFormatA formats grouped decimal string");
+
+    using fn_cf_a2 = int (TRT_STDCALL *)(u32, u32, const char*, const void*, char*, int);
+    auto cf_a2 = reinterpret_cast<fn_cf_a2>(trt_resolve_module(nullptr, "kernel32.dll", "GetCurrencyFormatA", 0));
+    char curbuf[64] = {};
+    CHECK(cf_a2(0x0409u, 0, "-1234.5", nullptr, curbuf, sizeof(curbuf)) > 0 &&
+          strcmp(curbuf, "($1,234.50)") == 0,
+          "GetCurrencyFormatA formats negative currency string");
+
+    using fn_fold_w = int (TRT_STDCALL *)(u32, const u16*, int, u16*, int);
+    auto fold_w = reinterpret_cast<fn_fold_w>(trt_resolve_module(nullptr, "kernel32.dll", "FoldStringW", 0));
+    const u16 fw_in[] = {0xFF11u, 0xFF12u, 0x00DFu, 0};  // fullwidth '1','2' + sharp-s
+    u16 fw_out[16] = {};
+    int fn_res = fold_w(0x0080u | 0x2000u, fw_in, -1, fw_out, 16);
+    CHECK(fn_res == 5 && fw_out[0] == '1' && fw_out[1] == '2' && fw_out[2] == 's' && fw_out[3] == 's',
+          "FoldStringW folds fullwidth digits and expands ligatures");
+
+    using fn_cal_a = int (TRT_STDCALL *)(u32, u32, u32, char*, int, u32*);
+    auto cal_a = reinterpret_cast<fn_cal_a>(trt_resolve_module(nullptr, "kernel32.dll", "GetCalendarInfoA", 0));
+    u32 max_yr = 0;
+    char cal_name[64] = {};
+    CHECK(cal_a(0x0409u, 1u, 0x20000030u /*CAL_RETURN_NUMBER|CAL_ITWODIGITYEARMAX*/, nullptr, 0, &max_yr) == 2 &&
+          max_yr == 2049u,
+          "GetCalendarInfoA returns CAL_ITWODIGITYEARMAX=2049");
+    CHECK(cal_a(0x0409u, 1u, 0x0002u /*CAL_SCALNAME*/, cal_name, sizeof(cal_name), nullptr) > 0 &&
+          strcmp(cal_name, "Gregorian Calendar") == 0,
+          "GetCalendarInfoA returns Gregorian Calendar name");
+
+    using fn_geo_n = int (TRT_STDCALL *)(u16*, int);
+    auto geo_n = reinterpret_cast<fn_geo_n>(trt_resolve_module(nullptr, "kernel32.dll", "GetUserDefaultGeoName", 0));
+    u16 gname[8] = {};
+    CHECK(geo_n(gname, 8) == 3 && gname[0] == 'U' && gname[1] == 'S' && gname[2] == 0,
+          "GetUserDefaultGeoName returns US");
+
+    using fn_mui_get = int (TRT_STDCALL *)(u32, u32*, u16*, u32*);
+    using fn_mui_set = int (TRT_STDCALL *)(u32, const u16*, u32*);
+    auto mui_set_t = reinterpret_cast<fn_mui_set>(trt_resolve_module(nullptr, "kernel32.dll", "SetThreadPreferredUILanguages", 0));
+    auto mui_get_t = reinterpret_cast<fn_mui_get>(trt_resolve_module(nullptr, "kernel32.dll", "GetThreadPreferredUILanguages", 0));
+    const u16 fr_zz[] = {'f','r','-','F','R',0,0};
+    u32 nlang = 0, cch_m = 32;
+    u16 mbuf[32] = {};
+    CHECK(mui_set_t(0x8u, fr_zz, &nlang) == 1 && nlang == 1u &&
+          mui_get_t(0x8u, &nlang, mbuf, &cch_m) == 1 && mbuf[0] == 'f' && mbuf[1] == 'r',
+          "Set/GetThreadPreferredUILanguages round-trips MUI language list");
+    mui_set_t(0x8u, nullptr, &nlang);  // reset to default
+
+    // 5. ProductInfo & QueryIdleProcessorCycleTime
+    using fn_prod = int (TRT_STDCALL *)(u32, u32, u32, u32, u32*);
+    auto prod = reinterpret_cast<fn_prod>(trt_resolve_module(nullptr, "kernel32.dll", "GetProductInfo", 0));
+    u32 ptype = 0;
+    CHECK(prod(10u, 0u, 0u, 0u, &ptype) == 1 && ptype == 0x30u,
+          "GetProductInfo reports PRODUCT_PROFESSIONAL");
+
+    using fn_idle = int (TRT_STDCALL *)(u32*, u64*);
+    auto idle_fn = reinterpret_cast<fn_idle>(trt_resolve_module(nullptr, "kernel32.dll", "QueryIdleProcessorCycleTime", 0));
+    u32 ilen = 0;
+    CHECK(idle_fn(&ilen, nullptr) == 1 && ilen == 64u,
+          "QueryIdleProcessorCycleTime reports 8-CPU buffer size");
+    u64 itimes[8] = {};
+    CHECK(idle_fn(&ilen, itimes) == 1 && itimes[0] > 0,
+          "QueryIdleProcessorCycleTime fills per-CPU idle cycle times");
+  }
+
   if (failures) {
     printf("\nRESULT: %d FAIL\n", failures);
     return 1;

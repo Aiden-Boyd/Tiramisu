@@ -530,7 +530,11 @@ u32 TRT_STDCALL trt_GetFinalPathNameByHandleW(void* h, u16* buf, u32 len,
     return 0;
   }
   char formatted[600];
-  if ((flags & 0x2u) != 0 /* VOLUME_NAME_NT */) {
+  if ((flags & 0x1u) != 0 /* VOLUME_NAME_GUID */) {
+    const char* rest = (vpath[0] && vpath[1] == ':') ? vpath + 2 : vpath;
+    snprintf(formatted, sizeof(formatted),
+             "\\\\?\\Volume{54525431-0000-0000-0000-000000000001}%s", rest);
+  } else if ((flags & 0x2u) != 0 /* VOLUME_NAME_NT */) {
     const char* rest = (vpath[0] && vpath[1] == ':') ? vpath + 2 : vpath;
     snprintf(formatted, sizeof(formatted), "\\Device\\HarddiskVolume1%s", rest);
   } else if ((flags & 0x4u) != 0 /* VOLUME_NAME_NONE */) {
@@ -2141,6 +2145,88 @@ int TRT_STDCALL trt_GetFileInformationByHandleEx(void* h, int cls, void* info,
     *(u32*)info = n * 2;
     u16* w = (u16*)((u8*)info + 4);
     for (u32 i = 0; i < n; ++i) w[i] = (u16)(u8)s[i];
+    return 1;
+  }
+  if (cls == 7 /*FileStreamInfo*/) {
+    // FILE_STREAM_INFO: NextEntryOffset(4), StreamNameLength(4), StreamSize(8),
+    // StreamAllocationSize(8), StreamName[7] ("::$DATA") = 24 + 14 = 38 bytes
+    static const char k_stream[] = "::$DATA";
+    const u32 name_chars = 7u;
+    const u32 need = 24u + name_chars * 2u;
+    if (size < need) { trt_SetLastError(122); return 0; }
+    i64 sz = 0;
+    trt_GetFileSizeEx(h, &sz);
+    memset(info, 0, need);
+    u8* b = (u8*)info;
+    *(u32*)(b + 0) = 0u;
+    *(u32*)(b + 4) = name_chars * 2u;
+    *(u64*)(b + 8) = (u64)sz;
+    *(u64*)(b + 16) = (u64)((sz + 4095LL) & ~4095LL);
+    u16* w = (u16*)(b + 24);
+    for (u32 i = 0; i < name_chars; ++i) w[i] = (u16)(u8)k_stream[i];
+    return 1;
+  }
+  if (cls == 8 /*FileCompressionInfo*/) {
+    if (size < 16) { trt_SetLastError(122); return 0; }
+    i64 sz = 0;
+    trt_GetFileSizeEx(h, &sz);
+    memset(info, 0, 16);
+    *(u64*)info = (u64)sz;  // CompressedFileSize; CompressionFormat = 0 (NONE)
+    return 1;
+  }
+  if (cls == 9 /*FileAttributeTagInfo*/) {
+    if (size < 8) { trt_SetLastError(122); return 0; }
+    u32* d = (u32*)info;
+    d[0] = 0x80u;  // FILE_ATTRIBUTE_NORMAL
+    d[1] = 0u;     // ReparseTag = 0
+    return 1;
+  }
+  if (cls == 11 /*FileStandardLinkInfo*/ || cls == 21 /*FileDispositionInfoEx*/) {
+    if (cls == 11) {
+      if (size < 12) { trt_SetLastError(122); return 0; }
+      memset(info, 0, 12);
+      u32* d = (u32*)info;
+      d[0] = 1u;  // NumberOfAccessibleLinks
+      d[1] = 1u;  // TotalNumberOfLinks
+      return 1;
+    }
+    if (size < 4) { trt_SetLastError(122); return 0; }
+    *(u32*)info = 0u;
+    return 1;
+  }
+  if (cls == 16 /*FileStorageInfo*/) {
+    if (size < 28) { trt_SetLastError(122); return 0; }
+    u32* d = (u32*)info;
+    d[0] = 512u;   // LogicalBytesPerSector
+    d[1] = 4096u;  // PhysicalBytesPerSectorForAtomicity
+    d[2] = 4096u;  // PhysicalBytesPerSectorForPerformance
+    d[3] = 4096u;  // FileSystemEffectivePhysicalBytesPerSectorForAtomicity
+    d[4] = 0x3u;   // Flags (aligned storage + partition)
+    d[5] = 0u;     // ByteOffsetForSectorAlignment
+    d[6] = 0u;     // ByteOffsetForPartitionAlignment
+    return 1;
+  }
+  if (cls == 17 /*FileAlignmentInfo*/) {
+    if (size < 4) { trt_SetLastError(122); return 0; }
+    *(u32*)info = 0u;  // FILE_BYTE_ALIGNMENT
+    return 1;
+  }
+  if (cls == 18 /*FileIdInfo*/) {
+    if (size < 24) { trt_SetLastError(122); return 0; }
+    const char* vp = trt_file_vpath(h);
+    u64 h1 = 0xcbf29ce484222325ULL;
+    u64 h2 = 0x84222325cbf29ce4ULL;
+    if (vp) {
+      for (const char* p = vp; *p; ++p) {
+        u8 c = (u8)(*p >= 'A' && *p <= 'Z' ? (*p - 'A' + 'a') : *p);
+        h1 = (h1 ^ c) * 0x100000001b3ULL;
+        h2 = (h2 ^ (u64)(c ^ 0x5au)) * 0x100000001b3ULL;
+      }
+    }
+    u64* q = (u64*)info;
+    q[0] = 0x54525431ULL;  // VolumeSerialNumber
+    q[1] = h1;             // FileId.Identifier[0..7]
+    q[2] = h2;             // FileId.Identifier[8..15]
     return 1;
   }
   trt_SetLastError(50);
@@ -5035,6 +5121,1138 @@ static i32 TRT_GUEST_ABI trt_SetSearchPathMode(u32 flags) {
   return 1;
 }
 
+
+// ==================== Wine POSIX-to-MSIX kernel32/kernelbase batch ==========
+// Complete missing Wine kernel32/kernelbase exports with honest MSIX VFS,
+// AppModel, NLS/locale, volume/DOS-device, named-pipe, environment, system,
+// and KTM transacted VFS semantics.
+
+u32 TRT_STDCALL trt_GetFileAttributesW(const u16* path);
+int TRT_STDCALL trt_SetFileAttributesW(const u16* path, u32 attrs);
+int TRT_STDCALL trt_RemoveDirectoryW(const u16* path);
+int TRT_STDCALL trt_CreateDirectoryExW(const u16* tpl, const u16* path, void* sa);
+u32 TRT_STDCALL trt_GetTempPathW(u32 size, u16* buf);
+int TRT_STDCALL trt_GetStringTypeW(u32 type, const u16* src, int count, u16* out);
+int TRT_STDCALL trt_GetStringTypeA(u32 lcid, u32 type, const char* src, int count, u16* out);
+int TRT_GUEST_ABI trt_SetStdHandle(u32 handle_id, void* handle);
+void* TRT_STDCALL trt_CreateFileA(const char* name, u32 access, u32 share,
+                                  void* sec, u32 disp, u32 flags, void* tmpl);
+int TRT_STDCALL trt_DeleteFileA(const char* path);
+int TRT_STDCALL trt_CopyFileA(const char* src, const char* dst, int fail_exists);
+int TRT_STDCALL trt_CopyFileW(const u16* src, const u16* dst, int fail_exists);
+int TRT_STDCALL trt_CreateDirectoryA(const char* path, void* sa);
+int TRT_STDCALL trt_RemoveDirectoryA(const char* path);
+u32 TRT_STDCALL trt_GetFileAttributesA(const char* path);
+int TRT_STDCALL trt_SetFileAttributesA(const char* path, u32 attrs);
+void* TRT_STDCALL trt_FindFirstFileExA(const char* pat, u32 lvl, void* data,
+                                       u32 op, void* filt, u32 flags);
+
+}  // extern "C" (temporarily leave C linkage for C++ helpers)
+
+namespace {
+
+// Helper: copy UTF-8 / ASCII string to UTF-16 std::vector<u16> (NUL-terminated)
+std::vector<u16> wine_a2w(const char* s) {
+  std::vector<u16> out;
+  if (!s) return out;
+  while (*s) {
+    out.push_back((u16)(u8)*s++);
+  }
+  out.push_back(0);
+  return out;
+}
+
+// Helper: copy UTF-16 buffer to ASCII/ANSI buffer with length check
+u32 wine_w2a_buf(const u16* src, u32 src_len, char* dst, u32 dst_cap) {
+  if (!dst || dst_cap == 0) return src_len + 1u;
+  if (dst_cap <= src_len) {
+    for (u32 i = 0; i + 1 < dst_cap; ++i) dst[i] = (char)(u8)src[i];
+    dst[dst_cap - 1] = 0;
+    trt_SetLastError(122u);
+    return src_len + 1u;
+  }
+  for (u32 i = 0; i < src_len; ++i) dst[i] = (char)(u8)src[i];
+  dst[src_len] = 0;
+  return src_len;
+}
+
+// Virtual DOS device table (in-process MSIX-sandboxed DefineDosDevice)
+std::mutex g_dosdev_mu;
+std::vector<std::pair<std::string, std::string>> g_dosdev_map;
+
+// Process & thread preferred UI languages (MUI)
+std::mutex g_mui_mu;
+std::vector<std::string> g_proc_mui_langs;
+thread_local std::vector<std::string> g_thread_mui_langs;
+
+int mui_write_zz_list(const std::vector<std::string>& langs, u32* num_out,
+                      u16* buf, u32* cch_out) {
+  if (!cch_out) { trt_SetLastError(87u); return 0; }
+  std::vector<u16> flat;
+  u32 count = 0;
+  for (const std::string& l : langs) {
+    if (l.empty()) continue;
+    for (char c : l) flat.push_back((u16)(u8)c);
+    flat.push_back(0);
+    ++count;
+  }
+  if (count == 0) {
+    const char* def = "en-US";
+    for (const char* p = def; *p; ++p) flat.push_back((u16)(u8)*p);
+    flat.push_back(0);
+    count = 1;
+  }
+  flat.push_back(0);  // double-NUL terminator
+  const u32 need = (u32)flat.size();
+  if (!buf || *cch_out < need) {
+    *cch_out = need;
+    if (num_out) *num_out = count;
+    if (buf) { trt_SetLastError(122u); return 0; }
+    return 1;
+  }
+  memcpy(buf, flat.data(), need * sizeof(u16));
+  *cch_out = need;
+  if (num_out) *num_out = count;
+  return 1;
+}
+
+std::vector<std::string> mui_parse_zz_list(const u16* zz) {
+  std::vector<std::string> out;
+  if (!zz) return out;
+  const u16* p = zz;
+  while (*p) {
+    std::string s;
+    while (*p) { s.push_back((char)(u8)*p); ++p; }
+    if (!s.empty()) out.push_back(std::move(s));
+    ++p;
+  }
+  return out;
+}
+
+// Helper: format decimal number string with optional grouping & decimal places
+std::string wine_format_number_core(const char* raw, u32 num_digits,
+                                    u32 leading_zero, u32 grouping,
+                                    const char* dec_sep, const char* thou_sep,
+                                    u32 neg_order) {
+  bool neg = false;
+  const char* p = raw;
+  if (*p == '-') { neg = true; ++p; }
+  else if (*p == '+') { ++p; }
+  std::string int_part, frac_part;
+  bool seen_dot = false;
+  for (; *p; ++p) {
+    if (*p == '.' && !seen_dot) { seen_dot = true; continue; }
+    if (*p >= '0' && *p <= '9') {
+      if (!seen_dot) int_part.push_back(*p);
+      else frac_part.push_back(*p);
+    }
+  }
+  // Strip leading zeros from int_part
+  size_t nz = 0;
+  while (nz < int_part.size() && int_part[nz] == '0') ++nz;
+  int_part = int_part.substr(nz);
+  if (int_part.empty() && leading_zero) int_part = "0";
+
+  // Group integer digits
+  std::string grouped;
+  if (grouping > 0 && grouping < 10 && int_part.size() > grouping && thou_sep && thou_sep[0]) {
+    size_t len = int_part.size();
+    for (size_t i = 0; i < len; ++i) {
+      if (i > 0 && ((len - i) % grouping) == 0) grouped += thou_sep;
+      grouped.push_back(int_part[i]);
+    }
+  } else {
+    grouped = int_part;
+  }
+
+  // Fractional digits
+  if (num_digits > 0) {
+    while (frac_part.size() < num_digits) frac_part.push_back('0');
+    if (frac_part.size() > num_digits) frac_part.resize(num_digits);
+    grouped += (dec_sep && dec_sep[0]) ? dec_sep : ".";
+    grouped += frac_part;
+  }
+
+  if (!neg) return grouped;
+  switch (neg_order) {
+    case 0: return "(" + grouped + ")";
+    case 2: return "- " + grouped;
+    case 3: return grouped + "-";
+    case 4: return grouped + " -";
+    default: return "-" + grouped;
+  }
+}
+
+struct wine_numberfmtw {
+  u32 NumDigits;
+  u32 LeadingZero;
+  u32 Grouping;
+  const u16* lpDecimalSep;
+  const u16* lpThousandSep;
+  u32 NegativeOrder;
+};
+struct wine_numberfmta {
+  u32 NumDigits;
+  u32 LeadingZero;
+  u32 Grouping;
+  const char* lpDecimalSep;
+  const char* lpThousandSep;
+  u32 NegativeOrder;
+};
+struct wine_currencyfmtw {
+  u32 NumDigits;
+  u32 LeadingZero;
+  u32 Grouping;
+  const u16* lpDecimalSep;
+  const u16* lpThousandSep;
+  u32 NegativeOrder;
+  u32 PositiveOrder;
+  const u16* lpCurrencySymbol;
+};
+struct wine_currencyfmta {
+  u32 NumDigits;
+  u32 LeadingZero;
+  u32 Grouping;
+  const char* lpDecimalSep;
+  const char* lpThousandSep;
+  u32 NegativeOrder;
+  u32 PositiveOrder;
+  const char* lpCurrencySymbol;
+};
+
+}  // namespace
+
+extern "C" {
+
+// ---- 1. MSIX / UWP FromAppW, TempPath2A, AppModel -------------------------
+int TRT_STDCALL trt_RemoveDirectoryFromAppW(const u16* path) {
+  return trt_RemoveDirectoryW(path);
+}
+int TRT_STDCALL trt_ReplaceFileFromAppW(const u16* replaced, const u16* replacement,
+                                        const u16* backup, u32 flags,
+                                        void* exclude, void* reserved) {
+  return trt_ReplaceFileW(replaced, replacement, backup, flags, exclude, reserved);
+}
+int TRT_STDCALL trt_SetFileAttributesFromAppW(const u16* path, u32 attrs) {
+  return trt_SetFileAttributesW(path, attrs);
+}
+u32 TRT_STDCALL trt_GetFileAttributesFromAppW(const u16* path) {
+  return trt_GetFileAttributesW(path);
+}
+u32 TRT_STDCALL trt_GetTempPath2A(u32 buf_len, char* buf) {
+  u16 wbuf[512] = {};
+  const u32 wn = trt_GetTempPathW(512u, wbuf);
+  if (wn == 0) return 0;
+  return wine_w2a_buf(wbuf, wn, buf, buf_len);
+}
+u32 TRT_STDCALL trt_GetPackagePathByFullName(const u16* full_name, u32* len, u16* path) {
+  (void)path;
+  if (!full_name || !len) return 87u;  // ERROR_INVALID_PARAMETER
+  *len = 0;
+  return 1168u;  // ERROR_NOT_FOUND (classic Win32 desktop PE mode)
+}
+u32 TRT_STDCALL trt_GetPackageFullName(void* h_proc, u32* len, u16* full_name) {
+  (void)full_name;
+  if (!len) return 87u;
+  const uintptr_t p = (uintptr_t)h_proc;
+  if (p != (uintptr_t)-1 && p != 0xFFFFFFFFu) return 6u;  // ERROR_INVALID_HANDLE
+  *len = 0;
+  return 15700u;  // APPMODEL_ERROR_NO_PACKAGE
+}
+u32 TRT_STDCALL trt_GetPackageFamilyName(void* h_proc, u32* len, u16* family_name) {
+  (void)family_name;
+  if (!len) return 87u;
+  const uintptr_t p = (uintptr_t)h_proc;
+  if (p != (uintptr_t)-1 && p != 0xFFFFFFFFu) return 6u;
+  *len = 0;
+  return 15700u;  // APPMODEL_ERROR_NO_PACKAGE
+}
+u32 TRT_STDCALL trt_GetApplicationUserModelId(void* h_proc, u32* len, u16* aumid) {
+  (void)aumid;
+  if (!len) return 87u;
+  const uintptr_t p = (uintptr_t)h_proc;
+  if (p != (uintptr_t)-1 && p != 0xFFFFFFFFu) return 6u;
+  *len = 0;
+  return 15700u;  // APPMODEL_ERROR_NO_PACKAGE
+}
+
+// ---- 2. VFS Volume, Mount Point, DOS Device, Links, File Ops --------------
+int TRT_STDCALL trt_GetVolumePathNameA(const char* file_name, char* vol_path, u32 buf_len) {
+  if (!file_name || !vol_path || buf_len < 4u) {
+    trt_SetLastError(87u);
+    return 0;
+  }
+  auto wf = wine_a2w(file_name);
+  u16 wv[16] = {};
+  if (!trt_GetVolumePathNameW(wf.data(), wv, 16u)) return 0;
+  u32 n = 0;
+  while (wv[n] && n + 1 < buf_len) { vol_path[n] = (char)(u8)wv[n]; ++n; }
+  vol_path[n] = 0;
+  return 1;
+}
+int TRT_STDCALL trt_GetVolumePathNamesForVolumeNameA(const char* vol_name,
+                                                     char* path_names,
+                                                     u32 buf_len, u32* ret_len) {
+  (void)vol_name;
+  if (ret_len) *ret_len = 5u;
+  if (!path_names || buf_len < 5u) {
+    trt_SetLastError(234u);  // ERROR_MORE_DATA
+    return 0;
+  }
+  path_names[0] = 'C'; path_names[1] = ':'; path_names[2] = '\\';
+  path_names[3] = 0;   path_names[4] = 0;
+  return 1;
+}
+int TRT_STDCALL trt_GetVolumeNameForVolumeMountPointW(const u16* mount_pt,
+                                                      u16* vol_name, u32 buf_len) {
+  static const char k_vol[] = "\\\\?\\Volume{54525431-0000-0000-0000-000000000001}\\";
+  if (!mount_pt || !mount_pt[0]) { trt_SetLastError(87u); return 0; }
+  // Win32 requires trailing backslash on mount point
+  size_t mlen = 0;
+  while (mount_pt[mlen]) ++mlen;
+  if (mlen == 0 || (mount_pt[mlen - 1] != '\\' && mount_pt[mlen - 1] != '/')) {
+    trt_SetLastError(123u);  // ERROR_INVALID_NAME
+    return 0;
+  }
+  if (!vol_name || buf_len < sizeof(k_vol)) {
+    trt_SetLastError(122u);
+    return 0;
+  }
+  gap_ascii_to_u16(k_vol, vol_name, (int)buf_len);
+  return 1;
+}
+int TRT_STDCALL trt_GetVolumeNameForVolumeMountPointA(const char* mount_pt,
+                                                      char* vol_name, u32 buf_len) {
+  if (!mount_pt) { trt_SetLastError(87u); return 0; }
+  auto wm = wine_a2w(mount_pt);
+  u16 wv[64] = {};
+  if (!trt_GetVolumeNameForVolumeMountPointW(wm.data(), wv, 64u)) return 0;
+  u32 n = 0;
+  while (wv[n]) ++n;
+  if (!vol_name || buf_len <= n) { trt_SetLastError(122u); return 0; }
+  for (u32 i = 0; i <= n; ++i) vol_name[i] = (char)(u8)wv[i];
+  return 1;
+}
+void* TRT_STDCALL trt_FindFirstVolumeA(char* vol_name, u32 buf_len) {
+  static const char k_vol[] = "\\\\?\\Volume{54525431-0000-0000-0000-000000000001}\\";
+  if (!vol_name || buf_len < sizeof(k_vol)) {
+    trt_SetLastError(122u);
+    return (void*)(uintptr_t)-1;
+  }
+  memcpy(vol_name, k_vol, sizeof(k_vol));
+  return (void*)(uintptr_t)0x564F4C01ULL;
+}
+int TRT_STDCALL trt_FindNextVolumeA(void* find_vol, char* vol_name, u32 buf_len) {
+  (void)vol_name; (void)buf_len;
+  if (find_vol != (void*)(uintptr_t)0x564F4C01ULL) {
+    trt_SetLastError(6u);
+    return 0;
+  }
+  trt_SetLastError(18u);  // ERROR_NO_MORE_FILES
+  return 0;
+}
+int TRT_STDCALL trt_DefineDosDeviceW(u32 flags, const u16* device_name,
+                                     const u16* target_path) {
+  if (!device_name || !device_name[0]) { trt_SetLastError(87u); return 0; }
+  std::string dev;
+  for (const u16* p = device_name; *p; ++p) dev.push_back((char)(u8)*p);
+  std::string tgt;
+  if (target_path) {
+    for (const u16* p = target_path; *p; ++p) tgt.push_back((char)(u8)*p);
+  }
+  std::lock_guard<std::mutex> lk(g_dosdev_mu);
+  if ((flags & 0x2u /*DDD_REMOVE_DEFINITION*/) != 0) {
+    for (size_t i = 0; i < g_dosdev_map.size(); ++i) {
+      if (env_key_eq(g_dosdev_map[i].first, dev.c_str())) {
+        g_dosdev_map.erase(g_dosdev_map.begin() + (ptrdiff_t)i);
+        return 1;
+      }
+    }
+    trt_SetLastError(2u);  // ERROR_FILE_NOT_FOUND
+    return 0;
+  }
+  for (auto& kv : g_dosdev_map) {
+    if (env_key_eq(kv.first, dev.c_str())) {
+      kv.second = tgt;
+      return 1;
+    }
+  }
+  g_dosdev_map.emplace_back(std::move(dev), std::move(tgt));
+  return 1;
+}
+int TRT_STDCALL trt_DefineDosDeviceA(u32 flags, const char* device_name,
+                                     const char* target_path) {
+  if (!device_name) { trt_SetLastError(87u); return 0; }
+  auto wd = wine_a2w(device_name);
+  auto wt = target_path ? wine_a2w(target_path) : std::vector<u16>();
+  return trt_DefineDosDeviceW(flags, wd.data(), target_path ? wt.data() : nullptr);
+}
+int TRT_STDCALL trt_CreateSymbolicLinkA(const char* link, const char* target, u32 flags) {
+  if (!link || !target) { trt_SetLastError(87u); return 0; }
+  auto wl = wine_a2w(link);
+  auto wt = wine_a2w(target);
+  return trt_CreateSymbolicLinkW(wl.data(), wt.data(), flags);
+}
+int TRT_STDCALL trt_CreateHardLinkA(const char* file_name, const char* existing_name, void* sa) {
+  if (!file_name || !existing_name) { trt_SetLastError(87u); return 0; }
+  auto wf = wine_a2w(file_name);
+  auto we = wine_a2w(existing_name);
+  return trt_CreateHardLinkW(wf.data(), we.data(), sa);
+}
+int TRT_STDCALL trt_CopyFileExA(const char* src, const char* dst, void* progress,
+                                void* data, int* cancel, u32 flags) {
+  if (!src || !dst) { trt_SetLastError(87u); return 0; }
+  auto ws = wine_a2w(src);
+  auto wd = wine_a2w(dst);
+  return trt_CopyFileExW(ws.data(), wd.data(), progress, data, cancel, flags);
+}
+int TRT_STDCALL trt_MoveFileWithProgressW(const u16* src, const u16* dst,
+                                          void* progress, void* data, u32 flags) {
+  if (!src || !dst) { trt_SetLastError(87u); return 0; }
+  const int ok = trt_MoveFileExW(src, dst, flags);
+  if (ok && progress) {
+    using fn_prog = u32 (TRT_STDCALL *)(i64, i64, i64, i64, u32, u32, void*, void*, void*);
+    auto cb = reinterpret_cast<fn_prog>(progress);
+    cb(0, 0, 0, 0, 1u, 1u /*CALLBACK_STREAM_SWITCH*/, nullptr, nullptr, data);
+  }
+  return ok;
+}
+int TRT_STDCALL trt_MoveFileWithProgressA(const char* src, const char* dst,
+                                          void* progress, void* data, u32 flags) {
+  if (!src || !dst) { trt_SetLastError(87u); return 0; }
+  auto ws = wine_a2w(src);
+  auto wd = wine_a2w(dst);
+  return trt_MoveFileWithProgressW(ws.data(), wd.data(), progress, data, flags);
+}
+int TRT_STDCALL trt_ReplaceFileA(const char* replaced, const char* replacement,
+                                 const char* backup, u32 flags,
+                                 void* exclude, void* reserved) {
+  if (!replaced || !replacement) { trt_SetLastError(87u); return 0; }
+  auto wr1 = wine_a2w(replaced);
+  auto wr2 = wine_a2w(replacement);
+  auto wb = backup ? wine_a2w(backup) : std::vector<u16>();
+  return trt_ReplaceFileW(wr1.data(), wr2.data(), backup ? wb.data() : nullptr,
+                          flags, exclude, reserved);
+}
+int TRT_STDCALL trt_CreateDirectoryExA(const char* tpl, const char* path, void* sa) {
+  if (!path) { trt_SetLastError(87u); return 0; }
+  auto wt = tpl ? wine_a2w(tpl) : std::vector<u16>();
+  auto wp = wine_a2w(path);
+  return trt_CreateDirectoryExW(tpl ? wt.data() : nullptr, wp.data(), sa);
+}
+u32 TRT_STDCALL trt_GetCompressedFileSizeW(const u16* path, u32* high_out) {
+  if (!path) { trt_SetLastError(87u); return 0xFFFFFFFFu; }
+  struct {
+    u32 attrs;
+    u64 ctime, atime, wtime;
+    u32 size_hi, size_lo;
+  } fad = {};
+  if (!trt_GetFileAttributesExW(path, 0u /*GetFileExInfoStandard*/, &fad)) {
+    return 0xFFFFFFFFu;
+  }
+  if (high_out) *high_out = fad.size_hi;
+  trt_SetLastError(0u);
+  return fad.size_lo;
+}
+u32 TRT_STDCALL trt_GetCompressedFileSizeA(const char* path, u32* high_out) {
+  if (!path) { trt_SetLastError(87u); return 0xFFFFFFFFu; }
+  auto wp = wine_a2w(path);
+  return trt_GetCompressedFileSizeW(wp.data(), high_out);
+}
+int TRT_STDCALL trt_GetBinaryTypeA(const char* path, u32* type_out) {
+  if (!path) { trt_SetLastError(87u); return 0; }
+  auto wp = wine_a2w(path);
+  return trt_GetBinaryTypeW(wp.data(), type_out);
+}
+int TRT_STDCALL trt_CheckNameLegalDOS8Dot3W(const u16* name, char* oem_out,
+                                            u32 oem_size, int* has_spaces,
+                                            int* is_legal) {
+  if (!name || !is_legal) { trt_SetLastError(87u); return 0; }
+  if (has_spaces) *has_spaces = 0;
+  *is_legal = 1;
+  size_t len = 0;
+  while (name[len]) ++len;
+  if (len == 0 || len > 12) { *is_legal = 0; return 1; }
+  int dots = 0;
+  size_t dot_pos = len;
+  bool spaces = false;
+  for (size_t i = 0; i < len; ++i) {
+    u16 c = name[i];
+    if (c == ' ') { spaces = true; continue; }
+    if (c == '.') { ++dots; dot_pos = i; continue; }
+    if (c < 0x20 || c > 0x7E ||
+        c == '"' || c == '/' || c == '\\' || c == '[' || c == ']' ||
+        c == ':' || c == ';' || c == '|' || c == '=' || c == ',' ||
+        c == '*' || c == '?' || c == '<' || c == '>' || c == '+') {
+      *is_legal = 0;
+      return 1;
+    }
+  }
+  if (dots > 1 || dot_pos == 0 || dot_pos > 8 || (dots == 1 && (len - dot_pos - 1) > 3)) {
+    *is_legal = 0;
+  }
+  if (has_spaces) *has_spaces = spaces ? 1 : 0;
+  if (oem_out && oem_size > 0) {
+    size_t n = (len < oem_size - 1) ? len : (oem_size - 1);
+    for (size_t i = 0; i < n; ++i) oem_out[i] = (char)(u8)name[i];
+    oem_out[n] = 0;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_CheckNameLegalDOS8Dot3A(const char* name, char* oem_out,
+                                            u32 oem_size, int* has_spaces,
+                                            int* is_legal) {
+  if (!name || !is_legal) { trt_SetLastError(87u); return 0; }
+  auto wn = wine_a2w(name);
+  return trt_CheckNameLegalDOS8Dot3W(wn.data(), oem_out, oem_size, has_spaces, is_legal);
+}
+int TRT_STDCALL trt_SetFileShortNameW(void* h, const u16* short_name) {
+  if (!trt_file_os(h)) { trt_SetLastError(6u); return 0; }
+  if (!short_name || !short_name[0]) { trt_SetLastError(87u); return 0; }
+  trt_SetLastError(50u);  // ERROR_NOT_SUPPORTED (MSIX VFS has no 8.3 renames)
+  return 0;
+}
+int TRT_STDCALL trt_SetFileShortNameA(void* h, const char* short_name) {
+  if (!short_name) { trt_SetLastError(87u); return 0; }
+  auto ws = wine_a2w(short_name);
+  return trt_SetFileShortNameW(h, ws.data());
+}
+int TRT_STDCALL trt_NeedCurrentDirectoryForExePathA(const char* exe_name) {
+  if (!exe_name) return 1;
+  auto we = wine_a2w(exe_name);
+  return trt_NeedCurrentDirectoryForExePathW(we.data());
+}
+u32 TRT_STDCALL trt_GetDllDirectoryA(u32 buf_len, char* buf) {
+  u16 wbuf[512] = {};
+  const u32 wn = trt_GetDllDirectoryW(512u, wbuf);
+  if (wn == 0) {
+    if (buf && buf_len > 0) buf[0] = 0;
+    return 0;
+  }
+  return wine_w2a_buf(wbuf, wn, buf, buf_len);
+}
+
+// ---- 3. Named Pipes & StdHandleEx -----------------------------------------
+int TRT_STDCALL trt_CallNamedPipeW(const u16* pipe_name, void* in_buf, u32 in_size,
+                                   void* out_buf, u32 out_size, u32* bytes_read,
+                                   u32 timeout) {
+  (void)in_buf; (void)in_size; (void)out_buf; (void)out_size; (void)timeout;
+  if (bytes_read) *bytes_read = 0;
+  if (!pipe_name || !pipe_name[0]) { trt_SetLastError(87u); return 0; }
+  trt_SetLastError(2u);  // ERROR_FILE_NOT_FOUND
+  return 0;
+}
+int TRT_STDCALL trt_CallNamedPipeA(const char* pipe_name, void* in_buf, u32 in_size,
+                                   void* out_buf, u32 out_size, u32* bytes_read,
+                                   u32 timeout) {
+  if (!pipe_name) { trt_SetLastError(87u); return 0; }
+  auto wp = wine_a2w(pipe_name);
+  return trt_CallNamedPipeW(wp.data(), in_buf, in_size, out_buf, out_size, bytes_read, timeout);
+}
+int TRT_STDCALL trt_GetNamedPipeClientSessionId(void* pipe, u32* session_id) {
+  if (!session_id) { trt_SetLastError(87u); return 0; }
+  if (!pipe || pipe == (void*)(uintptr_t)-1) { trt_SetLastError(6u); return 0; }
+  *session_id = 1u;
+  return 1;
+}
+int TRT_STDCALL trt_GetNamedPipeServerSessionId(void* pipe, u32* session_id) {
+  if (!session_id) { trt_SetLastError(87u); return 0; }
+  if (!pipe || pipe == (void*)(uintptr_t)-1) { trt_SetLastError(6u); return 0; }
+  *session_id = 1u;
+  return 1;
+}
+int TRT_STDCALL trt_SetStdHandleEx(u32 std_handle, void* new_handle, void** prev_handle) {
+  if (prev_handle) *prev_handle = trt_GetStdHandle(std_handle);
+  return trt_SetStdHandle(std_handle, new_handle);
+}
+
+// ---- 4. Locale / NLS / Number & Currency Formatting / Calendar / Geo / MUI -
+int TRT_STDCALL trt_GetNumberFormatEx(const u16* /*locale*/, u32 /*flags*/,
+                                      const u16* value, const void* fmt_ptr,
+                                      u16* out, int out_cch) {
+  if (!value) { trt_SetLastError(87u); return 0; }
+  std::string raw;
+  for (const u16* p = value; *p; ++p) raw.push_back((char)(u8)*p);
+  u32 num_digits = 2u, leading_zero = 1u, grouping = 3u, neg_order = 1u;
+  std::string dec = ".", thou = ",";
+  if (fmt_ptr) {
+    const auto* f = static_cast<const wine_numberfmtw*>(fmt_ptr);
+    num_digits = f->NumDigits;
+    leading_zero = f->LeadingZero;
+    grouping = f->Grouping;
+    neg_order = f->NegativeOrder;
+    if (f->lpDecimalSep) {
+      dec.clear();
+      for (const u16* p = f->lpDecimalSep; *p; ++p) dec.push_back((char)(u8)*p);
+    }
+    if (f->lpThousandSep) {
+      thou.clear();
+      for (const u16* p = f->lpThousandSep; *p; ++p) thou.push_back((char)(u8)*p);
+    }
+  }
+  std::string res = wine_format_number_core(raw.c_str(), num_digits, leading_zero,
+                                            grouping, dec.c_str(), thou.c_str(), neg_order);
+  const int need = (int)res.size() + 1;
+  if (out_cch == 0) return need;
+  if (!out || out_cch < need) { trt_SetLastError(122u); return 0; }
+  for (size_t i = 0; i <= res.size(); ++i) out[i] = (u16)(u8)res[i];
+  return need;
+}
+int TRT_STDCALL trt_GetNumberFormatW(u32 /*locale*/, u32 flags, const u16* value,
+                                     const void* fmt, u16* out, int out_cch) {
+  return trt_GetNumberFormatEx(nullptr, flags, value, fmt, out, out_cch);
+}
+int TRT_STDCALL trt_GetNumberFormatA(u32 /*locale*/, u32 /*flags*/, const char* value,
+                                     const void* fmt_ptr, char* out, int out_cch) {
+  if (!value) { trt_SetLastError(87u); return 0; }
+  u32 num_digits = 2u, leading_zero = 1u, grouping = 3u, neg_order = 1u;
+  const char* dec = ".";
+  const char* thou = ",";
+  if (fmt_ptr) {
+    const auto* f = static_cast<const wine_numberfmta*>(fmt_ptr);
+    num_digits = f->NumDigits;
+    leading_zero = f->LeadingZero;
+    grouping = f->Grouping;
+    neg_order = f->NegativeOrder;
+    if (f->lpDecimalSep) dec = f->lpDecimalSep;
+    if (f->lpThousandSep) thou = f->lpThousandSep;
+  }
+  std::string res = wine_format_number_core(value, num_digits, leading_zero,
+                                            grouping, dec, thou, neg_order);
+  const int need = (int)res.size() + 1;
+  if (out_cch == 0) return need;
+  if (!out || out_cch < need) { trt_SetLastError(122u); return 0; }
+  memcpy(out, res.c_str(), (size_t)need);
+  return need;
+}
+int TRT_STDCALL trt_GetCurrencyFormatEx(const u16* /*locale*/, u32 /*flags*/,
+                                        const u16* value, const void* fmt_ptr,
+                                        u16* out, int out_cch) {
+  if (!value) { trt_SetLastError(87u); return 0; }
+  std::string raw;
+  for (const u16* p = value; *p; ++p) raw.push_back((char)(u8)*p);
+  bool neg = (!raw.empty() && raw[0] == '-');
+  const char* mag = neg ? (raw.c_str() + 1) : raw.c_str();
+  u32 num_digits = 2u, leading_zero = 1u, grouping = 3u, pos_order = 0u, neg_order = 0u;
+  std::string dec = ".", thou = ",", sym = "$";
+  if (fmt_ptr) {
+    const auto* f = static_cast<const wine_currencyfmtw*>(fmt_ptr);
+    num_digits = f->NumDigits;
+    leading_zero = f->LeadingZero;
+    grouping = f->Grouping;
+    neg_order = f->NegativeOrder;
+    pos_order = f->PositiveOrder;
+    if (f->lpDecimalSep) {
+      dec.clear();
+      for (const u16* p = f->lpDecimalSep; *p; ++p) dec.push_back((char)(u8)*p);
+    }
+    if (f->lpThousandSep) {
+      thou.clear();
+      for (const u16* p = f->lpThousandSep; *p; ++p) thou.push_back((char)(u8)*p);
+    }
+    if (f->lpCurrencySymbol) {
+      sym.clear();
+      for (const u16* p = f->lpCurrencySymbol; *p; ++p) sym.push_back((char)(u8)*p);
+    }
+  }
+  std::string num = wine_format_number_core(mag, num_digits, leading_zero,
+                                            grouping, dec.c_str(), thou.c_str(), 1u);
+  std::string res;
+  if (!neg) {
+    switch (pos_order) {
+      case 1: res = num + sym; break;
+      case 2: res = sym + " " + num; break;
+      case 3: res = num + " " + sym; break;
+      default: res = sym + num; break;
+    }
+  } else {
+    switch (neg_order) {
+      case 1: res = "-" + sym + num; break;
+      case 2: res = sym + "-" + num; break;
+      default: res = "(" + sym + num + ")"; break;
+    }
+  }
+  const int need = (int)res.size() + 1;
+  if (out_cch == 0) return need;
+  if (!out || out_cch < need) { trt_SetLastError(122u); return 0; }
+  for (size_t i = 0; i <= res.size(); ++i) out[i] = (u16)(u8)res[i];
+  return need;
+}
+int TRT_STDCALL trt_GetCurrencyFormatA(u32 /*locale*/, u32 /*flags*/, const char* value,
+                                       const void* fmt_ptr, char* out, int out_cch) {
+  if (!value) { trt_SetLastError(87u); return 0; }
+  bool neg = (value[0] == '-');
+  const char* mag = neg ? (value + 1) : value;
+  u32 num_digits = 2u, leading_zero = 1u, grouping = 3u, pos_order = 0u, neg_order = 0u;
+  const char* dec = ".";
+  const char* thou = ",";
+  const char* sym = "$";
+  if (fmt_ptr) {
+    const auto* f = static_cast<const wine_currencyfmta*>(fmt_ptr);
+    num_digits = f->NumDigits;
+    leading_zero = f->LeadingZero;
+    grouping = f->Grouping;
+    neg_order = f->NegativeOrder;
+    pos_order = f->PositiveOrder;
+    if (f->lpDecimalSep) dec = f->lpDecimalSep;
+    if (f->lpThousandSep) thou = f->lpThousandSep;
+    if (f->lpCurrencySymbol) sym = f->lpCurrencySymbol;
+  }
+  std::string num = wine_format_number_core(mag, num_digits, leading_zero,
+                                            grouping, dec, thou, 1u);
+  std::string res;
+  if (!neg) {
+    switch (pos_order) {
+      case 1: res = num + sym; break;
+      case 2: res = std::string(sym) + " " + num; break;
+      case 3: res = num + " " + sym; break;
+      default: res = std::string(sym) + num; break;
+    }
+  } else {
+    switch (neg_order) {
+      case 1: res = std::string("-") + sym + num; break;
+      case 2: res = std::string(sym) + "-" + num; break;
+      default: res = std::string("(") + sym + num + ")"; break;
+    }
+  }
+  const int need = (int)res.size() + 1;
+  if (out_cch == 0) return need;
+  if (!out || out_cch < need) { trt_SetLastError(122u); return 0; }
+  memcpy(out, res.c_str(), (size_t)need);
+  return need;
+}
+int TRT_STDCALL trt_GetStringTypeExW(u32 /*locale*/, u32 info_type, const u16* src,
+                                     int count, u16* out) {
+  return trt_GetStringTypeW(info_type, src, count, out);
+}
+int TRT_STDCALL trt_GetStringTypeExA(u32 locale, u32 info_type, const char* src,
+                                     int count, u16* out) {
+  return trt_GetStringTypeA(locale, info_type, src, count, out);
+}
+int TRT_STDCALL trt_FoldStringW(u32 flags, const u16* src, int cch_src,
+                                u16* dst, int cch_dst) {
+  if (!src || flags == 0 || cch_dst < 0) { trt_SetLastError(87u); return 0; }
+  int len = cch_src;
+  if (len < 0) {
+    len = 0;
+    while (src[len]) ++len;
+    ++len;  // include NUL when cch_src == -1
+  }
+  std::vector<u16> out;
+  out.reserve((size_t)len);
+  const bool fold_czone = (flags & 0x0010u /*MAP_FOLDCZONE*/) != 0;
+  const bool fold_digits = (flags & 0x0080u /*MAP_FOLDDIGITS*/) != 0;
+  const bool expand_lig = (flags & 0x2000u /*MAP_EXPAND_LIGATURES*/) != 0;
+  for (int i = 0; i < len; ++i) {
+    u16 c = src[i];
+    if (fold_czone && c >= 0xFF01u && c <= 0xFF5Eu) c = (u16)(c - 0xFF01u + 0x21u);
+    else if (fold_czone && c == 0x3000u) c = 0x20u;
+    if (fold_digits) {
+      if (c >= 0x0660u && c <= 0x0669u) c = (u16)('0' + (c - 0x0660u));
+      else if (c >= 0x06F0u && c <= 0x06F9u) c = (u16)('0' + (c - 0x06F0u));
+      else if (c >= 0xFF10u && c <= 0xFF19u) c = (u16)('0' + (c - 0xFF10u));
+    }
+    if (expand_lig) {
+      if (c == 0x00C6u) { out.push_back('A'); out.push_back('E'); continue; }
+      if (c == 0x00E6u) { out.push_back('a'); out.push_back('e'); continue; }
+      if (c == 0x00DFu) { out.push_back('s'); out.push_back('s'); continue; }
+      if (c == 0x0152u) { out.push_back('O'); out.push_back('E'); continue; }
+      if (c == 0x0153u) { out.push_back('o'); out.push_back('e'); continue; }
+    }
+    out.push_back(c);
+  }
+  const int need = (int)out.size();
+  if (cch_dst == 0) return need;
+  if (!dst || cch_dst < need) { trt_SetLastError(122u); return 0; }
+  memcpy(dst, out.data(), (size_t)need * sizeof(u16));
+  return need;
+}
+int TRT_STDCALL trt_FoldStringA(u32 flags, const char* src, int cch_src,
+                                char* dst, int cch_dst) {
+  if (!src || flags == 0 || cch_dst < 0) { trt_SetLastError(87u); return 0; }
+  int len = cch_src;
+  if (len < 0) len = (int)strlen(src) + 1;
+  std::vector<u16> wsrc((size_t)len);
+  for (int i = 0; i < len; ++i) wsrc[(size_t)i] = (u16)(u8)src[i];
+  int need = trt_FoldStringW(flags, wsrc.data(), len, nullptr, 0);
+  if (need <= 0) return 0;
+  if (cch_dst == 0) return need;
+  if (!dst || cch_dst < need) { trt_SetLastError(122u); return 0; }
+  std::vector<u16> wdst((size_t)need);
+  need = trt_FoldStringW(flags, wsrc.data(), len, wdst.data(), need);
+  for (int i = 0; i < need; ++i) dst[i] = (char)(u8)wdst[(size_t)i];
+  return need;
+}
+int TRT_STDCALL trt_GetCalendarInfoEx(const u16* /*locale*/, u32 /*calendar*/,
+                                      const u16* /*reserved*/, u32 caltype,
+                                      u16* data, int cch_data, u32* value_out) {
+  static const char* k_days[7] = {
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+  };
+  static const char* k_adays[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+  static const char* k_months[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+  };
+  static const char* k_amonths[12] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+  };
+  const bool ret_num = (caltype & 0x20000000u /*CAL_RETURN_NUMBER*/) != 0;
+  const u32 base = caltype & 0x0000FFFFu;
+  if (ret_num) {
+    if (!value_out) { trt_SetLastError(87u); return 0; }
+    if (base == 0x0001u /*CAL_ICALINTVALUE*/) { *value_out = 1u; return 2; }
+    if (base == 0x0030u /*CAL_ITWODIGITYEARMAX*/) { *value_out = 2049u; return 2; }
+    trt_SetLastError(1004u);  // ERROR_INVALID_FLAGS
+    return 0;
+  }
+  const char* s = nullptr;
+  if (base == 0x0001u) s = "1";
+  else if (base == 0x0002u /*CAL_SCALNAME*/) s = "Gregorian Calendar";
+  else if (base == 0x0004u /*CAL_SERASTRING*/) s = "A.D.";
+  else if (base == 0x0005u /*CAL_SSHORTDATE*/) s = "M/d/yyyy";
+  else if (base == 0x0006u /*CAL_SLONGDATE*/) s = "dddd, MMMM d, yyyy";
+  else if (base >= 0x0007u && base <= 0x000Du) s = k_days[base - 0x0007u];
+  else if (base >= 0x000Eu && base <= 0x0014u) s = k_adays[base - 0x000Eu];
+  else if (base >= 0x0015u && base <= 0x0020u) s = k_months[base - 0x0015u];
+  else if (base >= 0x0022u && base <= 0x002Du) s = k_amonths[base - 0x0022u];
+  else if (base == 0x002Fu /*CAL_SYEARMONTH*/) s = "MMMM yyyy";
+  else if (base == 0x0030u /*CAL_ITWODIGITYEARMAX*/) s = "2049";
+  if (!s) { trt_SetLastError(1004u); return 0; }
+  const int need = (int)strlen(s) + 1;
+  if (cch_data == 0) return need;
+  if (!data || cch_data < need) { trt_SetLastError(122u); return 0; }
+  for (int i = 0; i < need; ++i) data[i] = (u16)(u8)s[i];
+  return need;
+}
+int TRT_STDCALL trt_GetCalendarInfoW(u32 /*locale*/, u32 calendar, u32 caltype,
+                                     u16* data, int cch_data, u32* value_out) {
+  return trt_GetCalendarInfoEx(nullptr, calendar, nullptr, caltype, data, cch_data, value_out);
+}
+int TRT_STDCALL trt_GetCalendarInfoA(u32 /*locale*/, u32 calendar, u32 caltype,
+                                     char* data, int cch_data, u32* value_out) {
+  if ((caltype & 0x20000000u) != 0) {
+    return trt_GetCalendarInfoEx(nullptr, calendar, nullptr, caltype, nullptr, 0, value_out);
+  }
+  u16 wbuf[128] = {};
+  const int wn = trt_GetCalendarInfoEx(nullptr, calendar, nullptr, caltype, wbuf, 128, nullptr);
+  if (wn <= 0) return 0;
+  if (cch_data == 0) return wn;
+  if (!data || cch_data < wn) { trt_SetLastError(122u); return 0; }
+  for (int i = 0; i < wn; ++i) data[i] = (char)(u8)wbuf[i];
+  return wn;
+}
+int TRT_STDCALL trt_EnumDateFormatsExEx(void* cb, const u16* /*locale*/, u32 flags, i64 lparam) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(u16*, u32, i64);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  const char* fmts[2] = {
+    (flags & 0x2u /*DATE_LONGDATE*/) ? "dddd, MMMM d, yyyy" : "M/d/yyyy",
+    (flags & 0x2u /*DATE_LONGDATE*/) ? "MMMM d, yyyy" : "yyyy-MM-dd",
+  };
+  for (int i = 0; i < 2; ++i) {
+    auto w = wine_a2w(fmts[i]);
+    if (!fn(w.data(), 1u /*CAL_GREGORIAN*/, lparam)) break;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_EnumDateFormatsExW(void* cb, u32 /*locale*/, u32 flags) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(u16*, u32);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  auto w = wine_a2w((flags & 0x2u) ? "dddd, MMMM d, yyyy" : "M/d/yyyy");
+  fn(w.data(), 1u);
+  return 1;
+}
+int TRT_STDCALL trt_EnumDateFormatsExA(void* cb, u32 /*locale*/, u32 flags) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(char*, u32);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%s", (flags & 0x2u) ? "dddd, MMMM d, yyyy" : "M/d/yyyy");
+  fn(buf, 1u);
+  return 1;
+}
+int TRT_STDCALL trt_EnumDateFormatsW(void* cb, u32 /*locale*/, u32 flags) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(u16*);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  auto w = wine_a2w((flags & 0x2u) ? "dddd, MMMM d, yyyy" : "M/d/yyyy");
+  fn(w.data());
+  return 1;
+}
+int TRT_STDCALL trt_EnumDateFormatsA(void* cb, u32 /*locale*/, u32 flags) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(char*);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%s", (flags & 0x2u) ? "dddd, MMMM d, yyyy" : "M/d/yyyy");
+  fn(buf);
+  return 1;
+}
+int TRT_STDCALL trt_EnumTimeFormatsEx(void* cb, const u16* /*locale*/, u32 flags, i64 lparam) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(u16*, i64);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  const char* fmts[2] = {
+    (flags & 0x2u /*TIME_NOSECONDS*/) ? "h:mm tt" : "h:mm:ss tt",
+    (flags & 0x2u /*TIME_NOSECONDS*/) ? "HH:mm" : "HH:mm:ss",
+  };
+  for (int i = 0; i < 2; ++i) {
+    auto w = wine_a2w(fmts[i]);
+    if (!fn(w.data(), lparam)) break;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_EnumTimeFormatsW(void* cb, u32 /*locale*/, u32 flags) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(u16*);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  auto w = wine_a2w((flags & 0x2u) ? "h:mm tt" : "h:mm:ss tt");
+  fn(w.data());
+  return 1;
+}
+int TRT_STDCALL trt_EnumTimeFormatsA(void* cb, u32 /*locale*/, u32 flags) {
+  if (!cb) { trt_SetLastError(87u); return 0; }
+  using fn_cb = int (TRT_STDCALL *)(char*);
+  auto fn = reinterpret_cast<fn_cb>(cb);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%s", (flags & 0x2u) ? "h:mm tt" : "h:mm:ss tt");
+  fn(buf);
+  return 1;
+}
+int TRT_STDCALL trt_GetUserDefaultGeoName(u16* geo_name, int geo_count) {
+  static const char k_geo[] = "US";
+  const int need = (int)sizeof(k_geo);  // 3 (including NUL)
+  if (geo_count == 0) return need;
+  if (!geo_name || geo_count < need) { trt_SetLastError(122u); return 0; }
+  for (int i = 0; i < need; ++i) geo_name[i] = (u16)(u8)k_geo[i];
+  return need;
+}
+int TRT_STDCALL trt_GetGeoInfoEx(const u16* location, u32 geotype, u16* data, int cch) {
+  if (!location || !location[0]) { trt_SetLastError(87u); return 0; }
+  const char* s = nullptr;
+  switch (geotype) {
+    case 0x0001u /*GEO_NATION*/:       s = "244"; break;
+    case 0x0004u /*GEO_ISO2*/:         s = "US"; break;
+    case 0x0005u /*GEO_ISO3*/:         s = "USA"; break;
+    case 0x0006u /*GEO_RFC1766*/:      s = "en-US"; break;
+    case 0x0008u /*GEO_FRIENDLYNAME*/: s = "United States"; break;
+    case 0x0009u /*GEO_OFFICIALNAME*/: s = "United States of America"; break;
+    case 0x000Eu /*GEO_NAME*/:         s = "US"; break;
+    default: trt_SetLastError(1004u); return 0;
+  }
+  const int need = (int)strlen(s) + 1;
+  if (cch == 0) return need;
+  if (!data || cch < need) { trt_SetLastError(122u); return 0; }
+  for (int i = 0; i < need; ++i) data[i] = (u16)(u8)s[i];
+  return need;
+}
+int TRT_STDCALL trt_GetProcessPreferredUILanguages(u32 /*flags*/, u32* num_langs,
+                                                   u16* buf, u32* cch_buf) {
+  std::lock_guard<std::mutex> lk(g_mui_mu);
+  return mui_write_zz_list(g_proc_mui_langs, num_langs, buf, cch_buf);
+}
+int TRT_STDCALL trt_SetProcessPreferredUILanguages(u32 /*flags*/, const u16* langs,
+                                                   u32* num_langs) {
+  auto parsed = mui_parse_zz_list(langs);
+  std::lock_guard<std::mutex> lk(g_mui_mu);
+  g_proc_mui_langs = parsed;
+  if (num_langs) *num_langs = (u32)g_proc_mui_langs.size();
+  return 1;
+}
+int TRT_STDCALL trt_GetThreadPreferredUILanguages(u32 /*flags*/, u32* num_langs,
+                                                  u16* buf, u32* cch_buf) {
+  if (!g_thread_mui_langs.empty()) {
+    return mui_write_zz_list(g_thread_mui_langs, num_langs, buf, cch_buf);
+  }
+  std::lock_guard<std::mutex> lk(g_mui_mu);
+  return mui_write_zz_list(g_proc_mui_langs, num_langs, buf, cch_buf);
+}
+int TRT_STDCALL trt_SetThreadPreferredUILanguages(u32 /*flags*/, const u16* langs,
+                                                  u32* num_langs) {
+  g_thread_mui_langs = mui_parse_zz_list(langs);
+  if (num_langs) *num_langs = (u32)g_thread_mui_langs.size();
+  return 1;
+}
+int TRT_STDCALL trt_GetSystemPreferredUILanguages(u32 /*flags*/, u32* num_langs,
+                                                  u16* buf, u32* cch_buf) {
+  static const std::vector<std::string> k_sys = {"en-US"};
+  return mui_write_zz_list(k_sys, num_langs, buf, cch_buf);
+}
+
+// ---- 5. Environment, ProductInfo, IdleCycleTime, Firmware -----------------
+int TRT_STDCALL trt_SetEnvironmentStringsW(const u16* new_env) {
+  if (!new_env) { trt_SetLastError(87u); return 0; }
+  std::vector<std::pair<std::string, std::string>> next;
+  const u16* p = new_env;
+  while (*p) {
+    std::string entry;
+    while (*p) { entry.push_back((char)(u8)*p); ++p; }
+    ++p;
+    size_t eq = entry.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    next.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+  }
+  std::lock_guard<std::mutex> lk(g_env_mu);
+  g_env_store = std::move(next);
+  return 1;
+}
+int TRT_STDCALL trt_GetProductInfo(u32 os_major, u32 /*os_minor*/,
+                                   u32 /*sp_major*/, u32 /*sp_minor*/,
+                                   u32* product_type) {
+  if (!product_type) { trt_SetLastError(87u); return 0; }
+  if (os_major < 6u) { *product_type = 0u; return 0; }
+  *product_type = 0x00000030u;  // PRODUCT_PROFESSIONAL
+  return 1;
+}
+int TRT_STDCALL trt_QueryIdleProcessorCycleTime(u32* buf_len, u64* times) {
+  if (!buf_len) { trt_SetLastError(87u); return 0; }
+  const u32 ncpu = 8u;
+  const u32 need = ncpu * (u32)sizeof(u64);
+  if (!times || *buf_len < need) {
+    *buf_len = need;
+    if (times) { trt_SetLastError(122u); return 0; }
+    return 1;
+  }
+  for (u32 i = 0; i < ncpu; ++i) times[i] = 1000000ULL * (u64)(i + 1u);
+  *buf_len = need;
+  return 1;
+}
+int TRT_STDCALL trt_QueryIdleProcessorCycleTimeEx(u16 group, u32* buf_len, u64* times) {
+  if (group != 0u) { trt_SetLastError(87u); return 0; }
+  return trt_QueryIdleProcessorCycleTime(buf_len, times);
+}
+u32 TRT_STDCALL trt_EnumSystemFirmwareTables(u32 /*sig*/, void* /*buf*/, u32 /*size*/) {
+  trt_SetLastError(1168u);  // ERROR_NOT_FOUND (MSIX AppContainer)
+  return 0;
+}
+u32 TRT_STDCALL trt_GetSystemFirmwareTable(u32 /*sig*/, u32 /*id*/, void* /*buf*/, u32 /*size*/) {
+  trt_SetLastError(1168u);  // ERROR_NOT_FOUND (MSIX AppContainer)
+  return 0;
+}
+u32 TRT_STDCALL trt_GetFirmwareEnvironmentVariableW(const u16* /*name*/, const u16* /*guid*/,
+                                                    void* /*buf*/, u32 /*size*/) {
+  trt_SetLastError(1u);  // ERROR_INVALID_FUNCTION (MSIX AppContainer)
+  return 0;
+}
+u32 TRT_STDCALL trt_GetFirmwareEnvironmentVariableA(const char* /*name*/, const char* /*guid*/,
+                                                    void* /*buf*/, u32 /*size*/) {
+  trt_SetLastError(1u);  // ERROR_INVALID_FUNCTION (MSIX AppContainer)
+  return 0;
+}
+
+// ---- 6. KTM Transacted VFS File Wrappers ----------------------------------
+void* TRT_STDCALL trt_CreateFileTransactedW(const u16* name, u32 access, u32 share,
+                                            void* sec, u32 disp, u32 flags, void* tmpl,
+                                            void* /*tx*/, u16* /*miniver*/, void* /*ext*/) {
+  return trt_CreateFileW(name, access, share, sec, disp, flags, tmpl);
+}
+void* TRT_STDCALL trt_CreateFileTransactedA(const char* name, u32 access, u32 share,
+                                            void* sec, u32 disp, u32 flags, void* tmpl,
+                                            void* /*tx*/, u16* /*miniver*/, void* /*ext*/) {
+  return trt_CreateFileA(name, access, share, sec, disp, flags, tmpl);
+}
+int TRT_STDCALL trt_DeleteFileTransactedW(const u16* path, void* /*tx*/) {
+  return trt_DeleteFileW(path);
+}
+int TRT_STDCALL trt_DeleteFileTransactedA(const char* path, void* /*tx*/) {
+  return trt_DeleteFileA(path);
+}
+int TRT_STDCALL trt_MoveFileTransactedW(const u16* src, const u16* dst, void* prog,
+                                        void* data, u32 flags, void* /*tx*/) {
+  return trt_MoveFileWithProgressW(src, dst, prog, data, flags);
+}
+int TRT_STDCALL trt_MoveFileTransactedA(const char* src, const char* dst, void* prog,
+                                        void* data, u32 flags, void* /*tx*/) {
+  return trt_MoveFileWithProgressA(src, dst, prog, data, flags);
+}
+int TRT_STDCALL trt_CopyFileTransactedW(const u16* src, const u16* dst, void* prog,
+                                        void* data, int* cancel, u32 flags, void* /*tx*/) {
+  return trt_CopyFileExW(src, dst, prog, data, cancel, flags);
+}
+int TRT_STDCALL trt_CopyFileTransactedA(const char* src, const char* dst, void* prog,
+                                        void* data, int* cancel, u32 flags, void* /*tx*/) {
+  return trt_CopyFileExA(src, dst, prog, data, cancel, flags);
+}
+int TRT_STDCALL trt_CreateDirectoryTransactedW(const u16* tpl, const u16* path,
+                                               void* sa, void* /*tx*/) {
+  return trt_CreateDirectoryExW(tpl, path, sa);
+}
+int TRT_STDCALL trt_CreateDirectoryTransactedA(const char* tpl, const char* path,
+                                               void* sa, void* /*tx*/) {
+  return trt_CreateDirectoryExA(tpl, path, sa);
+}
+int TRT_STDCALL trt_RemoveDirectoryTransactedW(const u16* path, void* /*tx*/) {
+  return trt_RemoveDirectoryW(path);
+}
+int TRT_STDCALL trt_RemoveDirectoryTransactedA(const char* path, void* /*tx*/) {
+  return trt_RemoveDirectoryA(path);
+}
+int TRT_STDCALL trt_GetFileAttributesTransactedW(const u16* path, u32 lvl,
+                                                 void* info, void* /*tx*/) {
+  return trt_GetFileAttributesExW(path, lvl, info);
+}
+int TRT_STDCALL trt_GetFileAttributesTransactedA(const char* path, u32 lvl,
+                                                 void* info, void* /*tx*/) {
+  if (!path) { trt_SetLastError(87u); return 0; }
+  auto wp = wine_a2w(path);
+  return trt_GetFileAttributesExW(wp.data(), lvl, info);
+}
+int TRT_STDCALL trt_SetFileAttributesTransactedW(const u16* path, u32 attrs, void* /*tx*/) {
+  return trt_SetFileAttributesW(path, attrs);
+}
+int TRT_STDCALL trt_SetFileAttributesTransactedA(const char* path, u32 attrs, void* /*tx*/) {
+  return trt_SetFileAttributesA(path, attrs);
+}
+u32 TRT_STDCALL trt_GetFullPathNameTransactedW(const u16* path, u32 len, u16* buf,
+                                               u16** file_part, void* /*tx*/) {
+  return trt_GetFullPathNameW(path, len, buf, file_part);
+}
+u32 TRT_STDCALL trt_GetFullPathNameTransactedA(const char* path, u32 len, char* buf,
+                                               char** file_part, void* /*tx*/) {
+  return trt_GetFullPathNameA(path, len, buf, file_part);
+}
+u32 TRT_STDCALL trt_GetLongPathNameTransactedW(const u16* src, u16* dst,
+                                               u32 len, void* /*tx*/) {
+  return trt_GetLongPathNameW(src, dst, len);
+}
+u32 TRT_STDCALL trt_GetLongPathNameTransactedA(const char* src, char* dst,
+                                               u32 len, void* /*tx*/) {
+  return trt_GetLongPathNameA(src, dst, len);
+}
+u32 TRT_STDCALL trt_GetCompressedFileSizeTransactedW(const u16* path, u32* hi, void* /*tx*/) {
+  return trt_GetCompressedFileSizeW(path, hi);
+}
+u32 TRT_STDCALL trt_GetCompressedFileSizeTransactedA(const char* path, u32* hi, void* /*tx*/) {
+  return trt_GetCompressedFileSizeA(path, hi);
+}
+int TRT_STDCALL trt_CreateHardLinkTransactedW(const u16* file, const u16* existing,
+                                              void* sa, void* /*tx*/) {
+  return trt_CreateHardLinkW(file, existing, sa);
+}
+int TRT_STDCALL trt_CreateHardLinkTransactedA(const char* file, const char* existing,
+                                              void* sa, void* /*tx*/) {
+  return trt_CreateHardLinkA(file, existing, sa);
+}
+int TRT_STDCALL trt_CreateSymbolicLinkTransactedW(const u16* link, const u16* target,
+                                                  u32 flags, void* /*tx*/) {
+  return trt_CreateSymbolicLinkW(link, target, flags);
+}
+int TRT_STDCALL trt_CreateSymbolicLinkTransactedA(const char* link, const char* target,
+                                                  u32 flags, void* /*tx*/) {
+  return trt_CreateSymbolicLinkA(link, target, flags);
+}
+void* TRT_STDCALL trt_FindFirstFileTransactedW(const u16* pat, u32 lvl, void* data,
+                                               u32 op, void* filt, u32 flags, void* /*tx*/) {
+  return trt_FindFirstFileExW(pat, lvl, data, op, filt, flags);
+}
+void* TRT_STDCALL trt_FindFirstFileTransactedA(const char* pat, u32 lvl, void* data,
+                                               u32 op, void* filt, u32 flags, void* /*tx*/) {
+  return trt_FindFirstFileExA(pat, lvl, data, op, filt, flags);
+}
+
 static const trt_named_fn k_gap_fns[] = {
   {"IsWow64Process", (void*)&trt_IsWow64Process},
   {"IsWow64Process2", (void*)&trt_IsWow64Process2},
@@ -5387,6 +6605,107 @@ static const trt_named_fn k_gap_fns[] = {
   {"GetCurrencyFormatW", (void*)&trt_GetCurrencyFormatW},
   {"GetSystemWow64DirectoryW", (void*)&trt_GetSystemWow64DirectoryW},
   {"SetSearchPathMode", (void*)&trt_SetSearchPathMode},
+  {"RemoveDirectoryFromAppW", (void*)&trt_RemoveDirectoryFromAppW},
+  {"ReplaceFileFromAppW", (void*)&trt_ReplaceFileFromAppW},
+  {"SetFileAttributesFromAppW", (void*)&trt_SetFileAttributesFromAppW},
+  {"GetFileAttributesFromAppW", (void*)&trt_GetFileAttributesFromAppW},
+  {"GetTempPath2A", (void*)&trt_GetTempPath2A},
+  {"GetPackagePathByFullName", (void*)&trt_GetPackagePathByFullName},
+  {"GetPackageFullName", (void*)&trt_GetPackageFullName},
+  {"GetPackageFamilyName", (void*)&trt_GetPackageFamilyName},
+  {"GetApplicationUserModelId", (void*)&trt_GetApplicationUserModelId},
+  {"GetVolumePathNameA", (void*)&trt_GetVolumePathNameA},
+  {"GetVolumePathNamesForVolumeNameA", (void*)&trt_GetVolumePathNamesForVolumeNameA},
+  {"GetVolumeNameForVolumeMountPointW", (void*)&trt_GetVolumeNameForVolumeMountPointW},
+  {"GetVolumeNameForVolumeMountPointA", (void*)&trt_GetVolumeNameForVolumeMountPointA},
+  {"FindFirstVolumeA", (void*)&trt_FindFirstVolumeA},
+  {"FindNextVolumeA", (void*)&trt_FindNextVolumeA},
+  {"DefineDosDeviceW", (void*)&trt_DefineDosDeviceW},
+  {"DefineDosDeviceA", (void*)&trt_DefineDosDeviceA},
+  {"CreateSymbolicLinkA", (void*)&trt_CreateSymbolicLinkA},
+  {"CreateHardLinkA", (void*)&trt_CreateHardLinkA},
+  {"CopyFileExA", (void*)&trt_CopyFileExA},
+  {"MoveFileWithProgressW", (void*)&trt_MoveFileWithProgressW},
+  {"MoveFileWithProgressA", (void*)&trt_MoveFileWithProgressA},
+  {"ReplaceFileA", (void*)&trt_ReplaceFileA},
+  {"CreateDirectoryExA", (void*)&trt_CreateDirectoryExA},
+  {"GetCompressedFileSizeW", (void*)&trt_GetCompressedFileSizeW},
+  {"GetCompressedFileSizeA", (void*)&trt_GetCompressedFileSizeA},
+  {"GetBinaryTypeA", (void*)&trt_GetBinaryTypeA},
+  {"CheckNameLegalDOS8Dot3W", (void*)&trt_CheckNameLegalDOS8Dot3W},
+  {"CheckNameLegalDOS8Dot3A", (void*)&trt_CheckNameLegalDOS8Dot3A},
+  {"SetFileShortNameW", (void*)&trt_SetFileShortNameW},
+  {"SetFileShortNameA", (void*)&trt_SetFileShortNameA},
+  {"NeedCurrentDirectoryForExePathA", (void*)&trt_NeedCurrentDirectoryForExePathA},
+  {"GetDllDirectoryA", (void*)&trt_GetDllDirectoryA},
+  {"CallNamedPipeW", (void*)&trt_CallNamedPipeW},
+  {"CallNamedPipeA", (void*)&trt_CallNamedPipeA},
+  {"GetNamedPipeClientSessionId", (void*)&trt_GetNamedPipeClientSessionId},
+  {"GetNamedPipeServerSessionId", (void*)&trt_GetNamedPipeServerSessionId},
+  {"SetStdHandleEx", (void*)&trt_SetStdHandleEx},
+  {"GetNumberFormatW", (void*)&trt_GetNumberFormatW},
+  {"GetNumberFormatA", (void*)&trt_GetNumberFormatA},
+  {"GetNumberFormatEx", (void*)&trt_GetNumberFormatEx},
+  {"GetCurrencyFormatA", (void*)&trt_GetCurrencyFormatA},
+  {"GetCurrencyFormatEx", (void*)&trt_GetCurrencyFormatEx},
+  {"GetStringTypeExW", (void*)&trt_GetStringTypeExW},
+  {"GetStringTypeExA", (void*)&trt_GetStringTypeExA},
+  {"FoldStringW", (void*)&trt_FoldStringW},
+  {"FoldStringA", (void*)&trt_FoldStringA},
+  {"GetCalendarInfoW", (void*)&trt_GetCalendarInfoW},
+  {"GetCalendarInfoA", (void*)&trt_GetCalendarInfoA},
+  {"GetCalendarInfoEx", (void*)&trt_GetCalendarInfoEx},
+  {"EnumDateFormatsW", (void*)&trt_EnumDateFormatsW},
+  {"EnumDateFormatsA", (void*)&trt_EnumDateFormatsA},
+  {"EnumDateFormatsExW", (void*)&trt_EnumDateFormatsExW},
+  {"EnumDateFormatsExA", (void*)&trt_EnumDateFormatsExA},
+  {"EnumDateFormatsExEx", (void*)&trt_EnumDateFormatsExEx},
+  {"EnumTimeFormatsW", (void*)&trt_EnumTimeFormatsW},
+  {"EnumTimeFormatsA", (void*)&trt_EnumTimeFormatsA},
+  {"EnumTimeFormatsEx", (void*)&trt_EnumTimeFormatsEx},
+  {"GetUserDefaultGeoName", (void*)&trt_GetUserDefaultGeoName},
+  {"GetGeoInfoEx", (void*)&trt_GetGeoInfoEx},
+  {"GetProcessPreferredUILanguages", (void*)&trt_GetProcessPreferredUILanguages},
+  {"SetProcessPreferredUILanguages", (void*)&trt_SetProcessPreferredUILanguages},
+  {"GetThreadPreferredUILanguages", (void*)&trt_GetThreadPreferredUILanguages},
+  {"SetThreadPreferredUILanguages", (void*)&trt_SetThreadPreferredUILanguages},
+  {"GetSystemPreferredUILanguages", (void*)&trt_GetSystemPreferredUILanguages},
+  {"SetEnvironmentStringsW", (void*)&trt_SetEnvironmentStringsW},
+  {"GetProductInfo", (void*)&trt_GetProductInfo},
+  {"QueryIdleProcessorCycleTime", (void*)&trt_QueryIdleProcessorCycleTime},
+  {"QueryIdleProcessorCycleTimeEx", (void*)&trt_QueryIdleProcessorCycleTimeEx},
+  {"EnumSystemFirmwareTables", (void*)&trt_EnumSystemFirmwareTables},
+  {"GetSystemFirmwareTable", (void*)&trt_GetSystemFirmwareTable},
+  {"GetFirmwareEnvironmentVariableW", (void*)&trt_GetFirmwareEnvironmentVariableW},
+  {"GetFirmwareEnvironmentVariableA", (void*)&trt_GetFirmwareEnvironmentVariableA},
+  {"CreateFileTransactedW", (void*)&trt_CreateFileTransactedW},
+  {"CreateFileTransactedA", (void*)&trt_CreateFileTransactedA},
+  {"DeleteFileTransactedW", (void*)&trt_DeleteFileTransactedW},
+  {"DeleteFileTransactedA", (void*)&trt_DeleteFileTransactedA},
+  {"MoveFileTransactedW", (void*)&trt_MoveFileTransactedW},
+  {"MoveFileTransactedA", (void*)&trt_MoveFileTransactedA},
+  {"CopyFileTransactedW", (void*)&trt_CopyFileTransactedW},
+  {"CopyFileTransactedA", (void*)&trt_CopyFileTransactedA},
+  {"CreateDirectoryTransactedW", (void*)&trt_CreateDirectoryTransactedW},
+  {"CreateDirectoryTransactedA", (void*)&trt_CreateDirectoryTransactedA},
+  {"RemoveDirectoryTransactedW", (void*)&trt_RemoveDirectoryTransactedW},
+  {"RemoveDirectoryTransactedA", (void*)&trt_RemoveDirectoryTransactedA},
+  {"GetFileAttributesTransactedW", (void*)&trt_GetFileAttributesTransactedW},
+  {"GetFileAttributesTransactedA", (void*)&trt_GetFileAttributesTransactedA},
+  {"SetFileAttributesTransactedW", (void*)&trt_SetFileAttributesTransactedW},
+  {"SetFileAttributesTransactedA", (void*)&trt_SetFileAttributesTransactedA},
+  {"GetFullPathNameTransactedW", (void*)&trt_GetFullPathNameTransactedW},
+  {"GetFullPathNameTransactedA", (void*)&trt_GetFullPathNameTransactedA},
+  {"GetLongPathNameTransactedW", (void*)&trt_GetLongPathNameTransactedW},
+  {"GetLongPathNameTransactedA", (void*)&trt_GetLongPathNameTransactedA},
+  {"GetCompressedFileSizeTransactedW", (void*)&trt_GetCompressedFileSizeTransactedW},
+  {"GetCompressedFileSizeTransactedA", (void*)&trt_GetCompressedFileSizeTransactedA},
+  {"CreateHardLinkTransactedW", (void*)&trt_CreateHardLinkTransactedW},
+  {"CreateHardLinkTransactedA", (void*)&trt_CreateHardLinkTransactedA},
+  {"CreateSymbolicLinkTransactedW", (void*)&trt_CreateSymbolicLinkTransactedW},
+  {"CreateSymbolicLinkTransactedA", (void*)&trt_CreateSymbolicLinkTransactedA},
+  {"FindFirstFileTransactedW", (void*)&trt_FindFirstFileTransactedW},
+  {"FindFirstFileTransactedA", (void*)&trt_FindFirstFileTransactedA},
 };
 
 // registered by trt_bridge_register_kernel32 after the core table

@@ -587,7 +587,14 @@ u32 TRT_STDCALL k_GetFinalPathNameByHandleA(void* file, char* buf, u32 len,
   u16 wbuf[512] = {};
   const u32 wn = trt_GetFinalPathNameByHandleW(file, wbuf, 512, flags);
   if (wn == 0) return 0;
-  if (!buf || len <= wn) return wn + 1u;
+  if (!buf || len <= wn) {
+    if (buf && len > 0) {
+      for (u32 i = 0; i < len - 1 && i < wn; ++i) buf[i] = (char)(u8)wbuf[i];
+      buf[len - 1] = 0;
+    }
+    trt_SetLastError(122u);  // ERROR_INSUFFICIENT_BUFFER
+    return wn + 1u;
+  }
   for (u32 i = 0; i <= wn && i < len; ++i) buf[i] = (char)(u8)wbuf[i];
   buf[len - 1] = 0;
   return wn;
