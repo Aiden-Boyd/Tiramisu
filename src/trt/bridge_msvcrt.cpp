@@ -1800,7 +1800,15 @@ i32 TRT_GUEST_ABI crt_remove(const char* path) {
   u16 w[512];
   ascii_to_u16(path, w, 512);
   u32 werr = 0;
-  if (trt_vfs_delete_file_utf16(w, &werr) == 0) return 0;
+  if (trt_vfs_delete_file_utf16(w, &werr) == 0) {
+    // On Z: with no C: overlay, delete only records a whiteout that reads do
+    // not consult, so the base file stays visible. Remove it directly so
+    // unlink/remove really make the file disappear.
+    char host[1024];
+    resolve_guest_path(path, nullptr, false, host, sizeof(host));
+    if (access(host, F_OK) == 0) ::remove(host);
+    return 0;
+  }
   set_errno_from_host(werr == 5 ? EACCES : ENOENT);
   return -1;
 }
