@@ -3588,6 +3588,11 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         mod_eq(module, "kernel32legacy")) {
         if (sym_eq(symbol, "CreateFileA") || sym_eq(symbol, "CreateFileW")) P(0x9);
         if (sym_eq(symbol, "ReadFile") || sym_eq(symbol, "WriteFile")) P(0x1A);
+        if (sym_eq(symbol, "CreatePipe")) P(0x7);
+        if (sym_eq(symbol, "DuplicateHandle")) P(0x8);
+        if (sym_eq(symbol, "PeekNamedPipe")) P(0x3A);
+        if (sym_eq(symbol, "GetHandleInformation")) P(0x2);
+        if (sym_eq(symbol, "GetFileType") || sym_eq(symbol, "SetHandleInformation")) P(0);
         if (sym_eq(symbol, "GetModuleHandleA") || sym_eq(symbol, "GetModuleHandleW")) P(0x1);
         if (sym_eq(symbol, "LoadLibraryA") || sym_eq(symbol, "LoadLibraryW")) P(0x1);
         if (sym_eq(symbol, "SetDllDirectoryA") || sym_eq(symbol, "SetDllDirectoryW")) P(0x1);

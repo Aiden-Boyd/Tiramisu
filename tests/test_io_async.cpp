@@ -29,12 +29,17 @@
 
 extern "C" {
 int trt_bridge_register_kernel32(void);
+void trt_set_guest_ptr_bits(int bits);
 void trt_vfs_mount(const char* drive, const char* host_dir);
 
 void* TRT_STDCALL trt_CreateFileW(const u16* path, u32 access, u32 share,
                                   void* security, u32 disposition, u32 flags,
                                   void* template_handle);
 int TRT_STDCALL trt_CloseHandle(void* h);
+u32 TRT_STDCALL trt_GetFileType(void* h);
+int TRT_STDCALL trt_GetHandleInformation(void* h, u32* flags);
+int TRT_STDCALL trt_SetHandleInformation(void* h, u32 mask, u32 flags);
+int TRT_STDCALL trt_PeekNamedPipe(void* h, void* buf, u32 bytes, u32* read, u32* avail, u32* left);
 int TRT_STDCALL trt_DuplicateHandle(void* src_proc, void* src_h, void* dst_proc,
                                    void** out_h, u32 access, int inherit, u32 options);
 int TRT_STDCALL trt_ReadFile(void* h, void* buf, u32 bytes, u32* read,
@@ -131,6 +136,119 @@ u32 g_apc_status;
 void TRT_STDCALL io_completed(u32 status, u32, void*) { g_apc_status = status; }
 void TRT_STDCALL apc_called(u64 value) { g_apc_status = (u32)value; }
 
+void test_anonymous_pipe() {
+  using create_pipe_fn = int (TRT_GUEST_ABI *)(void*, void*, void*, u32);
+  const auto create_pipe = reinterpret_cast<create_pipe_fn>(
+      trt_resolve_module(nullptr, "kernel32.dll", "CreatePipe", 0));
+  CHECK(create_pipe, "kernel32 exports CreatePipe");
+  if (!create_pipe) return;
+
+  void* reader = nullptr;
+  void* writer = nullptr;
+  CHECK(!create_pipe(&reader, nullptr, nullptr, 0) && trt_GetLastError() == 87,
+        "CreatePipe rejects a missing output");
+
+  struct {
+    u32 length;
+    void* descriptor;
+    int inherit;
+  } attrs{24, nullptr, 1};
+  const int created = create_pipe(&reader, &writer, &attrs, 0);
+  CHECK(created && reader && writer && reader != writer, "CreatePipe returns distinct endpoints");
+  if (!created) return;
+  CHECK(trt_GetFileType(reader) == 3 && trt_GetFileType(writer) == 3,
+        "both endpoints report FILE_TYPE_PIPE");
+  u32 flags = 0;
+  CHECK(trt_GetHandleInformation(reader, &flags) && flags == 1,
+        "CreatePipe sets HANDLE_FLAG_INHERIT from SECURITY_ATTRIBUTES");
+  CHECK(trt_SetHandleInformation(reader, 1, 0) &&
+            trt_GetHandleInformation(reader, &flags) && flags == 0 &&
+            trt_GetHandleInformation(writer, &flags) && flags == 1,
+        "clearing inheritance affects only the selected endpoint");
+
+  const char payload[] = "Unity crash handler";
+  char buf[sizeof(payload)]{};
+  u32 count = 9;
+  CHECK(!trt_WriteFile(reader, payload, sizeof(payload), &count, nullptr) &&
+            count == 0 && trt_GetLastError() == 5,
+        "write on the read end fails with ERROR_ACCESS_DENIED");
+  CHECK(!trt_ReadFile(writer, buf, sizeof(buf), &count, nullptr) &&
+            count == 0 && trt_GetLastError() == 5,
+        "read on the write end fails with ERROR_ACCESS_DENIED");
+  ov_t ignored{99, 99, 99, 0};
+  CHECK(trt_WriteFile(writer, payload, sizeof(payload), &count, &ignored) &&
+            count == sizeof(payload) && ignored.internal == 99,
+        "pipe writes transfer bytes synchronously and ignore OVERLAPPED");
+  u32 available = 0;
+  CHECK(trt_PeekNamedPipe(reader, buf, 5, &count, &available, nullptr) &&
+            count == 5 && available == sizeof(payload) && memcmp(buf, payload, 5) == 0,
+        "PeekNamedPipe reports availability without consuming data");
+
+  void* duplicate = nullptr;
+  const int duplicated = trt_DuplicateHandle(nullptr, writer, nullptr, &duplicate, 0, 0, 2);
+  CHECK(duplicated && duplicate != writer && trt_CloseHandle(writer),
+        "DuplicateHandle gives the write endpoint an independent handle");
+  if (duplicated) {
+    CHECK(trt_WriteFile(duplicate, payload, 1, &count, nullptr) && count == 1,
+          "closing the original leaves the duplicate writer open");
+    CHECK(trt_CloseHandle(duplicate), "close the final writer");
+  } else {
+    trt_CloseHandle(writer);
+  }
+  CHECK(trt_ReadFile(reader, buf, sizeof(buf), &count, &ignored) &&
+            count == sizeof(payload) && memcmp(buf, payload, sizeof(payload)) == 0 &&
+            ignored.internal == 99,
+        "reader drains buffered bytes after the writer closes");
+  if (duplicated) {
+    CHECK(trt_ReadFile(reader, buf, sizeof(buf), &count, nullptr) && count == 1 && buf[0] == payload[0],
+          "reader drains the bytes written through the duplicate");
+  }
+  CHECK(!trt_ReadFile(reader, buf, sizeof(buf), &count, nullptr) &&
+            count == 0 && trt_GetLastError() == 109,
+        "drained reader reports ERROR_BROKEN_PIPE after the last writer closes");
+  CHECK(trt_CloseHandle(reader) && !trt_CloseHandle(reader) && trt_GetLastError() == 6,
+        "closed endpoint reports ERROR_INVALID_HANDLE");
+
+  const int second = create_pipe(&reader, &writer, nullptr, 4096);
+  CHECK(second, "CreatePipe accepts an explicit buffer size");
+  if (!second) return;
+  std::vector<u8> sent(10000);
+  for (size_t i = 0; i < sent.size(); ++i) sent[i] = (u8)(i % 251);
+  std::vector<u8> received(sent.size());
+  int write_ok = 0;
+  u32 written = 0;
+  std::thread sender([&] {
+    write_ok = trt_WriteFile(writer, sent.data(), (u32)sent.size(), &written, nullptr);
+  });
+  size_t received_bytes = 0;
+  while (received_bytes < received.size()) {
+    if (!trt_ReadFile(reader, received.data() + received_bytes,
+                      (u32)(received.size() - received_bytes), &count, nullptr) || !count) break;
+    received_bytes += count;
+  }
+  CHECK(trt_CloseHandle(reader), "close the read endpoint");
+  sender.join();
+  CHECK(write_ok && written == sent.size() && received == sent,
+        "a write larger than the pipe buffer streams in order");
+  CHECK(!trt_WriteFile(writer, payload, sizeof(payload), &count, nullptr) &&
+            count == 0 && trt_GetLastError() == 109,
+        "writer reports ERROR_BROKEN_PIPE after the last reader closes");
+  CHECK(trt_CloseHandle(writer), "close the write endpoint after a broken pipe");
+
+  u32 reader32[2] = {0, 0xAABBCCDDu};
+  u32 writer32[2] = {0, 0xAABBCCDDu};
+  trt_set_guest_ptr_bits(32);
+  const int created32 = create_pipe(reader32, writer32, nullptr, 0);
+  trt_set_guest_ptr_bits(64);
+  CHECK(created32 && reader32[0] && writer32[0] &&
+            reader32[1] == 0xAABBCCDDu && writer32[1] == 0xAABBCCDDu,
+        "PE32 CreatePipe writes only four bytes to each handle output");
+  if (created32) {
+    trt_CloseHandle((void*)(uintptr_t)reader32[0]);
+    trt_CloseHandle((void*)(uintptr_t)writer32[0]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -141,6 +259,7 @@ int main() {
   char tmpdir[] = "/tmp/tiramisu_ioasync_XXXXXX";
   if (!mkdtemp(tmpdir)) { printf("cannot mkdtemp\n"); return 2; }
   boot_runtime(true);
+  test_anonymous_pipe();
   trt_vfs_mount("c:", tmpdir);
 
   // Seed a file with known bytes: 64 KiB, byte i = (i*7)&0xFF.

@@ -18,7 +18,6 @@
 //   GetTimeZoneInformation               — UTC (bias 0), honest + named
 //   SetEndOfFile                         — truncate through the FILE*
 //   GetFileInformationByHandle           — size/times/attributes from the FILE*
-//   PeekNamedPipe                        — named failure: no pipe handles exist
 //   SystemTimeToTzSpecificLocalTime / FileTimeToSystemTime — real conversions
 //   GetFullPathNameW                     — cwd-relative path resolution (VFS-honest)
 //   GetFileSizeEx                        — 64-bit size through the FILE*
@@ -753,20 +752,6 @@ i64 TRT_STDCALL trt_GetFileSizeEx(void* h, i64* size) {
   }
   *size = (i64)sz;
   return 1;
-}
-
-int TRT_STDCALL trt_PeekNamedPipe(void* h, void* buf, u32 bytes, u32* read,
-                                  u32* avail, u32* left) {
-  // every handle in the VFS is a disk file; no pipe handles exist. Named
-  // failure is the fail-visible rule.
-  char line[160];
-  snprintf(line, sizeof(line),
-           "kernel32: PeekNamedPipe -> FALSE (no pipe handles in the VFS; "
-           "h=%p)", h);
-  LOG(line);
-  (void)buf; (void)bytes; (void)read; (void)avail; (void)left;
-  trt_SetLastError(87);
-  return 0;
 }
 
 // ---- forward declarations of sibling bridge_kernel32/thread functions ------
@@ -2237,17 +2222,6 @@ int TRT_STDCALL trt_SetFileInformationByHandle(void* h, int cls, const void* inf
                                                u32 size) {
   (void)cls; (void)info; (void)size;
   if (!trt_file_os(h)) { trt_SetLastError(6); return 0; }
-  return 1;
-}
-
-int TRT_STDCALL trt_GetHandleInformation(void* h, u32* flags) {
-  if (!h || h == (void*)(uintptr_t)-1) { trt_SetLastError(6); return 0; }
-  if (flags) *flags = 0;
-  return 1;
-}
-int TRT_STDCALL trt_SetHandleInformation(void* h, u32 mask, u32 flags) {
-  (void)mask; (void)flags;
-  if (!h || h == (void*)(uintptr_t)-1) { trt_SetLastError(6); return 0; }
   return 1;
 }
 
@@ -6307,7 +6281,6 @@ static const trt_named_fn k_gap_fns[] = {
   {"SetEndOfFile", (void*)&trt_SetEndOfFile},
   {"GetFileInformationByHandle", (void*)&trt_GetFileInformationByHandle},
   {"GetFileSizeEx", (void*)&trt_GetFileSizeEx},
-  {"PeekNamedPipe", (void*)&trt_PeekNamedPipe},
   // RACCOIN / Unity IL2CPP + CRT localization, InitOnce, timing & process gaps:
   {"GetUserDefaultLocaleName", (void*)&trt_GetUserDefaultLocaleName},
   {"GetSystemDefaultLocaleName", (void*)&trt_GetSystemDefaultLocaleName},
@@ -6410,8 +6383,6 @@ static const trt_named_fn k_gap_fns[] = {
   {"GetTempFileNameA", (void*)&trt_GetTempFileNameA},
   {"GetFileInformationByHandleEx", (void*)&trt_GetFileInformationByHandleEx},
   {"SetFileInformationByHandle", (void*)&trt_SetFileInformationByHandle},
-  {"GetHandleInformation", (void*)&trt_GetHandleInformation},
-  {"SetHandleInformation", (void*)&trt_SetHandleInformation},
   {"GetDiskFreeSpaceExW", (void*)&trt_GetDiskFreeSpaceExW},
   {"GetVolumeInformationW", (void*)&trt_GetVolumeInformationW},
   {"GetLogicalDrives", (void*)&trt_GetLogicalDrives},

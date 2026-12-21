@@ -2247,6 +2247,26 @@ struct file_completion {
   u32 modes = 0;
 };
 
+// Protected by g_files_mu. Blocking I/O keeps the buffer alive and releases
+// the registry lock while waiting for the other end.
+struct anonymous_pipe {
+  explicit anonymous_pipe(size_t capacity) : buffer(capacity) {}
+
+  std::vector<u8> buffer;
+  size_t head = 0;
+  size_t used = 0;
+  std::condition_variable changed;
+  u32 readers = 0;
+  u32 writers = 0;
+
+  void copy_out(void* dst, size_t count) const {
+    if (!count) return;
+    const size_t first = std::min(count, buffer.size() - head);
+    memcpy(dst, buffer.data() + head, first);
+    memcpy(static_cast<u8*>(dst) + first, buffer.data(), count - first);
+  }
+};
+
 struct file_rec {
   void* os;
   u8 mode;
@@ -2254,6 +2274,10 @@ struct file_rec {
   char vpath[512];
   file_completion completion;
   std::unique_ptr<nt_directory_cursor> directory;
+  std::shared_ptr<anonymous_pipe> pipe;
+  u32 pipe_flags = 0;
+
+  bool open() const { return os || pipe; }
 };
 std::deque<file_rec> g_files;
 std::mutex g_files_mu;
@@ -2278,15 +2302,23 @@ file_rec* file_at_locked(void* h, u32* out_idx = nullptr) {
   const u64 hv = (u64)(uintptr_t)h;
   if (hv == (u64)-1 || (hv >> 20) != 0x777u) return nullptr;
   const u32 idx = (u32)(hv & 0xFFFFFu);
-  if (idx >= g_files.size() || !g_files[idx].os) return nullptr;
+  if (idx >= g_files.size() || !g_files[idx].open()) return nullptr;
   if (out_idx) *out_idx = idx;
   return &g_files[idx];
 }
 
 int file_release_locked(u32 idx) {
-  if (idx >= g_files.size() || !g_files[idx].os) return 0;
-  if (g_files[idx].refs > 1) {
-    --g_files[idx].refs;
+  if (idx >= g_files.size() || !g_files[idx].open()) return 0;
+  file_rec& file = g_files[idx];
+  if (file.refs > 1) {
+    --file.refs;
+    return 1;
+  }
+  if (file.pipe) {
+    if (file.mode == 'r') --file.pipe->readers;
+    else --file.pipe->writers;
+    file.pipe->changed.notify_all();
+    file = {};
     return 1;
   }
   // .252 FIX: directory handles hold a real host HANDLE
@@ -2335,7 +2367,7 @@ u32 trt_file_bind_iocp(void* handle, u64 port, u64 key) {
 int trt_file_dup_host_fd(void* handle, int require_write) {
   std::lock_guard<std::mutex> lock(g_files_mu);
   const file_rec* record = file_at_locked(handle);
-  if (!record || record->mode == 'd' || record->mode == 'R') {
+  if (!record || !record->os || record->mode == 'd' || record->mode == 'R') {
     errno = EBADF;
     return -1;
   }
@@ -2355,7 +2387,7 @@ int trt_file_dup_host_fd(void* handle, int require_write) {
 extern "C" int trt_file_is_regular_open(void* h) {
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* r = file_at_locked(h);
-  return (r && r->mode != 'd') ? 1 : 0;
+  return (r && r->os && r->mode != 'd') ? 1 : 0;
 }
 extern "C" int trt_file_is_dir(void* h) {
   std::lock_guard<std::mutex> lk(g_files_mu);
@@ -2405,27 +2437,51 @@ void build_guest_vpath(const u16* name, char* out, size_t cap) {
   }
 }
 
-void* file_alloc(FILE* os, u8 mode, const char* vpath = nullptr) {
-  std::lock_guard<std::mutex> lk(g_files_mu);
+void* file_alloc_locked(file_rec rec) {
   for (size_t i = 0; i < g_files.size(); ++i) {
-    if (!g_files[i].os) {
-      g_files[i].os = os;
-      g_files[i].mode = mode;
-      g_files[i].refs = 1;
-      snprintf(g_files[i].vpath, sizeof(g_files[i].vpath), "%s",
-               vpath ? vpath : "");
+    if (!g_files[i].open()) {
+      g_files[i] = std::move(rec);
       return (void*)(uintptr_t)(0x77700000u | (u32)i);
     }
   }
   if (g_files.size() >= 0xFFFFFu) return (void*)(uintptr_t)-1;
+  const u32 idx = (u32)g_files.size();
+  g_files.push_back(std::move(rec));
+  return (void*)(uintptr_t)(0x77700000u | idx);
+}
+
+void* file_alloc(FILE* os, u8 mode, const char* vpath = nullptr) {
   file_rec rec{};
   rec.os = os;
   rec.mode = mode;
   rec.refs = 1;
   snprintf(rec.vpath, sizeof(rec.vpath), "%s", vpath ? vpath : "");
-  const u32 idx = (u32)g_files.size();
-  g_files.push_back(std::move(rec));
-  return (void*)(uintptr_t)(0x77700000u | idx);
+  std::lock_guard<std::mutex> lk(g_files_mu);
+  return file_alloc_locked(std::move(rec));
+}
+
+void* pipe_end_alloc_locked(const std::shared_ptr<anonymous_pipe>& pipe,
+                            u8 mode, u32 flags) {
+  file_rec rec{};
+  rec.mode = mode;
+  rec.refs = 1;
+  rec.pipe = pipe;
+  rec.pipe_flags = flags;
+  void* handle = file_alloc_locked(std::move(rec));
+  if (handle != (void*)(uintptr_t)-1) {
+    if (mode == 'r') ++pipe->readers;
+    else ++pipe->writers;
+  }
+  return handle;
+}
+
+void store_guest_handle(void* out, void* handle, bool pe32) {
+  if (pe32) {
+    const u32 value = (u32)(uintptr_t)handle;
+    memcpy(out, &value, sizeof(value));
+  } else {
+    memcpy(out, &handle, sizeof(handle));
+  }
 }
 
 // extern-C accessor for the gap bridge (bridge_kernel32_gap.cpp)
@@ -2792,12 +2848,62 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
 static bool file_pread_mmap_locked(FILE* os, u64 offset, void* dst,
                                    size_t bytes, size_t* got_out);
 
+static int pipe_xfer(anonymous_pipe& pipe, std::unique_lock<std::mutex>& lock,
+                     void* buf, size_t bytes, bool write, size_t* transferred) {
+  if (!bytes) return 1;
+  if (!write) {
+    pipe.changed.wait(lock, [&] { return pipe.used || !pipe.writers || !pipe.readers; });
+    if (!pipe.used || !pipe.readers) {
+      trt_SetLastError(109);  // ERROR_BROKEN_PIPE
+      return 0;
+    }
+    const size_t count = std::min(bytes, pipe.used);
+    pipe.copy_out(buf, count);
+    pipe.head = (pipe.head + count) % pipe.buffer.size();
+    pipe.used -= count;
+    *transferred = count;
+    pipe.changed.notify_all();
+    return 1;
+  }
+
+  const size_t capacity = pipe.buffer.size();
+  auto* src = static_cast<const u8*>(buf);
+  while (*transferred < bytes) {
+    pipe.changed.wait(lock, [&] { return pipe.used < capacity || !pipe.readers || !pipe.writers; });
+    if (!pipe.readers || !pipe.writers) {
+      trt_SetLastError(109);  // ERROR_BROKEN_PIPE
+      return 0;
+    }
+    const size_t tail = (pipe.head + pipe.used) % capacity;
+    const size_t count = std::min(bytes - *transferred, capacity - pipe.used);
+    const size_t first = std::min(count, capacity - tail);
+    memcpy(pipe.buffer.data() + tail, src + *transferred, first);
+    memcpy(pipe.buffer.data(), src + *transferred + first, count - first);
+    pipe.used += count;
+    *transferred += count;
+    pipe.changed.notify_all();
+  }
+  return 1;
+}
+
 static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
-                          void* overlapped, size_t* n_out, u32* io_err_out,
-                          file_completion* completion_out = nullptr) {
+                          void*& overlapped, size_t* n_out, u32* io_err_out,
+                          file_completion* completion_out = nullptr,
+                          bool async_required = false) {
   std::unique_lock<std::mutex> lk(g_files_mu);
   u32 rec_idx = 0;
   file_rec* rec = file_at_locked(h, &rec_idx);
+  if (rec && rec->pipe) {
+    // Anonymous pipe I/O is synchronous, even when ReadFile/WriteFile
+    // receives a non-null OVERLAPPED pointer.
+    if (async_required || is_write != (rec->mode == 'w')) {
+      trt_SetLastError(async_required ? 87u : 5u);
+      return 0;
+    }
+    overlapped = nullptr;
+    const auto pipe = rec->pipe;
+    return pipe_xfer(*pipe, lk, buf, bytes, is_write != 0, n_out);
+  }
   if (rec && completion_out) *completion_out = rec->completion;
   // .252 FIX: directory handles (mode 'd') are not FILE* --
   // ReadFile/WriteFile on a directory fails with
@@ -2959,7 +3065,7 @@ int TRT_STDCALL trt_ReadFileEx(void* h, void* buf, u32 bytes, void* overlapped,
   if (!prepare_file_ex(buf, bytes, overlapped, completion_routine)) return 0;
   size_t n = 0;
   u32 io_err = 0;
-  if (!file_xfer_impl(h, buf, bytes, 0, overlapped, &n, &io_err)) return 0;
+  if (!file_xfer_impl(h, buf, bytes, 0, overlapped, &n, &io_err, nullptr, true)) return 0;
   trt_publish_overlapped_result(overlapped, io_err == 38u ? 0xC0000011u : 0, n);
   // MSDN: ReadFileEx ignores OVERLAPPED.hEvent; callers store cookies/this there.
   trt_queue_io_apc(completion_routine, io_err, n, overlapped);
@@ -2970,7 +3076,7 @@ int TRT_STDCALL trt_WriteFileEx(void* h, const void* buf, u32 bytes,
                                 void* overlapped, void* completion_routine) {
   if (!prepare_file_ex(buf, bytes, overlapped, completion_routine)) return 0;
   size_t n = 0;
-  if (!file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr)) return 0;
+  if (!file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr, nullptr, true)) return 0;
   trt_publish_overlapped_result(overlapped, 0, n);
   trt_queue_io_apc(completion_routine, 0, n, overlapped);
   return 1;
@@ -3000,7 +3106,7 @@ int trt_file_stat_size(void* handle, u64* size_out) {
   // .252 FIX: directory handles are not FILE* -- GetFileSize
   // on a directory returns failure here (real Windows:
   // INVALID_FILE_SIZE).
-  if (rec->mode == 'd') return 0;
+  if (rec->pipe || rec->mode == 'd') return 0;
   if (rec->mode == 'R') {
     if (size_out) *size_out = trt_vfs_remote_size((trt_remote_file*)rec->os);
     return 1;
@@ -3089,7 +3195,7 @@ int trt_file_pread(void* handle, u64 offset, void* dst, size_t bytes,
   if (!rec) return 0;
   // .252 FIX: directory handles are not FILE* -- pread on a
   // directory fails (real Windows: ERROR_ACCESS_DENIED).
-  if (rec->mode == 'd') return 0;
+  if (rec->pipe || rec->mode == 'd') return 0;
   if (rec->mode == 'R') {
     trt_remote_file* rf = (trt_remote_file*)rec->os;
     ++rec->refs;
@@ -3125,7 +3231,7 @@ int trt_file_pwrite(void* handle, u64 offset, const void* src, size_t bytes,
   if ((!src && bytes > 0) || !trt_va_prepare_data_range(src, bytes)) return 0;
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* rec = file_at_locked(handle);
-  if (!rec || rec->mode == 'd' || rec->mode == 'R') return 0;
+  if (!rec || !rec->os || rec->mode == 'd' || rec->mode == 'R') return 0;
   FILE* os = (FILE*)rec->os;
   const i64 cur = os_tell64(os);
   if (!os_seek64(os, (i64)offset, SEEK_SET)) {
@@ -3167,7 +3273,13 @@ int TRT_STDCALL trt_CloseHandle(void* h) {
   }
   std::lock_guard<std::mutex> lk(g_files_mu);
   u32 idx = 0;
-  if (file_at_locked(h, &idx)) return file_release_locked(idx);
+  if (file_rec* file = file_at_locked(h, &idx)) {
+    if (file->pipe_flags & 2u) {  // HANDLE_FLAG_PROTECT_FROM_CLOSE
+      err_ref_for_current_thread() = 6;
+      return 0;
+    }
+    return file_release_locked(idx);
+  }
   const uintptr_t value = reinterpret_cast<uintptr_t>(h);
   if (value == 0 || value == static_cast<uintptr_t>(-1) || value == 0xFFFFFFFFu ||
       (value >> 20) == 0x777u) {
@@ -3188,7 +3300,7 @@ u32 TRT_STDCALL trt_SetFilePointer(void* h, i64 dist, i64* dist_hi, u32 method) 
   }
   // .252 FIX: directory handles are not FILE* -- SetFilePointer
   // on a directory fails on real Windows (ERROR_INVALID_HANDLE).
-  if (rec->mode == 'd') {
+  if (rec->pipe || rec->mode == 'd') {
     err_ref_for_current_thread() = 6;
     return 0xFFFFFFFFu;
   }
@@ -10720,7 +10832,7 @@ int TRT_STDCALL trt_SetFilePointerEx(void* h, i64 dist, i64* new_pos, u32 method
   if (!rec) return 0;
   // .252 FIX: directory handles are not FILE* -- fail (real
   // Windows: SetFilePointerEx on a directory fails).
-  if (rec->mode == 'd') return 0;
+  if (rec->pipe || rec->mode == 'd') return 0;
   if (rec->mode == 'R') {
     const i64 pos = trt_vfs_remote_seek((trt_remote_file*)rec->os, dist,
                                         method == 0 ? 0 : method == 1 ? 1 : 2);
@@ -10742,19 +10854,15 @@ int TRT_STDCALL trt_FlushFileBuffers(void* h) {
 }
 
 u32 TRT_STDCALL trt_GetFileType(void* h) {
-  // FILE_TYPE_DISK = 1 (every VFS handle is a disk file; no console/pipe).
-  // .252 FIX: directory handles (mode 'd') are disk objects too --
-  // check the record directly (file_os returns null for them,
-  // correctly, since they hold a HANDLE not a FILE*).
   const intptr_t hv = (intptr_t)h;
   if (hv == -10 || hv == -11 || hv == -12) {
     err_ref_for_current_thread() = 0;  // valid std pseudo-handle, unknown type
     return 0u;
   }
   std::lock_guard<std::mutex> lk(g_files_mu);
-  if (file_at_locked(h)) {
+  if (const file_rec* file = file_at_locked(h)) {
     err_ref_for_current_thread() = 0;
-    return 1u;
+    return file->pipe ? 3u : 1u;  // FILE_TYPE_PIPE / FILE_TYPE_DISK
   }
   err_ref_for_current_thread() = 6;  // ERROR_INVALID_HANDLE
   return 0u;
@@ -10985,12 +11093,13 @@ char* g_enva_blocks[16] = {};
 int TRT_STDCALL trt_DuplicateHandle(void* src_proc, void* src_h,
                                     void* dst_proc, void** out_h,
                                     u32 access, int inherit, u32 options) {
-  (void)access; (void)inherit;
+  (void)access;
   if (!out_h) {
     err_ref_for_current_thread() = 87;  // INVALID_PARAMETER
     return 0;
   }
-  *out_h = nullptr;
+  const bool pe32 = trt_cs_size_for_guest() == 24;
+  store_guest_handle(out_h, nullptr, pe32);
   const uintptr_t sp = (uintptr_t)src_proc;
   const uintptr_t dp = (uintptr_t)dst_proc;
   const bool valid_proc =
@@ -11007,18 +11116,42 @@ int TRT_STDCALL trt_DuplicateHandle(void* src_proc, void* src_h,
   }
   const uintptr_t hv = (uintptr_t)src_h;
   if ((hv >> 20) == 0x777) {
+    {
+      std::lock_guard<std::mutex> lock(g_files_mu);
+      u32 idx = 0;
+      const file_rec* source = file_at_locked(src_h, &idx);
+      if (!source) {
+        err_ref_for_current_thread() = 6;
+        return 0;
+      }
+      if (source->pipe) {
+        void* duplicate = (void*)(uintptr_t)-1;
+        try {
+          duplicate = pipe_end_alloc_locked(source->pipe, source->mode, inherit ? 1u : 0u);
+        } catch (const std::bad_alloc&) {
+          err_ref_for_current_thread() = 8;
+        }
+        if (options & 1u) file_release_locked(idx);
+        if (duplicate == (void*)(uintptr_t)-1) {
+          err_ref_for_current_thread() = 8;
+          return 0;
+        }
+        store_guest_handle(out_h, duplicate, pe32);
+        return 1;
+      }
+    }
     if (!trt_file_retain(src_h)) {
       err_ref_for_current_thread() = 6;
       return 0;
     }
     if (options & 1u) trt_CloseHandle(src_h);
-    *out_h = src_h;
+    store_guest_handle(out_h, src_h, pe32);
     return 1;
   }
   if (hv == (uintptr_t)(intptr_t)-2) {  // GetCurrentThread() pseudo-handle
     const u64 th = trt_thread_handle_for_current();
     if (th) {
-      *out_h = (void*)(uintptr_t)th;
+      store_guest_handle(out_h, (void*)(uintptr_t)th, pe32);
       return 1;
     }
   }
@@ -11028,10 +11161,10 @@ int TRT_STDCALL trt_DuplicateHandle(void* src_proc, void* src_h,
       return 0;
     }
     if (options & 1u) trt_CloseHandle(src_h);
-    *out_h = src_h;
+    store_guest_handle(out_h, src_h, pe32);
     return 1;
   }
-  *out_h = src_h;
+  store_guest_handle(out_h, src_h, pe32);
   return 1;
 }
 
@@ -11676,12 +11809,95 @@ int TRT_STDCALL trt_EnumSystemLocalesEx(void* cb, u32 flags, i64 lparam,
 
 int TRT_STDCALL trt_CreatePipe(void** read_pipe, void** write_pipe,
                                void* sec_attrs, u32 size) {
-  (void)sec_attrs; (void)size;
-  if (read_pipe) *read_pipe = nullptr;
-  if (write_pipe) *write_pipe = nullptr;
-  trt_core_log("kernel32: CreatePipe -> FALSE (anonymous pipes absent in offline VFS)");
-  err_ref_for_current_thread() = 120;  // CALL_NOT_IMPLEMENTED
-  return 0;
+  const bool pe32 = trt_cs_size_for_guest() == 24;
+  if (read_pipe) store_guest_handle(read_pipe, nullptr, pe32);
+  if (write_pipe) store_guest_handle(write_pipe, nullptr, pe32);
+  if (!read_pipe || !write_pipe || read_pipe == write_pipe) {
+    err_ref_for_current_thread() = 87;  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+
+  u32 inherit = 0;
+  if (sec_attrs) {
+    // SECURITY_ATTRIBUTES.bInheritHandle follows the aligned guest pointer.
+    memcpy(&inherit, static_cast<const u8*>(sec_attrs) + (pe32 ? 8 : 16), sizeof(inherit));
+  }
+  // nSize is a hint. Bound the per-pipe allocation and stream larger writes
+  // as readers free space.
+  const u32 capacity = std::clamp(size, 4096u, 1024u * 1024u);
+  const auto invalid = (void*)(uintptr_t)-1;
+  void* reader = invalid;
+  void* writer = invalid;
+  {
+    std::lock_guard<std::mutex> lock(g_files_mu);
+    try {
+      const auto pipe = std::make_shared<anonymous_pipe>(capacity);
+      reader = pipe_end_alloc_locked(pipe, 'r', inherit ? 1u : 0u);
+      if (reader != invalid) writer = pipe_end_alloc_locked(pipe, 'w', inherit ? 1u : 0u);
+    } catch (const std::bad_alloc&) {
+      // The failure path below also releases a partially allocated pair.
+    }
+    if (writer == invalid) {
+      u32 idx = 0;
+      if (file_at_locked(reader, &idx)) file_release_locked(idx);
+      err_ref_for_current_thread() = 8;  // ERROR_NOT_ENOUGH_MEMORY
+      return 0;
+    }
+  }
+  store_guest_handle(read_pipe, reader, pe32);
+  store_guest_handle(write_pipe, writer, pe32);
+  trt_core_log("kernel32: CreatePipe -> TRUE (anonymous pipe)");
+  return 1;
+}
+
+int TRT_STDCALL trt_PeekNamedPipe(void* h, void* buf, u32 bytes, u32* read,
+                                  u32* avail, u32* left) {
+  std::lock_guard<std::mutex> lock(g_files_mu);
+  const file_rec* file = file_at_locked(h);
+  if (!file || !file->pipe) {
+    err_ref_for_current_thread() = 6;
+    return 0;
+  }
+  if (file->mode != 'r') {
+    err_ref_for_current_thread() = 5;
+    return 0;
+  }
+  const auto& pipe = *file->pipe;
+  if (!pipe.used && !pipe.writers) {
+    err_ref_for_current_thread() = 109;
+    return 0;
+  }
+  const size_t count = buf ? std::min<size_t>(bytes, pipe.used) : 0;
+  pipe.copy_out(buf, count);
+  if (read) *read = (u32)count;
+  if (avail) *avail = (u32)pipe.used;
+  if (left) *left = 0;  // Byte pipes have no message boundaries.
+  return 1;
+}
+
+int TRT_STDCALL trt_GetHandleInformation(void* h, u32* flags) {
+  std::lock_guard<std::mutex> lock(g_files_mu);
+  const file_rec* file = file_at_locked(h);
+  if (!h || h == (void*)(uintptr_t)-1 || ((uintptr_t)h >> 20 == 0x777u && !file)) {
+    err_ref_for_current_thread() = 6;
+    return 0;
+  }
+  if (flags) *flags = file ? file->pipe_flags : 0;
+  return 1;
+}
+
+int TRT_STDCALL trt_SetHandleInformation(void* h, u32 mask, u32 flags) {
+  std::lock_guard<std::mutex> lock(g_files_mu);
+  file_rec* file = file_at_locked(h);
+  if (!h || h == (void*)(uintptr_t)-1 || ((uintptr_t)h >> 20 == 0x777u && !file)) {
+    err_ref_for_current_thread() = 6;
+    return 0;
+  }
+  if (file && file->pipe) {
+    mask &= 3u;  // HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE
+    file->pipe_flags = (file->pipe_flags & ~mask) | (flags & mask);
+  }
+  return 1;
 }
 
 void* TRT_STDCALL trt_CreateNamedPipeW(const u16* name, u32 open_mode,
@@ -12107,6 +12323,9 @@ static const trt_named_fn k_kernel32_fns[] = {
   {"EnumSystemLocalesEx", (void*)&trt_EnumSystemLocalesEx},
   {"ResolveLocaleName", (void*)&trt_ResolveLocaleName},
   {"CreatePipe", (void*)&trt_CreatePipe},
+  {"PeekNamedPipe", (void*)&trt_PeekNamedPipe},
+  {"GetHandleInformation", (void*)&trt_GetHandleInformation},
+  {"SetHandleInformation", (void*)&trt_SetHandleInformation},
   {"CreateNamedPipeW", (void*)&trt_CreateNamedPipeW},
   {"ConnectNamedPipe", (void*)&trt_ConnectNamedPipe},
   {"CancelIo", (void*)&trt_CancelIo},
